@@ -6070,6 +6070,28 @@ impl OwnedBSlot {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum QuantumKind {
+    #[default]
+    Other,
+    Prefill,
+    Decode,
+}
+
+const DEFAULT_PREFILL_INTERLEAVE_CHUNK: usize = 1024;
+const MAX_DECODE_CREDIT_MS: f64 = 500.0;
+
+fn prefill_interleave_chunk_cap() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("TALUS_PREFILL_INTERLEAVE_CHUNK")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(DEFAULT_PREFILL_INTERLEAVE_CHUNK)
+    })
+}
+
 /// Pure-Rust owned cooperative batch scheduler state (`main` + `Vec<OwnedBSlot>`), replacing C++
 /// `BatchState` / `BslotFacts` (Phase 4 / Cut 3C).
 pub struct OwnedBatchState {
@@ -6077,6 +6099,8 @@ pub struct OwnedBatchState {
     pub slots: Vec<OwnedBSlot>,
     pub next_cursor: usize,
     pub decode_share: f64,
+    pub decode_credit_ms: f64,
+    pub last_quantum: QuantumKind,
 }
 
 impl OwnedBatchState {
@@ -6089,7 +6113,84 @@ impl OwnedBatchState {
             slots,
             next_cursor: 0,
             decode_share: 0.5,
+            decode_credit_ms: 0.0,
+            last_quantum: QuantumKind::Other,
         }
+    }
+
+    pub fn has_active_decoder(&self) -> bool {
+        self.slots
+            .iter()
+            .any(|s| s.active && !s.is_prefilling() && s.first_emitted)
+    }
+
+    pub fn has_active_prefiller(&self) -> bool {
+        self.slots
+            .iter()
+            .any(|s| s.active && (s.is_prefilling() || !s.first_emitted))
+    }
+
+    pub fn has_ready_exact(&self) -> bool {
+        self.slots.iter().any(|s| {
+            s.active
+                && !s.stop_requested
+                && !s.first_emitted
+                && !s.is_prefilling()
+                && s.exact_pred.is_some()
+        })
+    }
+
+    pub fn should_interleave_decode(&self) -> bool {
+        !self.main_slot.active
+            && self.decode_share > 0.0
+            && self.has_active_decoder()
+            && self.has_active_prefiller()
+            && !self.has_ready_exact()
+            && self.decode_credit_ms > 0.0
+    }
+
+    pub fn finish_quantum(&mut self, kind: QuantumKind, elapsed_ms: f64) {
+        if self.main_slot.active
+            || self.decode_share <= 0.0
+            || !self.has_active_decoder()
+            || !self.has_active_prefiller()
+        {
+            self.decode_credit_ms = 0.0;
+            return;
+        }
+        let dt = elapsed_ms.max(0.0);
+        match kind {
+            QuantumKind::Prefill => {
+                let share = self.decode_share.clamp(0.0, 1.0);
+                let credit = if share >= 1.0 {
+                    MAX_DECODE_CREDIT_MS
+                } else {
+                    dt * (share / (1.0 - share))
+                };
+                self.decode_credit_ms = (self.decode_credit_ms + credit).min(MAX_DECODE_CREDIT_MS);
+            }
+            QuantumKind::Decode => {
+                self.decode_credit_ms = (self.decode_credit_ms - dt).max(0.0);
+            }
+            QuantumKind::Other => {}
+        }
+    }
+
+    /// Select the next active decoding batch slot round-robin.
+    pub fn pick_next_active_decoder(&mut self) -> Option<Option<usize>> {
+        let total = 1 + self.slots.len();
+        for off in 0..total {
+            let idx = (self.next_cursor + off) % total;
+            if idx == 0 {
+                continue;
+            }
+            let s = &self.slots[idx - 1];
+            if s.active && !s.is_prefilling() && s.first_emitted {
+                self.next_cursor = (idx + 1) % total;
+                return Some(Some(idx - 1));
+            }
+        }
+        None
     }
 
     pub fn has_active(&self) -> bool {
@@ -6898,35 +6999,506 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
     }
 
     fn step_quantum(&mut self, out: &mut dyn std::io::Write) -> std::io::Result<()> {
-        let max_t = self.max_t;
-        let run_post = self.rt.can_run_moe();
-        let all_res = self.rt.all_experts_resident();
-        let has_va = self.rt.objects.verifier_arena.is_some();
+        self.batch.last_quantum = QuantumKind::Other;
+        let t0 = std::time::Instant::now();
+        let res = (|| -> std::io::Result<()> {
+            let max_t = self.max_t;
+            let run_post = self.rt.can_run_moe();
+            let all_res = self.rt.all_experts_resident();
+            let has_va = self.rt.objects.verifier_arena.is_some();
 
-        // Fast-flush ALL pending exact-hit batch admissions together before entering decode
-        // so concurrent `BPREFILL`/`BGEN` bursts emit every slot's token 0 in ~1 ms and enter
-        // full-concurrency batched decode on step 1 (matching `main`'s `slot_prefill_finish_batch`).
-        if !self.batch.main_slot.active {
-            let active_batch_slots = self.batch.slots.iter().filter(|s| s.active).count();
-            if active_batch_slots >= 1 {
-                let mut flushed_any = false;
-                for s_idx in 0..self.batch.slots.len() {
-                    let ready_exact = {
-                        let b = &self.batch.slots[s_idx];
-                        b.active
-                            && !b.stop_requested
-                            && !b.first_emitted
-                            && !b.is_prefilling()
-                            && b.exact_pred.is_some()
-                    };
-                    if !ready_exact {
-                        continue;
+            // Fast-flush ALL pending exact-hit batch admissions together before entering decode
+            // so concurrent `BPREFILL`/`BGEN` bursts emit every slot's token 0 in ~1 ms and enter
+            // full-concurrency batched decode on step 1 (matching `main`'s `slot_prefill_finish_batch`).
+            if !self.batch.main_slot.active {
+                let active_batch_slots = self.batch.slots.iter().filter(|s| s.active).count();
+                if active_batch_slots >= 1 {
+                    let mut flushed_any = false;
+                    for s_idx in 0..self.batch.slots.len() {
+                        let ready_exact = {
+                            let b = &self.batch.slots[s_idx];
+                            b.active
+                                && !b.stop_requested
+                                && !b.first_emitted
+                                && !b.is_prefilling()
+                                && b.exact_pred.is_some()
+                        };
+                        if !ready_exact {
+                            continue;
+                        }
+                        let bslot = &mut self.batch.slots[s_idx];
+                        let Some(tok) = bslot.exact_pred.take() else {
+                            continue;
+                        };
+                        flushed_any = true;
+                        bslot.last_tok = tok;
+                        bslot.prefill_done_at = Some(std::time::Instant::now());
+                        let prompt_ms = bslot
+                            .prefill_done_at
+                            .unwrap_or_else(std::time::Instant::now)
+                            .saturating_duration_since(bslot.t0)
+                            .as_secs_f64()
+                            * 1000.0;
+                        let prompt_total = bslot.prompt.len();
+                        let cache_n = bslot.reused_tokens.min(prompt_total);
+                        let prompt_new = prompt_total.saturating_sub(cache_n);
+                        bslot.produced += 1;
+                        bslot.first_emitted = true;
+                        bslot.recent.push(tok);
+                        bslot.lookup.push(tok);
+                        bslot.copy_proposer.push(tok);
+                        let finished_now = bslot.produced >= bslot.max_new || bslot.is_eos(tok);
+                        let reason = if bslot.is_eos(tok) { "stop" } else { "length" };
+                        let cont = i32::from(!finished_now);
+                        if bslot.from_bprefill {
+                            Self::emit(out, &format!("BPT {s_idx} {tok}"))?;
+                            Self::emit(
+                            out,
+                            &format!(
+                                "BPDONE {s_idx} {prompt_total} {prompt_ms:.1} 0.0 {reason} {cache_n}"
+                            ),
+                        )?;
+                            Self::emit(out, &format!("BPADMIT {s_idx} {cont}"))?;
+                        } else {
+                            Self::emit(out, &format!("T {tok}"))?;
+                            Self::emit(
+                            out,
+                            &format!(
+                                "DONE 1 {prompt_total} {prompt_ms:.1} 0.0 {reason} 0 0 {cache_n} 0 0 0 0 0.0 {prompt_new}"
+                            ),
+                        )?;
+                            Self::emit(out, &format!("BADM {s_idx} {cont}"))?;
+                        }
+                        if finished_now {
+                            bslot.clear();
+                            self.rt.touch_lane(Some(s_idx));
+                        } else {
+                            bslot.need_solo_exact_df = bslot.pic_rows.is_none();
+                        }
                     }
-                    let bslot = &mut self.batch.slots[s_idx];
-                    let Some(tok) = bslot.exact_pred.take() else {
-                        continue;
-                    };
-                    flushed_any = true;
+                    if flushed_any {
+                        let now = std::time::Instant::now();
+                        let cap = *self
+                            .coalesce_cap
+                            .get_or_insert(now + std::time::Duration::from_millis(6));
+                        self.coalesce_until =
+                            Some((now + std::time::Duration::from_millis(3)).min(cap));
+                        return Ok(());
+                    }
+                }
+            }
+            self.coalesce_until = None;
+            self.coalesce_cap = None;
+
+            let interleave_decode = self.batch.should_interleave_decode();
+
+            // True batched multi-slot decode: when 2+ batch slots are ready to decode (greedy,
+            // no main active, and either no prefill is active or the decode credit window is open),
+            // step ALL of them in ONE forward pass so weights are read ONCE for all C slots.
+            if all_res && run_post && has_va && !self.batch.main_slot.active {
+                let any_prefilling = self.batch.has_active_prefiller();
+                let mut dec_slots: Vec<usize> = Vec::new();
+                if !any_prefilling || interleave_decode {
+                    for (idx, s) in self.batch.slots.iter().enumerate() {
+                        if s.active
+                            && !s.is_prefilling()
+                            && !s.stop_requested
+                            && s.first_emitted
+                            && s.exact_pred.is_none()
+                            && s.samp.is_greedy()
+                            && !s.samp.has_penalties(&s.recent)
+                            && s.bias.is_empty()
+                        {
+                            dec_slots.push(idx);
+                        }
+                    }
+                }
+                if dec_slots.len() >= 2 && (dec_slots.len() as i32) <= max_t {
+                    for &idx in &dec_slots {
+                        self.batch.slots[idx].need_solo_exact_df = false;
+                    }
+                    let use_df_batch = super::dflash::use_for_batch_n(dec_slots.len())
+                        && self.rt.plan.opts.spec > 0
+                        && std::env::var("TALUS_FN_BATCH_NO_VERIFY").ok().as_deref() != Some("1");
+                    let use_mtp_batch = !use_df_batch
+                        && self.rt.plan.opts.batch_mtp
+                        && self.rt.mtp_weights.is_some()
+                        && self.rt.mtp_drafter.is_some()
+                        && self.rt.plan.opts.spec > 0
+                        && std::env::var("TALUS_FN_BATCH_NO_VERIFY").ok().as_deref() != Some("1")
+                        && std::env::var("TALUS_FN_BATCH_NO_MTP").ok().as_deref() != Some("1");
+                    if use_df_batch || use_mtp_batch {
+                        let n_c = dec_slots.len();
+                        let draft_cap = ((max_t as usize) / n_c).clamp(2, 8);
+                        let want_d = draft_cap.saturating_sub(1);
+                        let mut win_bufs: Vec<Vec<i32>> = Vec::with_capacity(n_c);
+                        let mut win_pos: Vec<i32> = Vec::with_capacity(n_c);
+                        let mut win_row0: Vec<usize> = Vec::with_capacity(n_c);
+                        let mut total_rows = 0usize;
+                        for &idx in &dec_slots {
+                            let s = &self.batch.slots[idx];
+                            let room_new = (s.max_new - s.produced).max(1) as usize;
+                            let rem_t = (max_t as usize).saturating_sub(total_rows);
+                            let cap_d = want_d
+                                .min(room_new.saturating_sub(1))
+                                .min(rem_t.saturating_sub(1));
+                            let mut w = Vec::with_capacity(1 + cap_d);
+                            w.push(s.last_tok);
+                            let take = s.pending_drafts.len().min(cap_d);
+                            w.extend_from_slice(&s.pending_drafts[..take]);
+                            win_pos.push(s.pos);
+                            win_row0.push(total_rows);
+                            total_rows += w.len();
+                            win_bufs.push(w);
+                        }
+                        let windows: Vec<(usize, &[i32], i32)> = dec_slots
+                            .iter()
+                            .enumerate()
+                            .map(|(i, &idx)| (idx, win_bufs[i].as_slice(), win_pos[i]))
+                            .collect();
+                        let bprof = std::env::var("TALUS_BATCH_PROF").ok().as_deref() == Some("1");
+                        let tb0 = std::time::Instant::now();
+                        self.batch.last_quantum = QuantumKind::Decode;
+                        match self.rt.forward_batch_slots_verify(&windows, max_t, true) {
+                            Ok((preds, r_base)) => {
+                                let tv_ms = if bprof {
+                                    tb0.elapsed().as_secs_f64() * 1000.0
+                                } else {
+                                    0.0
+                                };
+                                let tc0 = if bprof {
+                                    std::time::Instant::now()
+                                } else {
+                                    tb0
+                                };
+                                let n_embd = self.rt.plan.model_cfg.n_embd.max(1) as usize;
+                                let mut still: Vec<(usize, usize, i32, i32)> =
+                                    Vec::with_capacity(n_c);
+                                let mut commit_items: Vec<(usize, usize, i32, i32)> =
+                                    Vec::with_capacity(n_c);
+                                let mut commit_err: Option<String> = None;
+                                let btrace =
+                                    std::env::var("TALUS_BATCH_TRACE").ok().as_deref() == Some("1");
+                                if btrace {
+                                    eprintln!(
+                                        "[btrace] step wins={:?} preds={:?} pos={:?}",
+                                        win_bufs, preds, win_pos
+                                    );
+                                }
+                                for (i, &idx) in dec_slots.iter().enumerate() {
+                                    let row0 = win_row0[i];
+                                    let w = &win_bufs[i];
+                                    let mut keep = 1usize;
+                                    let mut done_reason: Option<&'static str> = None;
+                                    {
+                                        let s = &self.batch.slots[idx];
+                                        let max_emit = (s.max_new - s.produced).max(1) as usize;
+                                        while keep < w.len() && keep < max_emit {
+                                            let pred_prev = preds[row0 + keep - 1];
+                                            if s.is_eos(pred_prev) {
+                                                done_reason = Some("stop");
+                                                break;
+                                            }
+                                            if pred_prev != w[keep] {
+                                                break;
+                                            }
+                                            keep += 1;
+                                        }
+                                        let last_pred = preds[row0 + keep - 1];
+                                        if done_reason.is_none() && s.is_eos(last_pred) {
+                                            done_reason = Some("stop");
+                                        } else if done_reason.is_none()
+                                            && s.produced + keep as i64 >= s.max_new
+                                        {
+                                            done_reason = Some("length");
+                                        }
+                                    }
+                                    commit_items.push((idx, row0, keep as i32, w.len() as i32));
+                                    for j in 0..keep {
+                                        self.rt.batch_lanes[idx].live_ids.push(w[j]);
+                                    }
+                                    self.rt.sync_lane_ple_prev_from_live_ids(Some(idx));
+                                    let s = &mut self.batch.slots[idx];
+                                    s.pos += keep as i32;
+                                    s.produced += keep as i64;
+                                    if w.len() > 1 {
+                                        s.drafts_offered += (w.len() - 1) as u64;
+                                        s.drafts_accepted += keep.saturating_sub(1) as u64;
+                                    }
+                                    s.pending_drafts.clear();
+                                    for j in 0..keep {
+                                        let t = preds[row0 + j];
+                                        s.recent.push(t);
+                                        s.lookup.push(t);
+                                        s.copy_proposer.push(t);
+                                        Self::emit_tok(Some(idx), t, out)?;
+                                    }
+                                    s.last_tok = preds[row0 + keep - 1];
+                                    if let Some(reason) = done_reason {
+                                        Self::emit_done(s, reason, out)?;
+                                        s.clear();
+                                        if let Some(d) = self.rt.mtp_drafter.as_mut() {
+                                            d.reset_slot(idx);
+                                        }
+                                        self.rt.touch_lane(Some(idx));
+                                    } else {
+                                        still.push((idx, row0, win_pos[i], keep as i32));
+                                    }
+                                }
+                                if let Err(e) = self.rt.commit_batch_slots(&commit_items, max_t) {
+                                    commit_err = Some(e);
+                                }
+                                if let Some(e) = commit_err {
+                                    return Err(std::io::Error::other(e));
+                                }
+                                let tc_ms = if bprof {
+                                    let _ = self.rt.sync_stream();
+                                    tc0.elapsed().as_secs_f64() * 1000.0
+                                } else {
+                                    0.0
+                                };
+                                let td0 = if bprof {
+                                    std::time::Instant::now()
+                                } else {
+                                    tb0
+                                };
+                                if !still.is_empty() && !r_base.is_null() {
+                                    let ns = still.len();
+                                    let next_cap = ((max_t as usize) / ns).clamp(2, 8);
+                                    let next_want = next_cap.saturating_sub(1) as i32;
+                                    let mut draft_bufs = vec![[0i32; 16]; ns];
+                                    if use_df_batch {
+                                        let min_p = self.rt.plan.opts.spec_min_p as f32;
+                                        let mut n_drafts = vec![0i32; ns];
+                                        let mut reqs: Vec<super::verify_mtp::TkP4SlotDraftReq> =
+                                            Vec::with_capacity(ns);
+                                        for (k, &(idx, row0, pos0, keep_i32)) in
+                                            still.iter().enumerate()
+                                        {
+                                            let max_d = next_want.min(
+                                                (self.batch.slots[idx].max_new
+                                                    - self.batch.slots[idx].produced)
+                                                    .clamp(0, i64::from(next_want))
+                                                    as i32,
+                                            );
+                                            reqs.push(super::verify_mtp::TkP4SlotDraftReq {
+                                                slot: idx as i32,
+                                                slot_mtp: (idx + 2) as *mut std::ffi::c_void,
+                                                r_rows: unsafe { r_base.add(row0 * n_embd) },
+                                                tokens: unsafe { preds.as_ptr().add(row0) },
+                                                p: i64::from(pos0),
+                                                keep: keep_i32,
+                                                max_drafts: max_d,
+                                                min_p,
+                                                drafts: draft_bufs[k].as_mut_ptr(),
+                                                n_drafts: &mut n_drafts[k],
+                                            });
+                                        }
+                                        let cs = self.rt.stream.raw().cast();
+                                        match unsafe {
+                                            super::dflash::draft_slots_batch(
+                                                &reqs,
+                                                n_embd as i64,
+                                                cs,
+                                            )
+                                        } {
+                                            Ok(true) => {
+                                                for (k, &(idx, _, _, _)) in still.iter().enumerate()
+                                                {
+                                                    let nd = (n_drafts[k].max(0) as usize).min(15);
+                                                    if nd > 0 {
+                                                        let s = &mut self.batch.slots[idx];
+                                                        s.pending_drafts.clear();
+                                                        s.pending_drafts.extend_from_slice(
+                                                            &draft_bufs[k][..nd],
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                            Ok(false) => {}
+                                            Err(e) => {
+                                                eprintln!(
+                                                "talus-qwen4exp: dflash::draft_slots_batch warn: {e}"
+                                            );
+                                            }
+                                        }
+                                    } else if use_mtp_batch {
+                                        let hc = self.rt.plan.model_cfg.hc.max(1) as usize;
+                                        let hcn = hc * n_embd;
+                                        let mtp_slots: Vec<(usize, i32, *const f32, i32)> = still
+                                            .iter()
+                                            .map(|&(idx, row0, pos0, keep_i32)| {
+                                                let last_row =
+                                                    row0 + (keep_i32 as usize).saturating_sub(1);
+                                                let anchor = preds[last_row];
+                                                let r_ptr = unsafe { r_base.add(last_row * hcn) };
+                                                let moff = self.rt.lane_mrope_offset(Some(idx));
+                                                (
+                                                    idx,
+                                                    anchor,
+                                                    r_ptr,
+                                                    (pos0 + keep_i32 + moff).max(0),
+                                                )
+                                            })
+                                            .collect();
+                                        let min_room = still
+                                            .iter()
+                                            .map(|&(idx, _, _, _)| {
+                                                (self.batch.slots[idx].max_new
+                                                    - self.batch.slots[idx].produced)
+                                                    .clamp(0, i64::from(next_want))
+                                                    as usize
+                                            })
+                                            .min()
+                                            .unwrap_or(0);
+                                        let mtp_cap = std::env::var("TALUS_MTP_MAX_STEPS")
+                                            .ok()
+                                            .and_then(|v| v.parse::<usize>().ok())
+                                            .unwrap_or(if ns <= 4 { 2 } else { 1 })
+                                            .clamp(1, 7);
+                                        let n_steps =
+                                            (next_want as usize).min(min_room).min(mtp_cap);
+                                        if n_steps > 0 {
+                                            if let (Some(w), Some(d)) = (
+                                                self.rt.mtp_weights.as_ref(),
+                                                self.rt.mtp_drafter.as_mut(),
+                                            ) {
+                                                match unsafe {
+                                                    d.draft_slots_batch(
+                                                        w,
+                                                        &mtp_slots,
+                                                        n_steps,
+                                                        &mut draft_bufs,
+                                                    )
+                                                } {
+                                                    Ok(nd) if nd > 0 => {
+                                                        for (k, &(idx, _, _, _)) in
+                                                            still.iter().enumerate()
+                                                        {
+                                                            let s = &mut self.batch.slots[idx];
+                                                            s.pending_drafts.clear();
+                                                            s.pending_drafts.extend_from_slice(
+                                                                &draft_bufs[k][..nd],
+                                                            );
+                                                        }
+                                                    }
+                                                    Ok(_) => {}
+                                                    Err(e) => {
+                                                        eprintln!(
+                                                        "talus-qwen4exp: mtp draft_slots_batch warn: {e}"
+                                                    );
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if bprof {
+                                    let td_ms = td0.elapsed().as_secs_f64() * 1000.0;
+                                    eprintln!(
+                                    "[batch_prof] c={n_c} total_t={total_rows} verify={tv_ms:.2}ms commit={tc_ms:.2}ms draft={td_ms:.2}ms"
+                                );
+                                }
+                                return Ok(());
+                            }
+                            Err(e) => {
+                                eprintln!(
+                                "talus-qwen4exp: forward_batch_slots_verify warn: {e}; falling back to 1-tok batch"
+                            );
+                            }
+                        }
+                    }
+                    let toks: Vec<i32> = dec_slots
+                        .iter()
+                        .map(|&idx| self.batch.slots[idx].last_tok)
+                        .collect();
+                    let poss: Vec<i32> = dec_slots
+                        .iter()
+                        .map(|&idx| self.batch.slots[idx].pos)
+                        .collect();
+                    self.batch.last_quantum = QuantumKind::Decode;
+                    match self
+                        .rt
+                        .forward_batch_slots(&dec_slots, &toks, &poss, max_t, true)
+                    {
+                        Ok(preds) => {
+                            for (i, &idx) in dec_slots.iter().enumerate() {
+                                let in_tok = toks[i];
+                                let next_tok = preds[i];
+                                self.rt.batch_lanes[idx].live_ids.push(in_tok);
+                                let s = &mut self.batch.slots[idx];
+                                s.pos += 1;
+                                s.produced += 1;
+                                s.last_tok = next_tok;
+                                s.recent.push(next_tok);
+                                s.lookup.push(next_tok);
+                                s.copy_proposer.push(next_tok);
+                                Self::emit_tok(Some(idx), next_tok, out)?;
+                                if s.is_eos(next_tok) || s.produced >= s.max_new {
+                                    let reason = if s.is_eos(next_tok) { "stop" } else { "length" };
+                                    Self::emit_done(s, reason, out)?;
+                                    s.clear();
+                                    self.rt.touch_lane(Some(idx));
+                                }
+                            }
+                            return Ok(());
+                        }
+                        Err(e) => {
+                            eprintln!("talus-qwen4exp: forward_batch_slots warn: {e}; falling back to single-slot");
+                        }
+                    }
+                }
+            }
+
+            // When `main_slot` is inactive and any batch slot still needs prefill/admission
+            // (`is_prefilling() || !first_emitted`), give active decoders their `decode_share`
+            // credit window between prefill chunks instead of starving them until the entire
+            // prompt completes. When `decode_share <= 0.0` (or no slot is decoding yet), finish
+            // prefilling sibling batch slots first.
+            let dec_slot = if interleave_decode {
+                self.batch.pick_next_active_decoder()
+            } else {
+                None
+            };
+            let pf_slot = if dec_slot.is_none() && !self.batch.main_slot.active {
+                self.batch
+                    .slots
+                    .iter()
+                    .enumerate()
+                    .find(|(_, s)| s.active && (s.is_prefilling() || !s.first_emitted))
+                    .map(|(i, _)| Some(i))
+            } else {
+                None
+            };
+            let Some(slot_id) = dec_slot
+                .or(pf_slot)
+                .or_else(|| self.batch.pick_next_active())
+            else {
+                return Ok(());
+            };
+            let spec_k = self.rt.plan.opts.spec.clamp(0, (max_t - 1).max(0)) as usize;
+            let active_batch_slots = self.batch.slots.iter().filter(|s| s.active).count();
+            let has_other_decoder = !self.batch.main_slot.active
+                && self.batch.decode_share > 0.0
+                && self.batch.has_active_decoder();
+            let bslot = match slot_id {
+                None => &mut self.batch.main_slot,
+                Some(idx) => &mut self.batch.slots[idx],
+            };
+            if bslot.stop_requested {
+                Self::emit_prefill_cancel(bslot, out)?;
+                bslot.clear();
+                self.rt.touch_lane(slot_id);
+                return Ok(());
+            }
+            let no_graph = std::env::var("TALUS_FN_NO_GRAPH").ok().as_deref() == Some("1");
+            // Cooperative chunked prefill quantum:
+            //  - For remaining prompt >= 16 tokens with `OwnedPrefill` + all experts resident:
+            //    batched WMMA/hipBLASLt GEMM prefill (up to 512 tokens per quantum).
+            //  - For short prompts (< 16 tokens): 8-token decode window + `gdn_commit_layers`.
+            // Exact-prompt greedy checkpoint hit: skip prefill entirely and emit the cached first token.
+            if !bslot.first_emitted && !bslot.is_prefilling() {
+                if let Some(tok) = bslot.exact_pred.take() {
                     bslot.last_tok = tok;
                     bslot.prefill_done_at = Some(std::time::Instant::now());
                     let prompt_ms = bslot
@@ -6946,731 +7518,363 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
                     let finished_now = bslot.produced >= bslot.max_new || bslot.is_eos(tok);
                     let reason = if bslot.is_eos(tok) { "stop" } else { "length" };
                     let cont = i32::from(!finished_now);
-                    if bslot.from_bprefill {
-                        Self::emit(out, &format!("BPT {s_idx} {tok}"))?;
-                        Self::emit(
-                            out,
-                            &format!(
-                                "BPDONE {s_idx} {prompt_total} {prompt_ms:.1} 0.0 {reason} {cache_n}"
+                    match slot_id {
+                        None => {
+                            Self::emit(out, &format!("T {tok}"))?;
+                            if finished_now {
+                                Self::emit_done(bslot, reason, out)?;
+                            }
+                        }
+                        Some(s) if bslot.from_bprefill => {
+                            Self::emit(out, &format!("BPT {s} {tok}"))?;
+                            Self::emit(
+                                out,
+                                &format!(
+                                "BPDONE {s} {prompt_total} {prompt_ms:.1} 0.0 {reason} {cache_n}"
                             ),
-                        )?;
-                        Self::emit(out, &format!("BPADMIT {s_idx} {cont}"))?;
-                    } else {
-                        Self::emit(out, &format!("T {tok}"))?;
-                        Self::emit(
+                            )?;
+                            Self::emit(out, &format!("BPADMIT {s} {cont}"))?;
+                        }
+                        Some(s) => {
+                            Self::emit(out, &format!("T {tok}"))?;
+                            Self::emit(
                             out,
                             &format!(
                                 "DONE 1 {prompt_total} {prompt_ms:.1} 0.0 {reason} 0 0 {cache_n} 0 0 0 0 0.0 {prompt_new}"
                             ),
                         )?;
-                        Self::emit(out, &format!("BADM {s_idx} {cont}"))?;
+                            Self::emit(out, &format!("BADM {s} {cont}"))?;
+                        }
                     }
                     if finished_now {
                         bslot.clear();
-                        self.rt.touch_lane(Some(s_idx));
+                        self.rt.touch_lane(slot_id);
                     } else {
-                        bslot.need_solo_exact_df = bslot.pic_rows.is_none();
-                    }
-                }
-                if flushed_any {
-                    let now = std::time::Instant::now();
-                    let cap = *self
-                        .coalesce_cap
-                        .get_or_insert(now + std::time::Duration::from_millis(6));
-                    self.coalesce_until =
-                        Some((now + std::time::Duration::from_millis(3)).min(cap));
-                    return Ok(());
-                }
-            }
-        }
-        self.coalesce_until = None;
-        self.coalesce_cap = None;
-
-        // True batched multi-slot decode: when 2+ batch slots are ready to decode (greedy,
-        // no prefill/stop/main active), step ALL of them in ONE forward pass so weights are
-        // read ONCE for all C slots instead of C separate passes.
-        if all_res && run_post && has_va && !self.batch.main_slot.active {
-            let any_prefilling = self
-                .batch
-                .slots
-                .iter()
-                .any(|s| s.active && (s.is_prefilling() || !s.first_emitted));
-            let mut dec_slots: Vec<usize> = Vec::new();
-            if !any_prefilling {
-                for (idx, s) in self.batch.slots.iter().enumerate() {
-                    if s.active
-                        && !s.is_prefilling()
-                        && !s.stop_requested
-                        && s.first_emitted
-                        && s.exact_pred.is_none()
-                        && s.samp.is_greedy()
-                        && !s.samp.has_penalties(&s.recent)
-                        && s.bias.is_empty()
-                    {
-                        dec_slots.push(idx);
-                    }
-                }
-            }
-            if dec_slots.len() >= 2 && (dec_slots.len() as i32) <= max_t {
-                for &idx in &dec_slots {
-                    self.batch.slots[idx].need_solo_exact_df = false;
-                }
-                let use_df_batch = super::dflash::use_for_batch_n(dec_slots.len())
-                    && self.rt.plan.opts.spec > 0
-                    && std::env::var("TALUS_FN_BATCH_NO_VERIFY").ok().as_deref() != Some("1");
-                let use_mtp_batch = !use_df_batch
-                    && self.rt.plan.opts.batch_mtp
-                    && self.rt.mtp_weights.is_some()
-                    && self.rt.mtp_drafter.is_some()
-                    && self.rt.plan.opts.spec > 0
-                    && std::env::var("TALUS_FN_BATCH_NO_VERIFY").ok().as_deref() != Some("1")
-                    && std::env::var("TALUS_FN_BATCH_NO_MTP").ok().as_deref() != Some("1");
-                if use_df_batch || use_mtp_batch {
-                    let n_c = dec_slots.len();
-                    let draft_cap = ((max_t as usize) / n_c).clamp(2, 8);
-                    let want_d = draft_cap.saturating_sub(1);
-                    let mut win_bufs: Vec<Vec<i32>> = Vec::with_capacity(n_c);
-                    let mut win_pos: Vec<i32> = Vec::with_capacity(n_c);
-                    let mut win_row0: Vec<usize> = Vec::with_capacity(n_c);
-                    let mut total_rows = 0usize;
-                    for &idx in &dec_slots {
-                        let s = &self.batch.slots[idx];
-                        let room_new = (s.max_new - s.produced).max(1) as usize;
-                        let rem_t = (max_t as usize).saturating_sub(total_rows);
-                        let cap_d = want_d
-                            .min(room_new.saturating_sub(1))
-                            .min(rem_t.saturating_sub(1));
-                        let mut w = Vec::with_capacity(1 + cap_d);
-                        w.push(s.last_tok);
-                        let take = s.pending_drafts.len().min(cap_d);
-                        w.extend_from_slice(&s.pending_drafts[..take]);
-                        win_pos.push(s.pos);
-                        win_row0.push(total_rows);
-                        total_rows += w.len();
-                        win_bufs.push(w);
-                    }
-                    let windows: Vec<(usize, &[i32], i32)> = dec_slots
-                        .iter()
-                        .enumerate()
-                        .map(|(i, &idx)| (idx, win_bufs[i].as_slice(), win_pos[i]))
-                        .collect();
-                    let bprof = std::env::var("TALUS_BATCH_PROF").ok().as_deref() == Some("1");
-                    let tb0 = std::time::Instant::now();
-                    match self.rt.forward_batch_slots_verify(&windows, max_t, true) {
-                        Ok((preds, r_base)) => {
-                            let tv_ms = if bprof {
-                                tb0.elapsed().as_secs_f64() * 1000.0
-                            } else {
+                        let is_solo_slot = slot_id.is_none() || active_batch_slots <= 1;
+                        let sampled = !bslot.samp.is_greedy();
+                        let stop_toks = bslot.samp.stop_tokens.clone();
+                        let ignore_eos = bslot.ignore_eos;
+                        let copy_cap = ((max_t - 1).max(0) as usize)
+                            .min((bslot.max_new - bslot.produced).max(0) as usize)
+                            as i32;
+                        let planned_copy = bslot.copy_proposer.plan_next(copy_cap, sampled, |t| {
+                            !ignore_eos && (t == 248_044 || t == 248_046 || stop_toks.contains(&t))
+                        });
+                        if super::dflash::is_active() && spec_k > 0 && is_solo_slot {
+                            let df_key = match slot_id {
+                                None => std::ptr::dangling_mut::<std::ffi::c_void>(),
+                                Some(idx) => (idx + 2) as *mut std::ffi::c_void,
+                            };
+                            super::dflash::note_solo_mtp(df_key);
+                            let tau = if bslot.samp.is_greedy() {
                                 0.0
-                            };
-                            let tc0 = if bprof {
-                                std::time::Instant::now()
                             } else {
-                                tb0
+                                bslot.samp.temp.max(0.0)
                             };
-                            let n_embd = self.rt.plan.model_cfg.n_embd.max(1) as usize;
-                            let mut still: Vec<(usize, usize, i32, i32)> = Vec::with_capacity(n_c);
-                            let mut commit_items: Vec<(usize, usize, i32, i32)> =
-                                Vec::with_capacity(n_c);
-                            let mut commit_err: Option<String> = None;
-                            let btrace =
-                                std::env::var("TALUS_BATCH_TRACE").ok().as_deref() == Some("1");
-                            if btrace {
-                                eprintln!(
-                                    "[btrace] step wins={:?} preds={:?} pos={:?}",
-                                    win_bufs, preds, win_pos
+                            unsafe {
+                                super::dflash::set_sampling(
+                                    df_key,
+                                    tau,
+                                    bslot.rng.next_u64() as u32,
                                 );
                             }
-                            for (i, &idx) in dec_slots.iter().enumerate() {
-                                let row0 = win_row0[i];
-                                let w = &win_bufs[i];
-                                let mut keep = 1usize;
-                                let mut done_reason: Option<&'static str> = None;
-                                {
-                                    let s = &self.batch.slots[idx];
-                                    let max_emit = (s.max_new - s.produced).max(1) as usize;
-                                    while keep < w.len() && keep < max_emit {
-                                        let pred_prev = preds[row0 + keep - 1];
-                                        if s.is_eos(pred_prev) {
-                                            done_reason = Some("stop");
-                                            break;
-                                        }
-                                        if pred_prev != w[keep] {
-                                            break;
-                                        }
-                                        keep += 1;
-                                    }
-                                    let last_pred = preds[row0 + keep - 1];
-                                    if done_reason.is_none() && s.is_eos(last_pred) {
-                                        done_reason = Some("stop");
-                                    } else if done_reason.is_none()
-                                        && s.produced + keep as i64 >= s.max_new
-                                    {
-                                        done_reason = Some("length");
-                                    }
-                                }
-                                commit_items.push((idx, row0, keep as i32, w.len() as i32));
-                                for j in 0..keep {
-                                    self.rt.batch_lanes[idx].live_ids.push(w[j]);
-                                }
-                                self.rt.sync_lane_ple_prev_from_live_ids(Some(idx));
-                                let s = &mut self.batch.slots[idx];
-                                s.pos += keep as i32;
-                                s.produced += keep as i64;
-                                if w.len() > 1 {
-                                    s.drafts_offered += (w.len() - 1) as u64;
-                                    s.drafts_accepted += keep.saturating_sub(1) as u64;
-                                }
-                                s.pending_drafts.clear();
-                                for j in 0..keep {
-                                    let t = preds[row0 + j];
-                                    s.recent.push(t);
-                                    s.lookup.push(t);
-                                    s.copy_proposer.push(t);
-                                    Self::emit_tok(Some(idx), t, out)?;
-                                }
-                                s.last_tok = preds[row0 + keep - 1];
-                                if let Some(reason) = done_reason {
-                                    Self::emit_done(s, reason, out)?;
-                                    s.clear();
-                                    if let Some(d) = self.rt.mtp_drafter.as_mut() {
-                                        d.reset_slot(idx);
-                                    }
-                                    self.rt.touch_lane(Some(idx));
+                            let df_max = (super::dflash::solo_max_drafts() as usize)
+                                .max(spec_k)
+                                .min((max_t - 1).max(1) as usize)
+                                .min(15);
+                            let k_want = if planned_copy {
+                                1
+                            } else {
+                                df_max.min((bslot.max_new - bslot.produced).max(0) as usize) as i32
+                            };
+                            if k_want > 0 {
+                                let mut df_out = [0i32; 16];
+                                let mut df_hq = [0i32; 16 * super::verify_mtp::K_SPEC_Q_STRIDE];
+                                let out_hq_ptr = if sampled {
+                                    df_hq.as_mut_ptr()
                                 } else {
-                                    still.push((idx, row0, win_pos[i], keep as i32));
-                                }
-                            }
-                            if let Err(e) = self.rt.commit_batch_slots(&commit_items, max_t) {
-                                commit_err = Some(e);
-                            }
-                            if let Some(e) = commit_err {
-                                return Err(std::io::Error::other(e));
-                            }
-                            let tc_ms = if bprof {
-                                let _ = self.rt.sync_stream();
-                                tc0.elapsed().as_secs_f64() * 1000.0
-                            } else {
-                                0.0
-                            };
-                            let td0 = if bprof {
-                                std::time::Instant::now()
-                            } else {
-                                tb0
-                            };
-                            if !still.is_empty() && !r_base.is_null() {
-                                let ns = still.len();
-                                let next_cap = ((max_t as usize) / ns).clamp(2, 8);
-                                let next_want = next_cap.saturating_sub(1) as i32;
-                                let mut draft_bufs = vec![[0i32; 16]; ns];
-                                if use_df_batch {
-                                    let min_p = self.rt.plan.opts.spec_min_p as f32;
-                                    let mut n_drafts = vec![0i32; ns];
-                                    let mut reqs: Vec<super::verify_mtp::TkP4SlotDraftReq> =
-                                        Vec::with_capacity(ns);
-                                    for (k, &(idx, row0, pos0, keep_i32)) in
-                                        still.iter().enumerate()
-                                    {
-                                        let max_d = next_want.min(
-                                            (self.batch.slots[idx].max_new
-                                                - self.batch.slots[idx].produced)
-                                                .clamp(0, i64::from(next_want))
-                                                as i32,
-                                        );
-                                        reqs.push(super::verify_mtp::TkP4SlotDraftReq {
-                                            slot: idx as i32,
-                                            slot_mtp: (idx + 2) as *mut std::ffi::c_void,
-                                            r_rows: unsafe { r_base.add(row0 * n_embd) },
-                                            tokens: unsafe { preds.as_ptr().add(row0) },
-                                            p: i64::from(pos0),
-                                            keep: keep_i32,
-                                            max_drafts: max_d,
-                                            min_p,
-                                            drafts: draft_bufs[k].as_mut_ptr(),
-                                            n_drafts: &mut n_drafts[k],
-                                        });
-                                    }
-                                    let cs = self.rt.stream.raw().cast();
-                                    match unsafe {
-                                        super::dflash::draft_slots_batch(&reqs, n_embd as i64, cs)
-                                    } {
-                                        Ok(true) => {
-                                            for (k, &(idx, _, _, _)) in still.iter().enumerate() {
-                                                let nd = (n_drafts[k].max(0) as usize).min(15);
-                                                if nd > 0 {
-                                                    let s = &mut self.batch.slots[idx];
-                                                    s.pending_drafts.clear();
-                                                    s.pending_drafts
-                                                        .extend_from_slice(&draft_bufs[k][..nd]);
-                                                }
-                                            }
-                                        }
-                                        Ok(false) => {}
-                                        Err(e) => {
-                                            eprintln!(
-                                                "talus-qwen4exp: dflash::draft_slots_batch warn: {e}"
+                                    std::ptr::null_mut()
+                                };
+                                let min_p = self.rt.plan.opts.spec_min_p as f32;
+                                let cs = self.rt.stream.raw().cast();
+                                if let Ok(Some(nd)) = unsafe {
+                                    super::dflash::draft_solo_exact(
+                                        df_key,
+                                        prompt_total as i64,
+                                        tok,
+                                        k_want,
+                                        min_p,
+                                        &mut df_out,
+                                        None,
+                                        out_hq_ptr,
+                                        cs,
+                                    )
+                                } {
+                                    if !planned_copy && nd > 0 {
+                                        bslot.pending_drafts.clear();
+                                        bslot
+                                            .pending_drafts
+                                            .extend_from_slice(&df_out[..nd as usize]);
+                                        bslot.pending_draft_hq.clear();
+                                        if sampled {
+                                            bslot.pending_draft_hq.extend_from_slice(
+                                                &df_hq[..(nd as usize)
+                                                    * super::verify_mtp::K_SPEC_Q_STRIDE],
                                             );
                                         }
                                     }
-                                } else if use_mtp_batch {
-                                    let hc = self.rt.plan.model_cfg.hc.max(1) as usize;
-                                    let hcn = hc * n_embd;
-                                    let mtp_slots: Vec<(usize, i32, *const f32, i32)> = still
-                                        .iter()
-                                        .map(|&(idx, row0, pos0, keep_i32)| {
-                                            let last_row =
-                                                row0 + (keep_i32 as usize).saturating_sub(1);
-                                            let anchor = preds[last_row];
-                                            let r_ptr = unsafe { r_base.add(last_row * hcn) };
-                                            let moff = self.rt.lane_mrope_offset(Some(idx));
-                                            (idx, anchor, r_ptr, (pos0 + keep_i32 + moff).max(0))
-                                        })
-                                        .collect();
-                                    let min_room = still
-                                        .iter()
-                                        .map(|&(idx, _, _, _)| {
-                                            (self.batch.slots[idx].max_new
-                                                - self.batch.slots[idx].produced)
-                                                .clamp(0, i64::from(next_want))
-                                                as usize
-                                        })
-                                        .min()
-                                        .unwrap_or(0);
-                                    let mtp_cap = std::env::var("TALUS_MTP_MAX_STEPS")
-                                        .ok()
-                                        .and_then(|v| v.parse::<usize>().ok())
-                                        .unwrap_or(if ns <= 4 { 2 } else { 1 })
-                                        .clamp(1, 7);
-                                    let n_steps = (next_want as usize).min(min_room).min(mtp_cap);
-                                    if n_steps > 0 {
-                                        if let (Some(w), Some(d)) = (
-                                            self.rt.mtp_weights.as_ref(),
-                                            self.rt.mtp_drafter.as_mut(),
-                                        ) {
-                                            match unsafe {
-                                                d.draft_slots_batch(
-                                                    w,
-                                                    &mtp_slots,
-                                                    n_steps,
-                                                    &mut draft_bufs,
-                                                )
-                                            } {
-                                                Ok(nd) if nd > 0 => {
-                                                    for (k, &(idx, _, _, _)) in
-                                                        still.iter().enumerate()
-                                                    {
-                                                        let s = &mut self.batch.slots[idx];
-                                                        s.pending_drafts.clear();
-                                                        s.pending_drafts.extend_from_slice(
-                                                            &draft_bufs[k][..nd],
-                                                        );
-                                                    }
-                                                }
-                                                Ok(_) => {}
-                                                Err(e) => {
-                                                    eprintln!(
-                                                        "talus-qwen4exp: mtp draft_slots_batch warn: {e}"
-                                                    );
-                                                }
-                                            }
-                                        }
-                                    }
                                 }
                             }
-                            if bprof {
-                                let td_ms = td0.elapsed().as_secs_f64() * 1000.0;
-                                eprintln!(
-                                    "[batch_prof] c={n_c} total_t={total_rows} verify={tv_ms:.2}ms commit={tc_ms:.2}ms draft={td_ms:.2}ms"
-                                );
-                            }
-                            return Ok(());
-                        }
-                        Err(e) => {
-                            eprintln!(
-                                "talus-qwen4exp: forward_batch_slots_verify warn: {e}; falling back to 1-tok batch"
-                            );
                         }
                     }
-                }
-                let toks: Vec<i32> = dec_slots
-                    .iter()
-                    .map(|&idx| self.batch.slots[idx].last_tok)
-                    .collect();
-                let poss: Vec<i32> = dec_slots
-                    .iter()
-                    .map(|&idx| self.batch.slots[idx].pos)
-                    .collect();
-                match self
-                    .rt
-                    .forward_batch_slots(&dec_slots, &toks, &poss, max_t, true)
-                {
-                    Ok(preds) => {
-                        for (i, &idx) in dec_slots.iter().enumerate() {
-                            let in_tok = toks[i];
-                            let next_tok = preds[i];
-                            self.rt.batch_lanes[idx].live_ids.push(in_tok);
-                            let s = &mut self.batch.slots[idx];
-                            s.pos += 1;
-                            s.produced += 1;
-                            s.last_tok = next_tok;
-                            s.recent.push(next_tok);
-                            s.lookup.push(next_tok);
-                            s.copy_proposer.push(next_tok);
-                            Self::emit_tok(Some(idx), next_tok, out)?;
-                            if s.is_eos(next_tok) || s.produced >= s.max_new {
-                                let reason = if s.is_eos(next_tok) { "stop" } else { "length" };
-                                Self::emit_done(s, reason, out)?;
-                                s.clear();
-                                self.rt.touch_lane(Some(idx));
-                            }
-                        }
-                        return Ok(());
-                    }
-                    Err(e) => {
-                        eprintln!("talus-qwen4exp: forward_batch_slots warn: {e}; falling back to single-slot");
-                    }
+                    return Ok(());
                 }
             }
-        }
-
-        // When `main_slot` is inactive and any batch slot still needs prefill/admission
-        // (`is_prefilling() || !first_emitted`), finish prefilling sibling batch slots BEFORE
-        // decoding any already-prefilled batch slot (matches `engine.rs:3648` `any_prefilling()`).
-        let pf_slot = if !self.batch.main_slot.active {
-            self.batch
-                .slots
-                .iter()
-                .enumerate()
-                .find(|(_, s)| s.active && (s.is_prefilling() || !s.first_emitted))
-                .map(|(i, _)| Some(i))
-        } else {
-            None
-        };
-        let Some(slot_id) = pf_slot.or_else(|| self.batch.pick_next_active()) else {
-            return Ok(());
-        };
-        let spec_k = self.rt.plan.opts.spec.clamp(0, (max_t - 1).max(0)) as usize;
-        let active_batch_slots = self.batch.slots.iter().filter(|s| s.active).count();
-        let bslot = match slot_id {
-            None => &mut self.batch.main_slot,
-            Some(idx) => &mut self.batch.slots[idx],
-        };
-        if bslot.stop_requested {
-            Self::emit_prefill_cancel(bslot, out)?;
-            bslot.clear();
-            self.rt.touch_lane(slot_id);
-            return Ok(());
-        }
-        let no_graph = std::env::var("TALUS_FN_NO_GRAPH").ok().as_deref() == Some("1");
-        // Cooperative chunked prefill quantum:
-        //  - For remaining prompt >= 16 tokens with `OwnedPrefill` + all experts resident:
-        //    batched WMMA/hipBLASLt GEMM prefill (up to 512 tokens per quantum).
-        //  - For short prompts (< 16 tokens): 8-token decode window + `gdn_commit_layers`.
-        // Exact-prompt greedy checkpoint hit: skip prefill entirely and emit the cached first token.
-        if !bslot.first_emitted && !bslot.is_prefilling() {
-            if let Some(tok) = bslot.exact_pred.take() {
-                bslot.last_tok = tok;
-                bslot.prefill_done_at = Some(std::time::Instant::now());
-                let prompt_ms = bslot
-                    .prefill_done_at
-                    .unwrap_or_else(std::time::Instant::now)
-                    .saturating_duration_since(bslot.t0)
-                    .as_secs_f64()
-                    * 1000.0;
-                let prompt_total = bslot.prompt.len();
-                let cache_n = bslot.reused_tokens.min(prompt_total);
-                let prompt_new = prompt_total.saturating_sub(cache_n);
-                bslot.produced += 1;
-                bslot.first_emitted = true;
-                bslot.recent.push(tok);
-                bslot.lookup.push(tok);
-                bslot.copy_proposer.push(tok);
-                let finished_now = bslot.produced >= bslot.max_new || bslot.is_eos(tok);
-                let reason = if bslot.is_eos(tok) { "stop" } else { "length" };
-                let cont = i32::from(!finished_now);
-                match slot_id {
-                    None => {
-                        Self::emit(out, &format!("T {tok}"))?;
-                        if finished_now {
-                            Self::emit_done(bslot, reason, out)?;
+            if bslot.is_prefilling() {
+                self.batch.last_quantum = QuantumKind::Prefill;
+                let rem = bslot.prompt.len() - bslot.prompt_pos;
+                let use_owned_pf = self.rt.owned_prefill.is_some()
+                    && all_res
+                    && rem >= super::prefill_owned::OWNED_PREFILL_MIN_CHUNK
+                    && std::env::var("TALUS_FN_NO_OWNED_PREFILL").ok().as_deref() != Some("1");
+                let chunk_cap = if use_owned_pf {
+                    let max_pf = self
+                        .rt
+                        .owned_prefill
+                        .as_ref()
+                        .map(|p| p.max_chunk)
+                        .unwrap_or(super::prefill_owned::OWNED_PREFILL_MAX_CHUNK);
+                    if has_other_decoder {
+                        let interleave_cap = prefill_interleave_chunk_cap()
+                            .clamp(super::prefill_owned::OWNED_PREFILL_MIN_CHUNK, max_pf);
+                        if rem <= interleave_cap.saturating_mul(3) / 2 {
+                            max_pf
+                        } else {
+                            interleave_cap
                         }
+                    } else {
+                        max_pf
                     }
-                    Some(s) if bslot.from_bprefill => {
-                        Self::emit(out, &format!("BPT {s} {tok}"))?;
-                        Self::emit(
-                            out,
-                            &format!(
-                                "BPDONE {s} {prompt_total} {prompt_ms:.1} 0.0 {reason} {cache_n}"
-                            ),
-                        )?;
-                        Self::emit(out, &format!("BPADMIT {s} {cont}"))?;
-                    }
-                    Some(s) => {
-                        Self::emit(out, &format!("T {tok}"))?;
-                        Self::emit(
-                            out,
-                            &format!(
-                                "DONE 1 {prompt_total} {prompt_ms:.1} 0.0 {reason} 0 0 {cache_n} 0 0 0 0 0.0 {prompt_new}"
-                            ),
-                        )?;
-                        Self::emit(out, &format!("BADM {s} {cont}"))?;
-                    }
-                }
-                if finished_now {
-                    bslot.clear();
-                    self.rt.touch_lane(slot_id);
                 } else {
-                    let is_solo_slot = slot_id.is_none() || active_batch_slots <= 1;
-                    let sampled = !bslot.samp.is_greedy();
-                    let stop_toks = bslot.samp.stop_tokens.clone();
-                    let ignore_eos = bslot.ignore_eos;
-                    let copy_cap = ((max_t - 1).max(0) as usize)
-                        .min((bslot.max_new - bslot.produced).max(0) as usize)
-                        as i32;
-                    let planned_copy = bslot.copy_proposer.plan_next(copy_cap, sampled, |t| {
-                        !ignore_eos && (t == 248_044 || t == 248_046 || stop_toks.contains(&t))
-                    });
-                    if super::dflash::is_active() && spec_k > 0 && is_solo_slot {
-                        let df_key = match slot_id {
-                            None => std::ptr::dangling_mut::<std::ffi::c_void>(),
-                            Some(idx) => (idx + 2) as *mut std::ffi::c_void,
-                        };
-                        super::dflash::note_solo_mtp(df_key);
-                        let tau = if bslot.samp.is_greedy() {
-                            0.0
-                        } else {
-                            bslot.samp.temp.max(0.0)
-                        };
-                        unsafe {
-                            super::dflash::set_sampling(df_key, tau, bslot.rng.next_u64() as u32);
+                    max_t.clamp(1, 8) as usize
+                };
+                let end = (bslot.prompt_pos + chunk_cap).min(bslot.prompt.len());
+                let chunk: Vec<i32> = bslot.prompt[bslot.prompt_pos..end].to_vec();
+                let pos = bslot.pos;
+                let is_last_chunk = end == bslot.prompt.len();
+                let used_owned_pf;
+                let step_res = if use_owned_pf {
+                    used_owned_pf = true;
+                    let mut pf = self.rt.owned_prefill.take().unwrap();
+                    let pic = bslot
+                        .pic_rows
+                        .as_deref()
+                        .map(|r| (r, bslot.pic_row_of.as_slice(), bslot.pic_mrope.as_slice()));
+                    let res = pf.run_chunk_with_pic(
+                        self.rt,
+                        slot_id,
+                        &chunk,
+                        pos,
+                        bslot.prompt.len() as i64,
+                        max_t,
+                        is_last_chunk,
+                        pic,
+                    );
+                    self.rt.owned_prefill = Some(pf);
+                    res
+                } else {
+                    used_owned_pf = false;
+                    let use_win = !no_graph && chunk.len() > 1 && has_va && (!run_post || all_res);
+                    if use_win {
+                        self.rt
+                            .stage_ple_window_slot(slot_id, &chunk)
+                            .and_then(|_| {
+                                self.rt
+                                    .forward_window_slot(slot_id, &chunk, pos, max_t, run_post)
+                            })
+                            .and_then(|preds| {
+                                self.rt.commit_window_slot(
+                                    slot_id,
+                                    chunk.len() as i32,
+                                    chunk.len() as i32,
+                                    max_t,
+                                )?;
+                                Ok(*preds.last().unwrap_or(&0))
+                            })
+                    } else {
+                        let mut last_pred = 0i32;
+                        let mut p = pos;
+                        let mut err = None;
+                        for &tok in &chunk {
+                            match self.rt.stage_ple_token_slot(slot_id, tok).and_then(|_| {
+                                self.rt.forward_token_slot(slot_id, tok, p, max_t, run_post)
+                            }) {
+                                Ok(pred) => {
+                                    last_pred = pred;
+                                    p += 1;
+                                }
+                                Err(e) => {
+                                    err = Some(e);
+                                    break;
+                                }
+                            }
                         }
-                        let df_max = (super::dflash::solo_max_drafts() as usize)
-                            .max(spec_k)
-                            .min((max_t - 1).max(1) as usize)
-                            .min(15);
-                        let k_want = if planned_copy {
-                            1
-                        } else {
-                            df_max.min((bslot.max_new - bslot.produced).max(0) as usize) as i32
-                        };
-                        if k_want > 0 {
-                            let mut df_out = [0i32; 16];
-                            let mut df_hq = [0i32; 16 * super::verify_mtp::K_SPEC_Q_STRIDE];
-                            let out_hq_ptr = if sampled {
-                                df_hq.as_mut_ptr()
-                            } else {
-                                std::ptr::null_mut()
-                            };
-                            let min_p = self.rt.plan.opts.spec_min_p as f32;
+                        match err {
+                            Some(e) => Err(e),
+                            None => Ok(last_pred),
+                        }
+                    }
+                };
+                match step_res {
+                    Ok(pred) => {
+                        if !used_owned_pf && super::dflash::is_active() {
                             let cs = self.rt.stream.raw().cast();
-                            if let Ok(Some(nd)) = unsafe {
-                                super::dflash::draft_solo_exact(
+                            let df_key = match slot_id {
+                                None => std::ptr::dangling_mut::<std::ffi::c_void>(),
+                                Some(idx) => (idx + 2) as *mut std::ffi::c_void,
+                            };
+                            if let Err(e) = unsafe {
+                                super::dflash::prefill(
                                     df_key,
-                                    prompt_total as i64,
-                                    tok,
-                                    k_want,
-                                    min_p,
-                                    &mut df_out,
-                                    None,
-                                    out_hq_ptr,
+                                    chunk.len() as i64,
+                                    i64::from(pos),
+                                    bslot.prompt.len() as i64,
                                     cs,
                                 )
                             } {
-                                if !planned_copy && nd > 0 {
-                                    bslot.pending_drafts.clear();
-                                    bslot
-                                        .pending_drafts
-                                        .extend_from_slice(&df_out[..nd as usize]);
-                                    bslot.pending_draft_hq.clear();
-                                    if sampled {
-                                        bslot.pending_draft_hq.extend_from_slice(
-                                            &df_hq[..(nd as usize)
-                                                * super::verify_mtp::K_SPEC_Q_STRIDE],
-                                        );
+                                eprintln!("talus-qwen4exp: dflash::prefill warn: {e}");
+                            }
+                        }
+                        match slot_id {
+                            None => self.rt.main_lane.live_ids.extend_from_slice(&chunk),
+                            Some(idx) => {
+                                self.rt.batch_lanes[idx].live_ids.extend_from_slice(&chunk)
+                            }
+                        }
+                        self.rt.sync_lane_ple_prev_from_live_ids(slot_id);
+                        bslot.prompt_pos = end;
+                        bslot.pos += chunk.len() as i32;
+                        bslot.last_tok = pred;
+                        if !bslot.is_prefilling() {
+                            bslot.prefill_done_at = Some(std::time::Instant::now());
+                            let want_ckpt = bslot.pic_rows.is_none()
+                                && bslot.prompt.len() >= 16
+                                && bslot.prompt.len() > bslot.reused_tokens + 16;
+                            // Prompt finished: sample first token if non-greedy/biased/penalized.
+                            let need_host = !bslot.samp.is_greedy()
+                                || bslot.samp.has_penalties(&bslot.recent)
+                                || !bslot.bias.is_empty();
+                            if need_host {
+                                let use_gpu_samp = !bslot.samp.is_greedy()
+                                    && !bslot.samp.has_penalties(&bslot.recent)
+                                    && bslot.bias.is_empty()
+                                    && self.rt.p3.is_some();
+                                let sres = if use_gpu_samp {
+                                    self.rt
+                                        .sample_head_logits_gpu_one(&bslot.samp, bslot.pos as u64)
+                                } else {
+                                    self.rt.sample_from_head_logits(
+                                        &bslot.samp,
+                                        &bslot.recent,
+                                        &mut bslot.rng,
+                                        &bslot.bias,
+                                    )
+                                };
+                                match sres {
+                                    Ok(t) => bslot.last_tok = t,
+                                    Err(e) => {
+                                        Self::emit_prefill_err(
+                                            bslot.from_bprefill,
+                                            slot_id,
+                                            &e,
+                                            out,
+                                        )?;
+                                        bslot.clear();
+                                        return Ok(());
                                     }
                                 }
                             }
-                        }
-                    }
-                }
-                return Ok(());
-            }
-        }
-        if bslot.is_prefilling() {
-            let rem = bslot.prompt.len() - bslot.prompt_pos;
-            let use_owned_pf = self.rt.owned_prefill.is_some()
-                && all_res
-                && rem >= super::prefill_owned::OWNED_PREFILL_MIN_CHUNK
-                && std::env::var("TALUS_FN_NO_OWNED_PREFILL").ok().as_deref() != Some("1");
-            let chunk_cap = if use_owned_pf {
-                self.rt
-                    .owned_prefill
-                    .as_ref()
-                    .map(|p| p.max_chunk)
-                    .unwrap_or(super::prefill_owned::OWNED_PREFILL_MAX_CHUNK)
-            } else {
-                max_t.clamp(1, 8) as usize
-            };
-            let end = (bslot.prompt_pos + chunk_cap).min(bslot.prompt.len());
-            let chunk: Vec<i32> = bslot.prompt[bslot.prompt_pos..end].to_vec();
-            let pos = bslot.pos;
-            let is_last_chunk = end == bslot.prompt.len();
-            let used_owned_pf;
-            let step_res = if use_owned_pf {
-                used_owned_pf = true;
-                let mut pf = self.rt.owned_prefill.take().unwrap();
-                let pic = bslot
-                    .pic_rows
-                    .as_deref()
-                    .map(|r| (r, bslot.pic_row_of.as_slice(), bslot.pic_mrope.as_slice()));
-                let res = pf.run_chunk_with_pic(
-                    self.rt,
-                    slot_id,
-                    &chunk,
-                    pos,
-                    bslot.prompt.len() as i64,
-                    max_t,
-                    is_last_chunk,
-                    pic,
-                );
-                self.rt.owned_prefill = Some(pf);
-                res
-            } else {
-                used_owned_pf = false;
-                let use_win = !no_graph && chunk.len() > 1 && has_va && (!run_post || all_res);
-                if use_win {
-                    self.rt
-                        .stage_ple_window_slot(slot_id, &chunk)
-                        .and_then(|_| {
-                            self.rt
-                                .forward_window_slot(slot_id, &chunk, pos, max_t, run_post)
-                        })
-                        .and_then(|preds| {
-                            self.rt.commit_window_slot(
-                                slot_id,
-                                chunk.len() as i32,
-                                chunk.len() as i32,
-                                max_t,
-                            )?;
-                            Ok(*preds.last().unwrap_or(&0))
-                        })
-                } else {
-                    let mut last_pred = 0i32;
-                    let mut p = pos;
-                    let mut err = None;
-                    for &tok in &chunk {
-                        match self.rt.stage_ple_token_slot(slot_id, tok).and_then(|_| {
-                            self.rt.forward_token_slot(slot_id, tok, p, max_t, run_post)
-                        }) {
-                            Ok(pred) => {
-                                last_pred = pred;
-                                p += 1;
-                            }
-                            Err(e) => {
-                                err = Some(e);
-                                break;
-                            }
-                        }
-                    }
-                    match err {
-                        Some(e) => Err(e),
-                        None => Ok(last_pred),
-                    }
-                }
-            };
-            match step_res {
-                Ok(pred) => {
-                    if !used_owned_pf && super::dflash::is_active() {
-                        let cs = self.rt.stream.raw().cast();
-                        let df_key = match slot_id {
-                            None => std::ptr::dangling_mut::<std::ffi::c_void>(),
-                            Some(idx) => (idx + 2) as *mut std::ffi::c_void,
-                        };
-                        if let Err(e) = unsafe {
-                            super::dflash::prefill(
-                                df_key,
-                                chunk.len() as i64,
-                                i64::from(pos),
-                                bslot.prompt.len() as i64,
-                                cs,
-                            )
-                        } {
-                            eprintln!("talus-qwen4exp: dflash::prefill warn: {e}");
-                        }
-                    }
-                    match slot_id {
-                        None => self.rt.main_lane.live_ids.extend_from_slice(&chunk),
-                        Some(idx) => self.rt.batch_lanes[idx].live_ids.extend_from_slice(&chunk),
-                    }
-                    self.rt.sync_lane_ple_prev_from_live_ids(slot_id);
-                    bslot.prompt_pos = end;
-                    bslot.pos += chunk.len() as i32;
-                    bslot.last_tok = pred;
-                    if !bslot.is_prefilling() {
-                        bslot.prefill_done_at = Some(std::time::Instant::now());
-                        let want_ckpt = bslot.pic_rows.is_none()
-                            && bslot.prompt.len() >= 16
-                            && bslot.prompt.len() > bslot.reused_tokens + 16;
-                        // Prompt finished: sample first token if non-greedy/biased/penalized.
-                        let need_host = !bslot.samp.is_greedy()
-                            || bslot.samp.has_penalties(&bslot.recent)
-                            || !bslot.bias.is_empty();
-                        if need_host {
-                            let use_gpu_samp = !bslot.samp.is_greedy()
-                                && !bslot.samp.has_penalties(&bslot.recent)
-                                && bslot.bias.is_empty()
-                                && self.rt.p3.is_some();
-                            let sres = if use_gpu_samp {
-                                self.rt
-                                    .sample_head_logits_gpu_one(&bslot.samp, bslot.pos as u64)
-                            } else {
-                                self.rt.sample_from_head_logits(
-                                    &bslot.samp,
-                                    &bslot.recent,
-                                    &mut bslot.rng,
-                                    &bslot.bias,
-                                )
-                            };
-                            match sres {
-                                Ok(t) => bslot.last_tok = t,
-                                Err(e) => {
-                                    Self::emit_prefill_err(bslot.from_bprefill, slot_id, &e, out)?;
-                                    bslot.clear();
-                                    return Ok(());
-                                }
-                            }
-                        }
-                        let prompt_ms = bslot
-                            .prefill_done_at
-                            .unwrap_or_else(std::time::Instant::now)
-                            .saturating_duration_since(bslot.t0)
-                            .as_secs_f64()
-                            * 1000.0;
-                        let prompt_total = bslot.prompt.len();
-                        let cache_n = bslot.reused_tokens.min(prompt_total);
-                        let prompt_new = prompt_total.saturating_sub(cache_n);
-                        if bslot.max_new == 0 {
-                            match slot_id {
-                                None => Self::emit_done(bslot, "length", out)?,
-                                Some(s) if bslot.from_bprefill => {
-                                    Self::emit(
+                            let prompt_ms = bslot
+                                .prefill_done_at
+                                .unwrap_or_else(std::time::Instant::now)
+                                .saturating_duration_since(bslot.t0)
+                                .as_secs_f64()
+                                * 1000.0;
+                            let prompt_total = bslot.prompt.len();
+                            let cache_n = bslot.reused_tokens.min(prompt_total);
+                            let prompt_new = prompt_total.saturating_sub(cache_n);
+                            if bslot.max_new == 0 {
+                                match slot_id {
+                                    None => Self::emit_done(bslot, "length", out)?,
+                                    Some(s) if bslot.from_bprefill => {
+                                        Self::emit(
                                         out,
                                         &format!(
                                             "BPDONE {s} {prompt_total} {prompt_ms:.1} 0.0 length {cache_n}"
                                         ),
                                     )?;
-                                    Self::emit(out, &format!("BPADMIT {s} 0"))?;
-                                }
-                                Some(s) => {
-                                    Self::emit(
+                                        Self::emit(out, &format!("BPADMIT {s} 0"))?;
+                                    }
+                                    Some(s) => {
+                                        Self::emit(
                                         out,
                                         &format!(
                                             "DONE 0 {prompt_total} {prompt_ms:.1} 0.0 length 0 0 {cache_n} 0 0 0 0 0.0 {prompt_new}"
                                         ),
                                     )?;
-                                    Self::emit(out, &format!("BADM {s} 0"))?;
+                                        Self::emit(out, &format!("BADM {s} 0"))?;
+                                    }
+                                }
+                                if want_ckpt {
+                                    if let Err(e) =
+                                        self.rt.save_lane_checkpoint_with_pred(slot_id, Some(pred))
+                                    {
+                                        eprintln!("talus-qwen4exp: save_lane_checkpoint warn: {e}");
+                                    }
+                                }
+                                bslot.clear();
+                                self.rt.touch_lane(slot_id);
+                                return Ok(());
+                            }
+                            let tok = bslot.last_tok;
+                            bslot.produced += 1;
+                            bslot.first_emitted = true;
+                            bslot.recent.push(tok);
+                            bslot.lookup.push(tok);
+                            bslot.copy_proposer.push(tok);
+                            let finished_now = bslot.produced >= bslot.max_new || bslot.is_eos(tok);
+                            let reason = if bslot.is_eos(tok) { "stop" } else { "length" };
+                            let cont = i32::from(!finished_now);
+                            match slot_id {
+                                None => {
+                                    Self::emit(out, &format!("T {tok}"))?;
+                                    if finished_now {
+                                        Self::emit_done(bslot, reason, out)?;
+                                    }
+                                }
+                                Some(s) if bslot.from_bprefill => {
+                                    Self::emit(out, &format!("BPT {s} {tok}"))?;
+                                    Self::emit(
+                                    out,
+                                    &format!(
+                                        "BPDONE {s} {prompt_total} {prompt_ms:.1} 0.0 {reason} {cache_n}"
+                                    ),
+                                )?;
+                                    Self::emit(out, &format!("BPADMIT {s} {cont}"))?;
+                                }
+                                Some(s) => {
+                                    Self::emit(out, &format!("T {tok}"))?;
+                                    Self::emit(
+                                    out,
+                                    &format!(
+                                        "DONE 1 {prompt_total} {prompt_ms:.1} 0.0 {reason} 0 0 {cache_n} 0 0 0 0 0.0 {prompt_new}"
+                                    ),
+                                )?;
+                                    Self::emit(out, &format!("BADM {s} {cont}"))?;
                                 }
                             }
+                            // Save an in-RAM checkpoint AFTER emitting token 0 so D2H checkpoint copy
+                            // does not stall TTFT (lane state is identical before decode step 1).
                             if want_ckpt {
                                 if let Err(e) =
                                     self.rt.save_lane_checkpoint_with_pred(slot_id, Some(pred))
@@ -7678,90 +7882,428 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
                                     eprintln!("talus-qwen4exp: save_lane_checkpoint warn: {e}");
                                 }
                             }
-                            bslot.clear();
-                            self.rt.touch_lane(slot_id);
-                            return Ok(());
-                        }
-                        let tok = bslot.last_tok;
-                        bslot.produced += 1;
-                        bslot.first_emitted = true;
-                        bslot.recent.push(tok);
-                        bslot.lookup.push(tok);
-                        bslot.copy_proposer.push(tok);
-                        let finished_now = bslot.produced >= bslot.max_new || bslot.is_eos(tok);
-                        let reason = if bslot.is_eos(tok) { "stop" } else { "length" };
-                        let cont = i32::from(!finished_now);
-                        match slot_id {
-                            None => {
-                                Self::emit(out, &format!("T {tok}"))?;
-                                if finished_now {
-                                    Self::emit_done(bslot, reason, out)?;
+                            if finished_now {
+                                bslot.clear();
+                                self.rt.touch_lane(slot_id);
+                            } else {
+                                let is_solo_slot = slot_id.is_none() || active_batch_slots <= 1;
+                                let sampled = !bslot.samp.is_greedy();
+                                let stop_toks = bslot.samp.stop_tokens.clone();
+                                let ignore_eos = bslot.ignore_eos;
+                                let copy_cap = ((max_t - 1).max(0) as usize)
+                                    .min((bslot.max_new - bslot.produced).max(0) as usize)
+                                    as i32;
+                                let planned_copy =
+                                    bslot.copy_proposer.plan_next(copy_cap, sampled, |t| {
+                                        !ignore_eos
+                                            && (t == 248_044
+                                                || t == 248_046
+                                                || stop_toks.contains(&t))
+                                    });
+                                if super::dflash::is_active() && spec_k > 0 && is_solo_slot {
+                                    let df_key = match slot_id {
+                                        None => std::ptr::dangling_mut::<std::ffi::c_void>(),
+                                        Some(idx) => (idx + 2) as *mut std::ffi::c_void,
+                                    };
+                                    super::dflash::note_solo_mtp(df_key);
+                                    let tau = if bslot.samp.is_greedy() {
+                                        0.0
+                                    } else {
+                                        bslot.samp.temp.max(0.0)
+                                    };
+                                    unsafe {
+                                        super::dflash::set_sampling(
+                                            df_key,
+                                            tau,
+                                            bslot.rng.next_u64() as u32,
+                                        );
+                                    }
+                                    let df_max = (super::dflash::solo_max_drafts() as usize)
+                                        .max(spec_k)
+                                        .min((max_t - 1).max(1) as usize)
+                                        .min(15);
+                                    let k_want = if planned_copy {
+                                        1
+                                    } else {
+                                        df_max.min((bslot.max_new - bslot.produced).max(0) as usize)
+                                            as i32
+                                    };
+                                    if k_want > 0 {
+                                        let mut df_out = [0i32; 16];
+                                        let mut df_hq =
+                                            [0i32; 16 * super::verify_mtp::K_SPEC_Q_STRIDE];
+                                        let out_hq_ptr = if sampled {
+                                            df_hq.as_mut_ptr()
+                                        } else {
+                                            std::ptr::null_mut()
+                                        };
+                                        let min_p = self.rt.plan.opts.spec_min_p as f32;
+                                        let cs = self.rt.stream.raw().cast();
+                                        match unsafe {
+                                            super::dflash::draft_solo_after_prefill(
+                                                df_key,
+                                                i64::from(bslot.pos),
+                                                tok,
+                                                k_want,
+                                                min_p,
+                                                &mut df_out,
+                                                None,
+                                                out_hq_ptr,
+                                                cs,
+                                            )
+                                        } {
+                                            Ok(Some(nd)) => {
+                                                if !planned_copy && nd > 0 {
+                                                    bslot.pending_drafts.clear();
+                                                    bslot
+                                                        .pending_drafts
+                                                        .extend_from_slice(&df_out[..nd as usize]);
+                                                    bslot.pending_draft_hq.clear();
+                                                    if sampled {
+                                                        bslot.pending_draft_hq.extend_from_slice(
+                                                        &df_hq[..(nd as usize)
+                                                            * super::verify_mtp::K_SPEC_Q_STRIDE],
+                                                    );
+                                                    }
+                                                }
+                                                if is_solo_slot && bslot.pic_rows.is_none() {
+                                                    unsafe {
+                                                        super::dflash::exact_ring_save(
+                                                            prompt_total as i64,
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                            Err(e) => {
+                                                eprintln!(
+                                                "talus-qwen4exp: dflash::draft_solo_after_prefill warn: {e}"
+                                            );
+                                            }
+                                            _ => {}
+                                        }
+                                    }
                                 }
                             }
-                            Some(s) if bslot.from_bprefill => {
-                                Self::emit(out, &format!("BPT {s} {tok}"))?;
-                                Self::emit(
-                                    out,
-                                    &format!(
-                                        "BPDONE {s} {prompt_total} {prompt_ms:.1} 0.0 {reason} {cache_n}"
-                                    ),
-                                )?;
-                                Self::emit(out, &format!("BPADMIT {s} {cont}"))?;
-                            }
-                            Some(s) => {
-                                Self::emit(out, &format!("T {tok}"))?;
-                                Self::emit(
-                                    out,
-                                    &format!(
-                                        "DONE 1 {prompt_total} {prompt_ms:.1} 0.0 {reason} 0 0 {cache_n} 0 0 0 0 0.0 {prompt_new}"
-                                    ),
-                                )?;
-                                Self::emit(out, &format!("BADM {s} {cont}"))?;
+                        }
+                    }
+                    Err(e) => {
+                        Self::emit_prefill_err(bslot.from_bprefill, slot_id, &e, out)?;
+                        bslot.clear();
+                    }
+                }
+                return Ok(());
+            }
+
+            // Cooperative decode quantum (DFlash2 pending drafts first, then prompt-lookup fallback).
+            self.batch.last_quantum = QuantumKind::Decode;
+            let need_host = !bslot.samp.is_greedy()
+                || bslot.samp.has_penalties(&bslot.recent)
+                || !bslot.bias.is_empty();
+            let room = (bslot.max_new - bslot.produced).max(0) as usize;
+            let can_spec = spec_k > 0 && room > 1 && has_va && (!run_post || all_res);
+            let df_key = match slot_id {
+                None => std::ptr::dangling_mut::<std::ffi::c_void>(),
+                Some(idx) => (idx + 2) as *mut std::ffi::c_void,
+            };
+            let is_solo_slot = slot_id.is_none() || active_batch_slots <= 1;
+            let use_df_here =
+                super::dflash::is_active() && (is_solo_slot || super::dflash::use_for_batch_n(1));
+            if use_df_here && is_solo_slot {
+                super::dflash::note_solo_mtp(df_key);
+            }
+            let mut draft_buf = [0i32; super::verify_mtp::K_VERIFY_MAX_T];
+            let sampled = !bslot.samp.is_greedy();
+            let stop_toks = bslot.samp.stop_tokens.clone();
+            let ignore_eos = bslot.ignore_eos;
+            if bslot.need_solo_exact_df {
+                bslot.need_solo_exact_df = false;
+                if is_solo_slot && use_df_here && spec_k > 0 && room > 1 {
+                    let copy_cap = ((max_t - 1).max(0) as usize).min(room) as i32;
+                    let planned_copy = bslot.copy_proposer.plan_next(copy_cap, sampled, |t| {
+                        !ignore_eos && (t == 248_044 || t == 248_046 || stop_toks.contains(&t))
+                    });
+                    let tau = if bslot.samp.is_greedy() {
+                        0.0
+                    } else {
+                        bslot.samp.temp.max(0.0)
+                    };
+                    unsafe {
+                        super::dflash::set_sampling(df_key, tau, bslot.rng.next_u64() as u32);
+                    }
+                    let df_max = (super::dflash::solo_max_drafts() as usize)
+                        .max(spec_k)
+                        .min((max_t - 1).max(1) as usize)
+                        .min(15);
+                    let k_want = if planned_copy {
+                        1
+                    } else {
+                        df_max.min(room) as i32
+                    };
+                    if k_want > 0 {
+                        let mut df_out = [0i32; 16];
+                        let mut df_hq = [0i32; 16 * super::verify_mtp::K_SPEC_Q_STRIDE];
+                        let out_hq_ptr = if sampled {
+                            df_hq.as_mut_ptr()
+                        } else {
+                            std::ptr::null_mut()
+                        };
+                        let min_p = self.rt.plan.opts.spec_min_p as f32;
+                        let cs = self.rt.stream.raw().cast();
+                        if let Ok(Some(nd)) = unsafe {
+                            super::dflash::draft_solo_exact(
+                                df_key,
+                                bslot.prompt.len() as i64,
+                                bslot.last_tok,
+                                k_want,
+                                min_p,
+                                &mut df_out,
+                                None,
+                                out_hq_ptr,
+                                cs,
+                            )
+                        } {
+                            if !planned_copy && nd > 0 {
+                                bslot.pending_drafts.clear();
+                                bslot
+                                    .pending_drafts
+                                    .extend_from_slice(&df_out[..nd as usize]);
+                                bslot.pending_draft_hq.clear();
+                                if sampled {
+                                    bslot.pending_draft_hq.extend_from_slice(
+                                        &df_hq
+                                            [..(nd as usize) * super::verify_mtp::K_SPEC_Q_STRIDE],
+                                    );
+                                }
                             }
                         }
-                        // Save an in-RAM checkpoint AFTER emitting token 0 so D2H checkpoint copy
-                        // does not stall TTFT (lane state is identical before decode step 1).
-                        if want_ckpt {
-                            if let Err(e) =
-                                self.rt.save_lane_checkpoint_with_pred(slot_id, Some(pred))
-                            {
-                                eprintln!("talus-qwen4exp: save_lane_checkpoint warn: {e}");
+                    }
+                }
+            }
+            let (n_draft, t_mtp, active_hq, active_nq) = if can_spec {
+                let max_draft = ((max_t - 1).max(0) as usize)
+                    .min(room - 1)
+                    .min(draft_buf.len());
+                let k = spec_k.min(max_draft);
+                let copy_n = bslot.copy_proposer.take_next(max_draft, &mut draft_buf);
+                if copy_n > 0 {
+                    bslot.pending_drafts.clear();
+                    bslot.pending_draft_hq.clear();
+                    (copy_n, 1 + copy_n, Vec::new(), 0usize)
+                } else if !bslot.pending_drafts.is_empty() {
+                    let n_df = bslot.pending_drafts.len().min(max_draft);
+                    draft_buf[..n_df].copy_from_slice(&bslot.pending_drafts[..n_df]);
+                    bslot.pending_drafts.clear();
+                    let mut df_hq = std::mem::take(&mut bslot.pending_draft_hq);
+                    let nq = (df_hq.len() / super::verify_mtp::K_SPEC_Q_STRIDE).min(n_df);
+                    df_hq.truncate(nq * super::verify_mtp::K_SPEC_Q_STRIDE);
+                    let chain_cap = max_draft.saturating_sub(n_df);
+                    let mut cbuf = [0i32; super::verify_mtp::K_VERIFY_MAX_T];
+                    let chain_n = if chain_cap > 0 {
+                        bslot.copy_proposer.chain_after(
+                            &draft_buf[..n_df],
+                            chain_cap,
+                            sampled,
+                            |t| {
+                                !ignore_eos
+                                    && (t == 248_044 || t == 248_046 || stop_toks.contains(&t))
+                            },
+                            &mut cbuf[..chain_cap],
+                        )
+                    } else {
+                        0
+                    };
+                    if chain_n > 0 {
+                        draft_buf[n_df..n_df + chain_n].copy_from_slice(&cbuf[..chain_n]);
+                    }
+                    (n_df + chain_n, 1 + n_df, df_hq, nq)
+                } else if !use_df_here && self.rt.mtp_drafter.is_none() {
+                    bslot.pending_draft_hq.clear();
+                    let n_lk = bslot.lookup.draft(k, &mut draft_buf[..k], 3);
+                    (n_lk, 1 + n_lk, Vec::new(), 0usize)
+                } else {
+                    bslot.pending_draft_hq.clear();
+                    (0, 1, Vec::new(), 0usize)
+                }
+            } else {
+                bslot.pending_drafts.clear();
+                bslot.pending_draft_hq.clear();
+                (0, 1, Vec::new(), 0usize)
+            };
+            if n_draft > 0 {
+                let mut win = Vec::with_capacity(1 + n_draft);
+                win.push(bslot.last_tok);
+                win.extend_from_slice(&draft_buf[..n_draft]);
+                let pos = bslot.pos;
+                let res = self.rt.stage_ple_window_slot(slot_id, &win).and_then(|_| {
+                    self.rt
+                        .forward_window_slot(slot_id, &win, pos, max_t, run_post)
+                });
+                match res {
+                    Ok(preds) => {
+                        bslot.drafts_offered += n_draft as u64;
+                        let mut accepted = 0usize;
+                        let mut final_tok = preds[0];
+                        let use_gpu_spec = need_host
+                            && !bslot.samp.is_greedy()
+                            && !bslot.samp.has_penalties(&bslot.recent)
+                            && bslot.bias.is_empty()
+                            && self.rt.p3.is_some();
+                        if use_gpu_spec {
+                            match self.rt.sample_head_logits_gpu_spec(
+                                &bslot.samp,
+                                pos as u64,
+                                &draft_buf[..n_draft],
+                                &active_hq,
+                                active_nq,
+                            ) {
+                                Ok(gpu_out) => {
+                                    final_tok = gpu_out[0];
+                                    for i in 0..n_draft {
+                                        if gpu_out[i] == draft_buf[i] {
+                                            accepted += 1;
+                                            final_tok = gpu_out[i + 1];
+                                        } else {
+                                            final_tok = gpu_out[i];
+                                            break;
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    Self::emit_err(slot_id, &e, out)?;
+                                    bslot.clear();
+                                    return Ok(());
+                                }
+                            }
+                        } else if need_host {
+                            // Exact lossless speculative rejection sampling (`talus_spec::ssamp::judge`):
+                            // host fallback for requests with repeat/freq/presence penalties or logit bias.
+                            let active_q = parse_dflash_hq(&active_hq, active_nq);
+                            let mut sim_recent = bslot.recent.clone();
+                            let mut logits_buf = Vec::new();
+                            let empty_q = talus_spec::ssamp::SparseDist::new();
+                            let mut sample_err: Option<String> = None;
+                            for i in 0..n_draft {
+                                match self.rt.target_dist_from_head_logits_row(
+                                    i,
+                                    &bslot.samp,
+                                    &sim_recent,
+                                    &bslot.bias,
+                                    &mut logits_buf,
+                                ) {
+                                    Ok(p) => {
+                                        let q = active_q.get(i).unwrap_or(&empty_q);
+                                        match talus_spec::ssamp::judge(
+                                            &p,
+                                            q,
+                                            draft_buf[i],
+                                            &mut bslot.rng,
+                                        ) {
+                                            talus_spec::ssamp::Verdict::Accept => {
+                                                accepted += 1;
+                                                sim_recent.push(draft_buf[i]);
+                                            }
+                                            talus_spec::ssamp::Verdict::Reject(repl) => {
+                                                final_tok = repl;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    Err(e) => {
+                                        sample_err = Some(e);
+                                        break;
+                                    }
+                                }
+                            }
+                            if sample_err.is_none() && accepted == n_draft {
+                                match self.rt.target_dist_from_head_logits_row(
+                                    n_draft,
+                                    &bslot.samp,
+                                    &sim_recent,
+                                    &bslot.bias,
+                                    &mut logits_buf,
+                                ) {
+                                    Ok(p_bonus) => final_tok = p_bonus.draw(&mut bslot.rng),
+                                    Err(e) => sample_err = Some(e),
+                                }
+                            }
+                            if let Some(e) = sample_err {
+                                Self::emit_err(slot_id, &e, out)?;
+                                bslot.clear();
+                                return Ok(());
+                            }
+                        } else {
+                            for i in 0..n_draft {
+                                if preds[i] == draft_buf[i] {
+                                    accepted += 1;
+                                    final_tok = preds[i + 1];
+                                } else {
+                                    final_tok = preds[i];
+                                    break;
+                                }
                             }
                         }
-                        if finished_now {
+                        bslot.drafts_accepted += accepted as u64;
+                        let n_keep = (accepted + 1) as i32;
+                        if let Err(e) =
+                            self.rt
+                                .commit_window_slot(slot_id, win.len() as i32, n_keep, max_t)
+                        {
+                            Self::emit_err(slot_id, &e, out)?;
                             bslot.clear();
+                            return Ok(());
+                        }
+                        match slot_id {
+                            None => self
+                                .rt
+                                .main_lane
+                                .live_ids
+                                .extend_from_slice(&win[..n_keep as usize]),
+                            Some(idx) => self.rt.batch_lanes[idx]
+                                .live_ids
+                                .extend_from_slice(&win[..n_keep as usize]),
+                        }
+                        self.rt.sync_lane_ple_prev_from_live_ids(slot_id);
+                        bslot.pos += n_keep;
+                        // Emit accepted drafts + bonus/correction token.
+                        let mut emitted_eos = false;
+                        for &dt in &draft_buf[..accepted] {
+                            Self::emit_tok(slot_id, dt, out)?;
+                            bslot.produced += 1;
+                            bslot.recent.push(dt);
+                            bslot.lookup.push(dt);
+                            bslot.copy_proposer.push(dt);
+                            if bslot.is_eos(dt) || bslot.produced >= bslot.max_new {
+                                emitted_eos = bslot.is_eos(dt);
+                                break;
+                            }
+                        }
+                        if !emitted_eos && bslot.produced < bslot.max_new {
+                            Self::emit_tok(slot_id, final_tok, out)?;
+                            bslot.produced += 1;
+                            bslot.recent.push(final_tok);
+                            bslot.lookup.push(final_tok);
+                            bslot.copy_proposer.push(final_tok);
+                            bslot.last_tok = final_tok;
+                            emitted_eos = bslot.is_eos(final_tok);
+                        }
+                        bslot.copy_proposer.observe(accepted as i32, t_mtp as i32);
+                        if emitted_eos || bslot.produced >= bslot.max_new {
+                            let reason = if emitted_eos { "stop" } else { "length" };
+                            Self::emit_done(bslot, reason, out)?;
+                            bslot.clear();
+                            if let Some(d) = self.rt.mtp_drafter.as_mut() {
+                                d.reset_slot(slot_id.unwrap_or(0));
+                            }
                             self.rt.touch_lane(slot_id);
                         } else {
-                            let is_solo_slot = slot_id.is_none() || active_batch_slots <= 1;
-                            let sampled = !bslot.samp.is_greedy();
-                            let stop_toks = bslot.samp.stop_tokens.clone();
-                            let ignore_eos = bslot.ignore_eos;
-                            let copy_cap = ((max_t - 1).max(0) as usize)
-                                .min((bslot.max_new - bslot.produced).max(0) as usize)
-                                as i32;
+                            let rem_after = (bslot.max_new - bslot.produced).max(0) as usize;
+                            let copy_cap = ((max_t - 1).max(0) as usize).min(rem_after) as i32;
                             let planned_copy =
                                 bslot.copy_proposer.plan_next(copy_cap, sampled, |t| {
                                     !ignore_eos
                                         && (t == 248_044 || t == 248_046 || stop_toks.contains(&t))
                                 });
-                            if super::dflash::is_active() && spec_k > 0 && is_solo_slot {
-                                let df_key = match slot_id {
-                                    None => std::ptr::dangling_mut::<std::ffi::c_void>(),
-                                    Some(idx) => (idx + 2) as *mut std::ffi::c_void,
-                                };
-                                super::dflash::note_solo_mtp(df_key);
-                                let tau = if bslot.samp.is_greedy() {
-                                    0.0
-                                } else {
-                                    bslot.samp.temp.max(0.0)
-                                };
-                                unsafe {
-                                    super::dflash::set_sampling(
-                                        df_key,
-                                        tau,
-                                        bslot.rng.next_u64() as u32,
-                                    );
-                                }
+                            if use_df_here {
                                 let df_max = (super::dflash::solo_max_drafts() as usize)
                                     .max(spec_k)
                                     .min((max_t - 1).max(1) as usize)
@@ -7769,8 +8311,7 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
                                 let k_want = if planned_copy {
                                     1
                                 } else {
-                                    df_max.min((bslot.max_new - bslot.produced).max(0) as usize)
-                                        as i32
+                                    df_max.min(rem_after) as i32
                                 };
                                 if k_want > 0 {
                                     let mut df_out = [0i32; 16];
@@ -7782,11 +8323,13 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
                                     };
                                     let min_p = self.rt.plan.opts.spec_min_p as f32;
                                     let cs = self.rt.stream.raw().cast();
-                                    match unsafe {
-                                        super::dflash::draft_solo_after_prefill(
+                                    let toks_for_df = [&win[..accepted], &[final_tok]].concat();
+                                    if let Ok(Some(nd)) = unsafe {
+                                        super::dflash::draft_solo(
                                             df_key,
-                                            i64::from(bslot.pos),
-                                            tok,
+                                            &toks_for_df,
+                                            i64::from(pos),
+                                            accepted as i32,
                                             k_want,
                                             min_p,
                                             &mut df_out,
@@ -7795,338 +8338,125 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
                                             cs,
                                         )
                                     } {
-                                        Ok(Some(nd)) => {
-                                            if !planned_copy && nd > 0 {
+                                        if !planned_copy && nd > 0 {
+                                            bslot.pending_drafts.clear();
+                                            bslot
+                                                .pending_drafts
+                                                .extend_from_slice(&df_out[..nd as usize]);
+                                            bslot.pending_draft_hq.clear();
+                                            if sampled {
+                                                bslot.pending_draft_hq.extend_from_slice(
+                                                    &df_hq[..(nd as usize)
+                                                        * super::verify_mtp::K_SPEC_Q_STRIDE],
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            } else if !planned_copy && spec_k > 0 && has_va {
+                                let moff = self.rt.lane_mrope_offset(slot_id);
+                                let r_base = self
+                                    .rt
+                                    .objects
+                                    .verifier_arena
+                                    .as_ref()
+                                    .map(|va| va.slot(6).cast::<f32>().cast_const())
+                                    .unwrap_or(std::ptr::null());
+                                let hc = self.rt.plan.model_cfg.hc.max(1) as usize;
+                                let n_embd = self.rt.plan.model_cfg.n_embd.max(1) as usize;
+                                let n_steps = spec_k
+                                    .min(rem_after)
+                                    .min((max_t - 1).max(1) as usize)
+                                    .min(4);
+                                if n_steps > 0 && !r_base.is_null() {
+                                    if let (Some(w), Some(d)) =
+                                        (self.rt.mtp_weights.as_ref(), self.rt.mtp_drafter.as_mut())
+                                    {
+                                        let r_ptr = unsafe { r_base.add(accepted * hc * n_embd) };
+                                        let mtp_slot = slot_id.unwrap_or(0);
+                                        let mtp_pos = (pos + n_keep + moff).max(0);
+                                        let mut bufs = [[0i32; 16]];
+                                        if let Ok(nd) = unsafe {
+                                            d.draft_slots_batch(
+                                                w,
+                                                &[(mtp_slot, final_tok, r_ptr, mtp_pos)],
+                                                n_steps,
+                                                &mut bufs,
+                                            )
+                                        } {
+                                            if nd > 0 {
                                                 bslot.pending_drafts.clear();
                                                 bslot
                                                     .pending_drafts
-                                                    .extend_from_slice(&df_out[..nd as usize]);
+                                                    .extend_from_slice(&bufs[0][..nd]);
                                                 bslot.pending_draft_hq.clear();
-                                                if sampled {
-                                                    bslot.pending_draft_hq.extend_from_slice(
-                                                        &df_hq[..(nd as usize)
-                                                            * super::verify_mtp::K_SPEC_Q_STRIDE],
-                                                    );
-                                                }
-                                            }
-                                            if is_solo_slot && bslot.pic_rows.is_none() {
-                                                unsafe {
-                                                    super::dflash::exact_ring_save(
-                                                        prompt_total as i64,
-                                                    );
-                                                }
                                             }
                                         }
-                                        Err(e) => {
-                                            eprintln!(
-                                                "talus-qwen4exp: dflash::draft_solo_after_prefill warn: {e}"
-                                            );
-                                        }
-                                        _ => {}
                                     }
                                 }
                             }
                         }
                     }
+                    Err(e) => {
+                        Self::emit_err(slot_id, &e, out)?;
+                        bslot.clear();
+                    }
                 }
-                Err(e) => {
-                    Self::emit_prefill_err(bslot.from_bprefill, slot_id, &e, out)?;
-                    bslot.clear();
-                }
+                return Ok(());
             }
-            return Ok(());
-        }
 
-        // Cooperative decode quantum (DFlash2 pending drafts first, then prompt-lookup fallback).
-        let need_host = !bslot.samp.is_greedy()
-            || bslot.samp.has_penalties(&bslot.recent)
-            || !bslot.bias.is_empty();
-        let room = (bslot.max_new - bslot.produced).max(0) as usize;
-        let can_spec = spec_k > 0 && room > 1 && has_va && (!run_post || all_res);
-        let df_key = match slot_id {
-            None => std::ptr::dangling_mut::<std::ffi::c_void>(),
-            Some(idx) => (idx + 2) as *mut std::ffi::c_void,
-        };
-        let is_solo_slot = slot_id.is_none() || active_batch_slots <= 1;
-        let use_df_here =
-            super::dflash::is_active() && (is_solo_slot || super::dflash::use_for_batch_n(1));
-        if use_df_here && is_solo_slot {
-            super::dflash::note_solo_mtp(df_key);
-        }
-        let mut draft_buf = [0i32; super::verify_mtp::K_VERIFY_MAX_T];
-        let sampled = !bslot.samp.is_greedy();
-        let stop_toks = bslot.samp.stop_tokens.clone();
-        let ignore_eos = bslot.ignore_eos;
-        if bslot.need_solo_exact_df {
-            bslot.need_solo_exact_df = false;
-            if is_solo_slot && use_df_here && spec_k > 0 && room > 1 {
-                let copy_cap = ((max_t - 1).max(0) as usize).min(room) as i32;
-                let planned_copy = bslot.copy_proposer.plan_next(copy_cap, sampled, |t| {
-                    !ignore_eos && (t == 248_044 || t == 248_046 || stop_toks.contains(&t))
-                });
-                let tau = if bslot.samp.is_greedy() {
-                    0.0
-                } else {
-                    bslot.samp.temp.max(0.0)
-                };
-                unsafe {
-                    super::dflash::set_sampling(df_key, tau, bslot.rng.next_u64() as u32);
-                }
-                let df_max = (super::dflash::solo_max_drafts() as usize)
-                    .max(spec_k)
-                    .min((max_t - 1).max(1) as usize)
-                    .min(15);
-                let k_want = if planned_copy {
-                    1
-                } else {
-                    df_max.min(room) as i32
-                };
-                if k_want > 0 {
-                    let mut df_out = [0i32; 16];
-                    let mut df_hq = [0i32; 16 * super::verify_mtp::K_SPEC_Q_STRIDE];
-                    let out_hq_ptr = if sampled {
-                        df_hq.as_mut_ptr()
-                    } else {
-                        std::ptr::null_mut()
-                    };
-                    let min_p = self.rt.plan.opts.spec_min_p as f32;
-                    let cs = self.rt.stream.raw().cast();
-                    if let Ok(Some(nd)) = unsafe {
-                        super::dflash::draft_solo_exact(
-                            df_key,
-                            bslot.prompt.len() as i64,
-                            bslot.last_tok,
-                            k_want,
-                            min_p,
-                            &mut df_out,
-                            None,
-                            out_hq_ptr,
-                            cs,
-                        )
-                    } {
-                        if !planned_copy && nd > 0 {
-                            bslot.pending_drafts.clear();
-                            bslot
-                                .pending_drafts
-                                .extend_from_slice(&df_out[..nd as usize]);
-                            bslot.pending_draft_hq.clear();
-                            if sampled {
-                                bslot.pending_draft_hq.extend_from_slice(
-                                    &df_hq[..(nd as usize) * super::verify_mtp::K_SPEC_Q_STRIDE],
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        let (n_draft, t_mtp, active_hq, active_nq) = if can_spec {
-            let max_draft = ((max_t - 1).max(0) as usize)
-                .min(room - 1)
-                .min(draft_buf.len());
-            let k = spec_k.min(max_draft);
-            let copy_n = bslot.copy_proposer.take_next(max_draft, &mut draft_buf);
-            if copy_n > 0 {
-                bslot.pending_drafts.clear();
-                bslot.pending_draft_hq.clear();
-                (copy_n, 1 + copy_n, Vec::new(), 0usize)
-            } else if !bslot.pending_drafts.is_empty() {
-                let n_df = bslot.pending_drafts.len().min(max_draft);
-                draft_buf[..n_df].copy_from_slice(&bslot.pending_drafts[..n_df]);
-                bslot.pending_drafts.clear();
-                let mut df_hq = std::mem::take(&mut bslot.pending_draft_hq);
-                let nq = (df_hq.len() / super::verify_mtp::K_SPEC_Q_STRIDE).min(n_df);
-                df_hq.truncate(nq * super::verify_mtp::K_SPEC_Q_STRIDE);
-                let chain_cap = max_draft.saturating_sub(n_df);
-                let mut cbuf = [0i32; super::verify_mtp::K_VERIFY_MAX_T];
-                let chain_n = if chain_cap > 0 {
-                    bslot.copy_proposer.chain_after(
-                        &draft_buf[..n_df],
-                        chain_cap,
-                        sampled,
-                        |t| !ignore_eos && (t == 248_044 || t == 248_046 || stop_toks.contains(&t)),
-                        &mut cbuf[..chain_cap],
-                    )
-                } else {
-                    0
-                };
-                if chain_n > 0 {
-                    draft_buf[n_df..n_df + chain_n].copy_from_slice(&cbuf[..chain_n]);
-                }
-                (n_df + chain_n, 1 + n_df, df_hq, nq)
-            } else if !use_df_here && self.rt.mtp_drafter.is_none() {
-                bslot.pending_draft_hq.clear();
-                let n_lk = bslot.lookup.draft(k, &mut draft_buf[..k], 3);
-                (n_lk, 1 + n_lk, Vec::new(), 0usize)
-            } else {
-                bslot.pending_draft_hq.clear();
-                (0, 1, Vec::new(), 0usize)
-            }
-        } else {
-            bslot.pending_drafts.clear();
-            bslot.pending_draft_hq.clear();
-            (0, 1, Vec::new(), 0usize)
-        };
-        if n_draft > 0 {
-            let mut win = Vec::with_capacity(1 + n_draft);
-            win.push(bslot.last_tok);
-            win.extend_from_slice(&draft_buf[..n_draft]);
+            // Standard 1-token decode quantum (captured T=1 HIP graph replay).
+            let in_tok = bslot.last_tok;
             let pos = bslot.pos;
-            let res = self.rt.stage_ple_window_slot(slot_id, &win).and_then(|_| {
+            let step_res = self.rt.stage_ple_token_slot(slot_id, in_tok).and_then(|_| {
                 self.rt
-                    .forward_window_slot(slot_id, &win, pos, max_t, run_post)
+                    .forward_token_slot(slot_id, in_tok, pos, max_t, run_post)
             });
-            match res {
-                Ok(preds) => {
-                    bslot.drafts_offered += n_draft as u64;
-                    let mut accepted = 0usize;
-                    let mut final_tok = preds[0];
-                    let use_gpu_spec = need_host
-                        && !bslot.samp.is_greedy()
-                        && !bslot.samp.has_penalties(&bslot.recent)
-                        && bslot.bias.is_empty()
-                        && self.rt.p3.is_some();
-                    if use_gpu_spec {
-                        match self.rt.sample_head_logits_gpu_spec(
-                            &bslot.samp,
-                            pos as u64,
-                            &draft_buf[..n_draft],
-                            &active_hq,
-                            active_nq,
-                        ) {
-                            Ok(gpu_out) => {
-                                final_tok = gpu_out[0];
-                                for i in 0..n_draft {
-                                    if gpu_out[i] == draft_buf[i] {
-                                        accepted += 1;
-                                        final_tok = gpu_out[i + 1];
-                                    } else {
-                                        final_tok = gpu_out[i];
-                                        break;
-                                    }
-                                }
-                            }
+            match step_res {
+                Ok(greedy_tok) => {
+                    match slot_id {
+                        None => self.rt.main_lane.live_ids.push(in_tok),
+                        Some(idx) => self.rt.batch_lanes[idx].live_ids.push(in_tok),
+                    }
+                    bslot.pos += 1;
+                    let next_tok = if need_host {
+                        let use_gpu_samp = !bslot.samp.is_greedy()
+                            && !bslot.samp.has_penalties(&bslot.recent)
+                            && bslot.bias.is_empty()
+                            && self.rt.p3.is_some();
+                        let sres = if use_gpu_samp {
+                            self.rt.sample_head_logits_gpu_one(&bslot.samp, pos as u64)
+                        } else {
+                            self.rt.sample_from_head_logits(
+                                &bslot.samp,
+                                &bslot.recent,
+                                &mut bslot.rng,
+                                &bslot.bias,
+                            )
+                        };
+                        match sres {
+                            Ok(t) => t,
                             Err(e) => {
                                 Self::emit_err(slot_id, &e, out)?;
                                 bslot.clear();
                                 return Ok(());
                             }
                         }
-                    } else if need_host {
-                        // Exact lossless speculative rejection sampling (`talus_spec::ssamp::judge`):
-                        // host fallback for requests with repeat/freq/presence penalties or logit bias.
-                        let active_q = parse_dflash_hq(&active_hq, active_nq);
-                        let mut sim_recent = bslot.recent.clone();
-                        let mut logits_buf = Vec::new();
-                        let empty_q = talus_spec::ssamp::SparseDist::new();
-                        let mut sample_err: Option<String> = None;
-                        for i in 0..n_draft {
-                            match self.rt.target_dist_from_head_logits_row(
-                                i,
-                                &bslot.samp,
-                                &sim_recent,
-                                &bslot.bias,
-                                &mut logits_buf,
-                            ) {
-                                Ok(p) => {
-                                    let q = active_q.get(i).unwrap_or(&empty_q);
-                                    match talus_spec::ssamp::judge(
-                                        &p,
-                                        q,
-                                        draft_buf[i],
-                                        &mut bslot.rng,
-                                    ) {
-                                        talus_spec::ssamp::Verdict::Accept => {
-                                            accepted += 1;
-                                            sim_recent.push(draft_buf[i]);
-                                        }
-                                        talus_spec::ssamp::Verdict::Reject(repl) => {
-                                            final_tok = repl;
-                                            break;
-                                        }
-                                    }
-                                }
-                                Err(e) => {
-                                    sample_err = Some(e);
-                                    break;
-                                }
-                            }
-                        }
-                        if sample_err.is_none() && accepted == n_draft {
-                            match self.rt.target_dist_from_head_logits_row(
-                                n_draft,
-                                &bslot.samp,
-                                &sim_recent,
-                                &bslot.bias,
-                                &mut logits_buf,
-                            ) {
-                                Ok(p_bonus) => final_tok = p_bonus.draw(&mut bslot.rng),
-                                Err(e) => sample_err = Some(e),
-                            }
-                        }
-                        if let Some(e) = sample_err {
-                            Self::emit_err(slot_id, &e, out)?;
-                            bslot.clear();
-                            return Ok(());
-                        }
                     } else {
-                        for i in 0..n_draft {
-                            if preds[i] == draft_buf[i] {
-                                accepted += 1;
-                                final_tok = preds[i + 1];
-                            } else {
-                                final_tok = preds[i];
-                                break;
-                            }
-                        }
-                    }
-                    bslot.drafts_accepted += accepted as u64;
-                    let n_keep = (accepted + 1) as i32;
-                    if let Err(e) =
-                        self.rt
-                            .commit_window_slot(slot_id, win.len() as i32, n_keep, max_t)
-                    {
-                        Self::emit_err(slot_id, &e, out)?;
-                        bslot.clear();
-                        return Ok(());
-                    }
-                    match slot_id {
-                        None => self
-                            .rt
-                            .main_lane
-                            .live_ids
-                            .extend_from_slice(&win[..n_keep as usize]),
-                        Some(idx) => self.rt.batch_lanes[idx]
-                            .live_ids
-                            .extend_from_slice(&win[..n_keep as usize]),
-                    }
-                    self.rt.sync_lane_ple_prev_from_live_ids(slot_id);
-                    bslot.pos += n_keep;
-                    // Emit accepted drafts + bonus/correction token.
-                    let mut emitted_eos = false;
-                    for &dt in &draft_buf[..accepted] {
-                        Self::emit_tok(slot_id, dt, out)?;
-                        bslot.produced += 1;
-                        bslot.recent.push(dt);
-                        bslot.lookup.push(dt);
-                        bslot.copy_proposer.push(dt);
-                        if bslot.is_eos(dt) || bslot.produced >= bslot.max_new {
-                            emitted_eos = bslot.is_eos(dt);
-                            break;
-                        }
-                    }
-                    if !emitted_eos && bslot.produced < bslot.max_new {
-                        Self::emit_tok(slot_id, final_tok, out)?;
-                        bslot.produced += 1;
-                        bslot.recent.push(final_tok);
-                        bslot.lookup.push(final_tok);
-                        bslot.copy_proposer.push(final_tok);
-                        bslot.last_tok = final_tok;
-                        emitted_eos = bslot.is_eos(final_tok);
-                    }
-                    bslot.copy_proposer.observe(accepted as i32, t_mtp as i32);
-                    if emitted_eos || bslot.produced >= bslot.max_new {
-                        let reason = if emitted_eos { "stop" } else { "length" };
+                        greedy_tok
+                    };
+                    Self::emit_tok(slot_id, next_tok, out)?;
+                    bslot.produced += 1;
+                    bslot.last_tok = next_tok;
+                    bslot.recent.push(next_tok);
+                    bslot.lookup.push(next_tok);
+                    bslot.copy_proposer.push(next_tok);
+                    if bslot.is_eos(next_tok) || bslot.produced >= bslot.max_new {
+                        let reason = if bslot.is_eos(next_tok) {
+                            "stop"
+                        } else {
+                            "length"
+                        };
                         Self::emit_done(bslot, reason, out)?;
                         bslot.clear();
                         if let Some(d) = self.rt.mtp_drafter.as_mut() {
@@ -8139,7 +8469,7 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
                         let planned_copy = bslot.copy_proposer.plan_next(copy_cap, sampled, |t| {
                             !ignore_eos && (t == 248_044 || t == 248_046 || stop_toks.contains(&t))
                         });
-                        if use_df_here {
+                        if use_df_here && spec_k > 0 {
                             let df_max = (super::dflash::solo_max_drafts() as usize)
                                 .max(spec_k)
                                 .min((max_t - 1).max(1) as usize)
@@ -8159,13 +8489,13 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
                                 };
                                 let min_p = self.rt.plan.opts.spec_min_p as f32;
                                 let cs = self.rt.stream.raw().cast();
-                                let toks_for_df = [&win[..accepted], &[final_tok]].concat();
+                                let one_tok = [next_tok];
                                 if let Ok(Some(nd)) = unsafe {
                                     super::dflash::draft_solo(
                                         df_key,
-                                        &toks_for_df,
+                                        &one_tok,
                                         i64::from(pos),
-                                        accepted as i32,
+                                        0,
                                         k_want,
                                         min_p,
                                         &mut df_out,
@@ -8198,8 +8528,6 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
                                 .as_ref()
                                 .map(|va| va.slot(6).cast::<f32>().cast_const())
                                 .unwrap_or(std::ptr::null());
-                            let hc = self.rt.plan.model_cfg.hc.max(1) as usize;
-                            let n_embd = self.rt.plan.model_cfg.n_embd.max(1) as usize;
                             let n_steps = spec_k
                                 .min(rem_after)
                                 .min((max_t - 1).max(1) as usize)
@@ -8208,14 +8536,13 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
                                 if let (Some(w), Some(d)) =
                                     (self.rt.mtp_weights.as_ref(), self.rt.mtp_drafter.as_mut())
                                 {
-                                    let r_ptr = unsafe { r_base.add(accepted * hc * n_embd) };
                                     let mtp_slot = slot_id.unwrap_or(0);
-                                    let mtp_pos = (pos + n_keep + moff).max(0);
+                                    let mtp_pos = (pos + 1 + moff).max(0);
                                     let mut bufs = [[0i32; 16]];
                                     if let Ok(nd) = unsafe {
                                         d.draft_slots_batch(
                                             w,
-                                            &[(mtp_slot, final_tok, r_ptr, mtp_pos)],
+                                            &[(mtp_slot, next_tok, r_base, mtp_pos)],
                                             n_steps,
                                             &mut bufs,
                                         )
@@ -8236,168 +8563,12 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
                     bslot.clear();
                 }
             }
-            return Ok(());
-        }
-
-        // Standard 1-token decode quantum (captured T=1 HIP graph replay).
-        let in_tok = bslot.last_tok;
-        let pos = bslot.pos;
-        let step_res = self.rt.stage_ple_token_slot(slot_id, in_tok).and_then(|_| {
-            self.rt
-                .forward_token_slot(slot_id, in_tok, pos, max_t, run_post)
-        });
-        match step_res {
-            Ok(greedy_tok) => {
-                match slot_id {
-                    None => self.rt.main_lane.live_ids.push(in_tok),
-                    Some(idx) => self.rt.batch_lanes[idx].live_ids.push(in_tok),
-                }
-                bslot.pos += 1;
-                let next_tok = if need_host {
-                    let use_gpu_samp = !bslot.samp.is_greedy()
-                        && !bslot.samp.has_penalties(&bslot.recent)
-                        && bslot.bias.is_empty()
-                        && self.rt.p3.is_some();
-                    let sres = if use_gpu_samp {
-                        self.rt.sample_head_logits_gpu_one(&bslot.samp, pos as u64)
-                    } else {
-                        self.rt.sample_from_head_logits(
-                            &bslot.samp,
-                            &bslot.recent,
-                            &mut bslot.rng,
-                            &bslot.bias,
-                        )
-                    };
-                    match sres {
-                        Ok(t) => t,
-                        Err(e) => {
-                            Self::emit_err(slot_id, &e, out)?;
-                            bslot.clear();
-                            return Ok(());
-                        }
-                    }
-                } else {
-                    greedy_tok
-                };
-                Self::emit_tok(slot_id, next_tok, out)?;
-                bslot.produced += 1;
-                bslot.last_tok = next_tok;
-                bslot.recent.push(next_tok);
-                bslot.lookup.push(next_tok);
-                bslot.copy_proposer.push(next_tok);
-                if bslot.is_eos(next_tok) || bslot.produced >= bslot.max_new {
-                    let reason = if bslot.is_eos(next_tok) {
-                        "stop"
-                    } else {
-                        "length"
-                    };
-                    Self::emit_done(bslot, reason, out)?;
-                    bslot.clear();
-                    if let Some(d) = self.rt.mtp_drafter.as_mut() {
-                        d.reset_slot(slot_id.unwrap_or(0));
-                    }
-                    self.rt.touch_lane(slot_id);
-                } else {
-                    let rem_after = (bslot.max_new - bslot.produced).max(0) as usize;
-                    let copy_cap = ((max_t - 1).max(0) as usize).min(rem_after) as i32;
-                    let planned_copy = bslot.copy_proposer.plan_next(copy_cap, sampled, |t| {
-                        !ignore_eos && (t == 248_044 || t == 248_046 || stop_toks.contains(&t))
-                    });
-                    if use_df_here && spec_k > 0 {
-                        let df_max = (super::dflash::solo_max_drafts() as usize)
-                            .max(spec_k)
-                            .min((max_t - 1).max(1) as usize)
-                            .min(15);
-                        let k_want = if planned_copy {
-                            1
-                        } else {
-                            df_max.min(rem_after) as i32
-                        };
-                        if k_want > 0 {
-                            let mut df_out = [0i32; 16];
-                            let mut df_hq = [0i32; 16 * super::verify_mtp::K_SPEC_Q_STRIDE];
-                            let out_hq_ptr = if sampled {
-                                df_hq.as_mut_ptr()
-                            } else {
-                                std::ptr::null_mut()
-                            };
-                            let min_p = self.rt.plan.opts.spec_min_p as f32;
-                            let cs = self.rt.stream.raw().cast();
-                            let one_tok = [next_tok];
-                            if let Ok(Some(nd)) = unsafe {
-                                super::dflash::draft_solo(
-                                    df_key,
-                                    &one_tok,
-                                    i64::from(pos),
-                                    0,
-                                    k_want,
-                                    min_p,
-                                    &mut df_out,
-                                    None,
-                                    out_hq_ptr,
-                                    cs,
-                                )
-                            } {
-                                if !planned_copy && nd > 0 {
-                                    bslot.pending_drafts.clear();
-                                    bslot
-                                        .pending_drafts
-                                        .extend_from_slice(&df_out[..nd as usize]);
-                                    bslot.pending_draft_hq.clear();
-                                    if sampled {
-                                        bslot.pending_draft_hq.extend_from_slice(
-                                            &df_hq[..(nd as usize)
-                                                * super::verify_mtp::K_SPEC_Q_STRIDE],
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                    } else if !planned_copy && spec_k > 0 && has_va {
-                        let moff = self.rt.lane_mrope_offset(slot_id);
-                        let r_base = self
-                            .rt
-                            .objects
-                            .verifier_arena
-                            .as_ref()
-                            .map(|va| va.slot(6).cast::<f32>().cast_const())
-                            .unwrap_or(std::ptr::null());
-                        let n_steps = spec_k
-                            .min(rem_after)
-                            .min((max_t - 1).max(1) as usize)
-                            .min(4);
-                        if n_steps > 0 && !r_base.is_null() {
-                            if let (Some(w), Some(d)) =
-                                (self.rt.mtp_weights.as_ref(), self.rt.mtp_drafter.as_mut())
-                            {
-                                let mtp_slot = slot_id.unwrap_or(0);
-                                let mtp_pos = (pos + 1 + moff).max(0);
-                                let mut bufs = [[0i32; 16]];
-                                if let Ok(nd) = unsafe {
-                                    d.draft_slots_batch(
-                                        w,
-                                        &[(mtp_slot, next_tok, r_base, mtp_pos)],
-                                        n_steps,
-                                        &mut bufs,
-                                    )
-                                } {
-                                    if nd > 0 {
-                                        bslot.pending_drafts.clear();
-                                        bslot.pending_drafts.extend_from_slice(&bufs[0][..nd]);
-                                        bslot.pending_draft_hq.clear();
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            Err(e) => {
-                Self::emit_err(slot_id, &e, out)?;
-                bslot.clear();
-            }
-        }
-        Ok(())
+            Ok(())
+        })();
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let kind = self.batch.last_quantum;
+        self.batch.finish_quantum(kind, elapsed_ms);
+        res
     }
 
     fn evict_idle(
@@ -8695,6 +8866,65 @@ mod tests {
 
         batch.clear_all();
         assert!(!batch.has_active());
+    }
+
+    #[test]
+    fn owned_batch_state_interleaves_decode_during_prefill_by_decode_share() {
+        let mut batch = OwnedBatchState::new(3);
+        let samp = talus_spec::sampling::SampCfg::default();
+        // Slot 0 already decoding; slot 1 prefilling.
+        batch.slots[0].admit(vec![1, 2, 3], 0, 10, samp.clone(), vec![], false);
+        batch.slots[0].prompt_pos = batch.slots[0].prompt.len();
+        batch.slots[0].first_emitted = true;
+        batch.slots[1].admit(vec![4; 4096], 0, 10, samp, vec![], false);
+
+        assert!(batch.has_active_decoder());
+        assert!(batch.has_active_prefiller());
+        assert!(!batch.should_interleave_decode());
+
+        // At default decode_share = 0.5, a 100 ms prefill chunk buys 100 ms of decode credit.
+        batch.finish_quantum(QuantumKind::Prefill, 100.0);
+        assert!((batch.decode_credit_ms - 100.0).abs() < 1e-6);
+        assert!(batch.should_interleave_decode());
+        assert_eq!(batch.pick_next_active_decoder(), Some(Some(0)));
+
+        // A 40 ms decode step leaves 60 ms credit; another 60 ms drains it to 0.
+        batch.finish_quantum(QuantumKind::Decode, 40.0);
+        assert!((batch.decode_credit_ms - 60.0).abs() < 1e-6);
+        assert!(batch.should_interleave_decode());
+        batch.finish_quantum(QuantumKind::Decode, 60.0);
+        assert_eq!(batch.decode_credit_ms, 0.0);
+        assert!(!batch.should_interleave_decode());
+
+        // Lower share (0.2) gives 0.25x credit.
+        batch.decode_share = 0.2;
+        batch.finish_quantum(QuantumKind::Prefill, 100.0);
+        assert!((batch.decode_credit_ms - 25.0).abs() < 1e-6);
+
+        // Credit is capped at MAX_DECODE_CREDIT_MS per step.
+        batch.decode_share = 1.0;
+        batch.finish_quantum(QuantumKind::Prefill, 2000.0);
+        assert!((batch.decode_credit_ms - MAX_DECODE_CREDIT_MS).abs() < 1e-6);
+
+        // Exact-hit admission preempts decode interleaving immediately.
+        batch.slots[2].admit(
+            vec![9, 8],
+            0,
+            10,
+            talus_spec::sampling::SampCfg::default(),
+            vec![],
+            false,
+        );
+        batch.slots[2].prompt_pos = batch.slots[2].prompt.len();
+        batch.slots[2].exact_pred = Some(42);
+        assert!(!batch.should_interleave_decode());
+        batch.slots[2].clear();
+
+        // Opt-out (decode_share = 0.0) disables interleaving and clears credit.
+        batch.decode_share = 0.0;
+        batch.finish_quantum(QuantumKind::Prefill, 100.0);
+        assert_eq!(batch.decode_credit_ms, 0.0);
+        assert!(!batch.should_interleave_decode());
     }
 
     #[test]
