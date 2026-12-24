@@ -1,23 +1,19 @@
 //! Flash-Next (`qwen4exp`) Rust host orchestrator module.
 
 pub mod batch;
-pub mod begin;
 pub mod builder;
 pub mod cli;
 pub mod cli_opts;
-pub mod command;
 pub mod conv_state;
 pub mod decode;
 pub mod dflash;
 pub mod engine;
 pub mod ffi;
-pub mod finish;
 pub mod kld_flags;
 pub mod mtp_standalone;
 pub mod picture;
 pub mod prefill;
 pub mod prefill_owned;
-pub mod request;
 pub mod runtime;
 pub mod session;
 pub mod skeleton;
