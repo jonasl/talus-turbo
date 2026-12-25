@@ -551,6 +551,34 @@ impl Feag3Runtime {
         })
     }
 
+    pub fn swap_slots(&mut self, a: usize, b: usize) {
+        if a == b || a >= self.slots.len() || b >= self.slots.len() {
+            return;
+        }
+        self.slots.swap(a, b);
+        if let Ok(mut ema) = self.ema_acc.lock() {
+            if a < ema.len() && b < ema.len() {
+                ema.swap(a, b);
+            }
+        }
+        if let Ok(mut gs) = self.draft_graphs.lock() {
+            let to_drop: Vec<(usize, usize)> = gs
+                .keys()
+                .copied()
+                .filter(|&(s, _)| s == a || s == b)
+                .collect();
+            for k in to_drop {
+                if let Some(SendGraphExec(exec)) = gs.remove(&k) {
+                    if !exec.is_null() {
+                        unsafe {
+                            let _ = hipGraphExecDestroy(exec);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     pub fn block_size(&self) -> usize {
         self.draft_k + 1
     }

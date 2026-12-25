@@ -376,9 +376,10 @@ impl Inkling2Backend {
         }
 
         // Strict prefix reuse check (only safe if prompt extends seen_tokens without rewind,
-        // since ShortConv-4 and SWA rings are causal/rolling). On mismatch, park the previous
-        // conversation in the shared ConversationCache and attempt an exact parked prefix restore.
-        let mut reuse = {
+        // since ShortConv-4 and SWA rings are causal/rolling). If `slot` misses, first check
+        // all OTHER idle slots for a zero-copy O(1) slot swap (handles solo<->batch pull-backs
+        // at 32K-128K with zero D2D copy and zero RAM overhead!), then fall back to ConversationCache.
+        let mut reuse = if parsed.use_cache {
             let seen = &self.eng.sessions[slot].seen_tokens;
             if !seen.is_empty()
                 && parsed.prompt_ids.len() > seen.len()
@@ -388,18 +389,43 @@ impl Inkling2Backend {
             } else {
                 0
             }
+        } else {
+            0
         };
+        if parsed.use_cache && reuse == 0 {
+            let mut best_other: Option<(usize, usize)> = None;
+            for (other, active) in self.slots.iter().enumerate() {
+                if other == slot || active.is_some() {
+                    continue;
+                }
+                let seen = &self.eng.sessions[other].seen_tokens;
+                if !seen.is_empty()
+                    && parsed.prompt_ids.len() > seen.len()
+                    && parsed.prompt_ids[..seen.len()] == seen[..]
+                    && best_other.is_none_or(|(_, bl)| seen.len() > bl)
+                {
+                    best_other = Some((other, seen.len()));
+                }
+            }
+            if let Some((other, len)) = best_other {
+                self.eng.swap_slots(slot, other);
+                reuse = len;
+                self.mem_dirty = true;
+            }
+        }
         if reuse == 0 {
             let _ = self.eng.park_slot(slot);
-            match self.eng.try_restore_parked(slot, &parsed.prompt_ids) {
-                Ok(n) if n > 0 => {
-                    reuse = n;
-                    self.mem_dirty = true;
-                }
-                _ => {
-                    if let Err(e) = self.eng.reset_slot(slot) {
-                        return write_start_error(out, slot, is_prefill_only, &e.to_string());
+            if parsed.use_cache {
+                if let Ok(n) = self.eng.try_restore_parked(slot, &parsed.prompt_ids) {
+                    if n > 0 {
+                        reuse = n;
+                        self.mem_dirty = true;
                     }
+                }
+            }
+            if reuse == 0 {
+                if let Err(e) = self.eng.reset_slot(slot) {
+                    return write_start_error(out, slot, is_prefill_only, &e.to_string());
                 }
             }
         }

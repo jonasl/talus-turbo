@@ -74,6 +74,13 @@ impl Inkling2Drafter {
         }
     }
 
+    pub fn swap_slots(&mut self, a: usize, b: usize) {
+        match self {
+            Self::DSpark(ds) => ds.swap_slots(a, b),
+            Self::Feag3(fe) => fe.swap_slots(a, b),
+        }
+    }
+
     pub fn record_outcome(&self, slot: usize, accepted: usize, offered: usize) {
         if let Self::Feag3(fe) = self {
             fe.record_outcome(slot, accepted, offered);
@@ -1043,6 +1050,20 @@ impl Inkling2Engine {
             fv51_npu,
             sc,
         })
+    }
+
+    /// O(1) zero-copy swap of two session slots (KV caches, ShortConv histories, drafter state).
+    /// Used when an idle batch slot already holds a prefix for a solo pull-back or new request,
+    /// avoiding both ConversationCache RAM limits and multi-second 32K re-prefills.
+    pub fn swap_slots(&mut self, a: usize, b: usize) {
+        if a == b || a >= self.sessions.len() || b >= self.sessions.len() {
+            return;
+        }
+        self.drop_graphs();
+        self.sessions.swap(a, b);
+        if let Some(ref mut dr) = self.dspark {
+            dr.swap_slots(a, b);
+        }
     }
 
     pub fn drop_graphs(&mut self) {

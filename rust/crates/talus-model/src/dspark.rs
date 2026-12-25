@@ -577,6 +577,12 @@ impl DSparkRuntime {
         self.total_bytes.saturating_add(screen_bytes)
     }
 
+    pub fn swap_slots(&mut self, a: usize, b: usize) {
+        if a != b && a < self.slots.len() && b < self.slots.len() {
+            self.slots.swap(a, b);
+        }
+    }
+
     pub fn reset_slot(&self, slot: usize, stream: hipStream_t) -> Result<()> {
         if let Some(st) = self.slots.get(slot) {
             st.reset(stream)?;

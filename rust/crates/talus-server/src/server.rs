@@ -4914,6 +4914,10 @@ where
             pass_req.prompt_ids = prep.ids.clone();
             pass_req.prompt_ids.extend_from_slice(&all_gen_tokens);
             pass_req.max_new_tokens = prep.max_new.saturating_sub(all_gen_tokens.len());
+            // A continuation pass (#1814 / think_repair) must reuse the KV prefix from its own
+            // first pass even when the outer request asked for cache_prompt=false; otherwise it
+            // discards and re-prefills the entire prompt mid-stream.
+            pass_req.sampling.cache_prompt = true;
         }
         let pass_timings = if client_aborted {
             EngineTimings::default()

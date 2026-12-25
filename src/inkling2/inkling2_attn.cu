@@ -1095,18 +1095,32 @@ __global__ void __launch_bounds__(32) k_attn_prefill_wmma_128(
                 const float ksc1 = __half2float(static_cast<const __half*>(k_scale)[sbase + 1]);
                 const float vsc0 = __half2float(static_cast<const __half*>(v_scale)[sbase + 0]);
                 const float vsc1 = __half2float(static_cast<const __half*>(v_scale)[sbase + 1]);
-                const int8_t* kp_i8 = static_cast<const int8_t*>(k_buf) + base;
-                const int8_t* vp_i8 = static_cast<const int8_t*>(v_buf) + base;
+                const uint4* kp_u4 = reinterpret_cast<const uint4*>(static_cast<const int8_t*>(k_buf) + base);
+                const uint4* vp_u4 = reinterpret_cast<const uint4*>(static_cast<const int8_t*>(v_buf) + base);
 #pragma unroll
                 for (int db = 0; db < 8; ++db) {
                     const float ksc = (db < 4) ? ksc0 : ksc1;
                     const float vsc = (db < 4) ? vsc0 : vsc1;
+                    const uint4 kv = kp_u4[db];
+                    const uint32_t kw[4] = {kv.x, kv.y, kv.z, kv.w};
 #pragma unroll
-                    for (int j = 0; j < 16; ++j) {
-                        k_frag[db][j] = static_cast<_Float16>(static_cast<float>(kp_i8[db * 16 + j]) * ksc);
-                        if (hi == 0) {
-                            s_vt[db * 16 + j][l16] =
-                                static_cast<_Float16>(static_cast<float>(vp_i8[db * 16 + j]) * vsc);
+                    for (int w = 0; w < 4; ++w) {
+                        const uint32_t u = kw[w];
+                        k_frag[db][w * 4 + 0] = static_cast<_Float16>(static_cast<float>(static_cast<int8_t>(u & 0xFFu)) * ksc);
+                        k_frag[db][w * 4 + 1] = static_cast<_Float16>(static_cast<float>(static_cast<int8_t>((u >> 8) & 0xFFu)) * ksc);
+                        k_frag[db][w * 4 + 2] = static_cast<_Float16>(static_cast<float>(static_cast<int8_t>((u >> 16) & 0xFFu)) * ksc);
+                        k_frag[db][w * 4 + 3] = static_cast<_Float16>(static_cast<float>(static_cast<int8_t>(u >> 24)) * ksc);
+                    }
+                    if (hi == 0) {
+                        const uint4 vv = vp_u4[db];
+                        const uint32_t vw[4] = {vv.x, vv.y, vv.z, vv.w};
+#pragma unroll
+                        for (int w = 0; w < 4; ++w) {
+                            const uint32_t u = vw[w];
+                            s_vt[db * 16 + w * 4 + 0][l16] = static_cast<_Float16>(static_cast<float>(static_cast<int8_t>(u & 0xFFu)) * vsc);
+                            s_vt[db * 16 + w * 4 + 1][l16] = static_cast<_Float16>(static_cast<float>(static_cast<int8_t>((u >> 8) & 0xFFu)) * vsc);
+                            s_vt[db * 16 + w * 4 + 2][l16] = static_cast<_Float16>(static_cast<float>(static_cast<int8_t>((u >> 16) & 0xFFu)) * vsc);
+                            s_vt[db * 16 + w * 4 + 3][l16] = static_cast<_Float16>(static_cast<float>(static_cast<int8_t>(u >> 24)) * vsc);
                         }
                     }
                 }
@@ -1116,23 +1130,32 @@ __global__ void __launch_bounds__(32) k_attn_prefill_wmma_128(
                 const float ksc1 = __half2float(static_cast<const __half*>(k_scale)[sbase + 1]);
                 const float vsc0 = __half2float(static_cast<const __half*>(v_scale)[sbase + 0]);
                 const float vsc1 = __half2float(static_cast<const __half*>(v_scale)[sbase + 1]);
-                const uint8_t* kp_q4 = static_cast<const uint8_t*>(k_buf) + (base >> 1);
-                const uint8_t* vp_q4 = static_cast<const uint8_t*>(v_buf) + (base >> 1);
+                const uint2* kp_u2 = reinterpret_cast<const uint2*>(static_cast<const uint8_t*>(k_buf) + (base >> 1));
+                const uint2* vp_u2 = reinterpret_cast<const uint2*>(static_cast<const uint8_t*>(v_buf) + (base >> 1));
 #pragma unroll
                 for (int db = 0; db < 8; ++db) {
                     const float ksc = (db < 4) ? ksc0 : ksc1;
                     const float vsc = (db < 4) ? vsc0 : vsc1;
+                    const uint2 kv = kp_u2[db];
+                    const uint32_t kw[2] = {kv.x, kv.y};
 #pragma unroll
-                    for (int j = 0; j < 8; ++j) {
-                        const uint8_t kb = kp_q4[db * 8 + j];
-                        const uint8_t vb = vp_q4[db * 8 + j];
-                        k_frag[db][j * 2 + 0] = static_cast<_Float16>(static_cast<float>(static_cast<int>(kb & 0x0Fu) - 8) * ksc);
-                        k_frag[db][j * 2 + 1] = static_cast<_Float16>(static_cast<float>(static_cast<int>(kb >> 4) - 8) * ksc);
-                        if (hi == 0) {
-                            s_vt[db * 16 + j * 2 + 0][l16] =
-                                static_cast<_Float16>(static_cast<float>(static_cast<int>(vb & 0x0Fu) - 8) * vsc);
-                            s_vt[db * 16 + j * 2 + 1][l16] =
-                                static_cast<_Float16>(static_cast<float>(static_cast<int>(vb >> 4) - 8) * vsc);
+                    for (int w = 0; w < 2; ++w) {
+                        const uint32_t u = kw[w];
+#pragma unroll
+                        for (int n = 0; n < 8; ++n) {
+                            k_frag[db][w * 8 + n] = static_cast<_Float16>(static_cast<float>(static_cast<int>((u >> (n * 4)) & 0x0Fu) - 8) * ksc);
+                        }
+                    }
+                    if (hi == 0) {
+                        const uint2 vv = vp_u2[db];
+                        const uint32_t vw[2] = {vv.x, vv.y};
+#pragma unroll
+                        for (int w = 0; w < 2; ++w) {
+                            const uint32_t u = vw[w];
+#pragma unroll
+                            for (int n = 0; n < 8; ++n) {
+                                s_vt[db * 16 + w * 8 + n][l16] = static_cast<_Float16>(static_cast<float>(static_cast<int>((u >> (n * 4)) & 0x0Fu) - 8) * vsc);
+                            }
                         }
                     }
                 }
