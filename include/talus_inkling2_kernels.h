@@ -205,6 +205,16 @@ int tki_attn_prefill_seq(const float* q, const float* r, const float* sinks, con
                          int is_swa, int kv_fmt, int chunk_shift, void* stream);
 
 /* Device-pos variant of tki_attn_prefill_seq (reads pos_dev[t] on GPU; 100% HIP-graph capturable). */
+int tki_attn_prefill_seq_dev_split(const float* q, const float* r, const float* sinks, const float* gate_a,
+                                   const float* rel_proj_t,
+                                   const void* k_buf, const void* v_buf,
+                                   const void* k_scale, const void* v_scale,
+                                   const int32_t* page_table,
+                                   float* split_scratch, float* out,
+                                   const int32_t* pos_dev, int T, int n_head, int n_kv, int head_dim,
+                                   int d_rel, int rel_extent, int swa_win, int kv_cap,
+                                   int is_swa, int kv_fmt, int chunk_shift, int n_split, void* stream);
+
 int tki_attn_prefill_seq_dev(const float* q, const float* r, const float* sinks, const float* gate_a,
                              const float* rel_proj_t,
                              const void* k_buf, const void* v_buf,

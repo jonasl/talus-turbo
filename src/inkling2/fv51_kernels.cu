@@ -259,6 +259,7 @@ __device__ __forceinline__ void trellis_walk_chunk_576(const uint8_t* __restrict
     if (r == 4u) {
         const uint2* p = reinterpret_cast<const uint2*>(chunk);
         uint32_t prev = p[256u + lane].y;
+#pragma nounroll
         for (uint32_t g = 0u; g < 9u; ++g) {
             const uint2 v = p[g * 32u + lane];
             const uint32_t a = v.x, b = v.y;
@@ -283,6 +284,7 @@ __device__ __forceinline__ void trellis_walk_chunk_576(const uint8_t* __restrict
     } else if (r == 5u) {
         uint32_t prev = static_cast<uint32_t>(
             reinterpret_cast<const uint16_t*>(chunk + 2816u)[lane]);
+#pragma nounroll
         for (uint32_t g = 0u; g < 9u; ++g) {
             const uint8_t* gp = chunk + g * 320u;
             const uint2 v = reinterpret_cast<const uint2*>(gp)[lane];
@@ -308,6 +310,7 @@ __device__ __forceinline__ void trellis_walk_chunk_576(const uint8_t* __restrict
         }
     } else if (r == 6u) {
         uint32_t prev = reinterpret_cast<const uint32_t*>(chunk + 3328u)[lane];
+#pragma nounroll
         for (uint32_t g = 0u; g < 9u; ++g) {
             const uint8_t* gp = chunk + g * 384u;
             const uint2 v = reinterpret_cast<const uint2*>(gp)[lane];
@@ -334,6 +337,7 @@ __device__ __forceinline__ void trellis_walk_chunk_576(const uint8_t* __restrict
     } else if (r == 7u) {
         uint32_t prev = static_cast<uint32_t>(
             reinterpret_cast<const uint16_t*>(chunk + 3968u)[lane]);
+#pragma nounroll
         for (uint32_t g = 0u; g < 9u; ++g) {
             const uint8_t* gp = chunk + g * 448u;
             const uint2 v = reinterpret_cast<const uint2*>(gp)[lane];
@@ -361,6 +365,7 @@ __device__ __forceinline__ void trellis_walk_chunk_576(const uint8_t* __restrict
     } else { // r == 8u
         const uint4* p = reinterpret_cast<const uint4*>(chunk);
         uint32_t prev = p[256u + lane].w;
+#pragma nounroll
         for (uint32_t g = 0u; g < 9u; ++g) {
             const uint4 v = p[g * 32u + lane];
             const uint32_t a = v.x, b = v.y, c = v.z, d = v.w;
@@ -391,16 +396,21 @@ __device__ __forceinline__ void trellis_emit4_mr(uint16_t s0, uint16_t s1, uint1
                                                  const half4_t* const xs[M],
                                                  const uint64_t* __restrict__ sh_lut,
                                                  float acc[M]) {
-    const half4_t w0 = trellis_load_lds(s0, sh_lut);
-    const half4_t w1 = trellis_load_lds(s1, sh_lut);
-    const half4_t w2 = trellis_load_lds(s2, sh_lut);
-    const half4_t w3 = trellis_load_lds(s3, sh_lut);
+    if constexpr (M >= 2) {
+        const uint16_t st[4] = {s0, s1, s2, s3};
+#pragma nounroll
+        for (uint32_t q = 0u; q < 4u; ++q) {
+            const half4_t w = trellis_load_lds(st[q], sh_lut);
 #pragma unroll
-    for (int m = 0; m < M; ++m) {
-        acc[m] = dot4_f32_h4(w0, xs[m][x_base + 0u], acc[m]);
-        acc[m] = dot4_f32_h4(w1, xs[m][x_base + 1u], acc[m]);
-        acc[m] = dot4_f32_h4(w2, xs[m][x_base + 2u], acc[m]);
-        acc[m] = dot4_f32_h4(w3, xs[m][x_base + 3u], acc[m]);
+            for (int m = 0; m < M; ++m) {
+                acc[m] = dot4_f32_h4(w, xs[m][x_base + q], acc[m]);
+            }
+        }
+    } else {
+        acc[0] = dot4_f32_h4(trellis_load_lds(s0, sh_lut), xs[0][x_base + 0u], acc[0]);
+        acc[0] = dot4_f32_h4(trellis_load_lds(s1, sh_lut), xs[0][x_base + 1u], acc[0]);
+        acc[0] = dot4_f32_h4(trellis_load_lds(s2, sh_lut), xs[0][x_base + 2u], acc[0]);
+        acc[0] = dot4_f32_h4(trellis_load_lds(s3, sh_lut), xs[0][x_base + 3u], acc[0]);
     }
 }
 
@@ -1833,7 +1843,7 @@ __global__ void __launch_bounds__(128, 6) k_fv51_moe_gu(
 // 4-token expert-grouped Trellis MoE Gate+Up: reads each active expert ONCE per 4 routed tokens
 // while keeping VGPRs <= 96 for full 16-wave/SIMD occupancy on gfx1151.
 // Grid: (72, n_experts, 1), Block: 128 (4 waves x 32 lanes).
-__global__ void __launch_bounds__(128, 4) k_fv51_moe_gu_grouped(
+__global__ void __launch_bounds__(128, 6) k_fv51_moe_gu_grouped(
     const uint8_t* __restrict__ gu_pay,
     const __half* __restrict__ gu_al,
     const uint4* __restrict__ meta,
@@ -1872,24 +1882,13 @@ __global__ void __launch_bounds__(128, 4) k_fv51_moe_gu_grouped(
     for (int base = start; base < end; base += 4) {
         const int cnt = min(4, end - base);
         float p[4];
-        if (cnt == 1) {
-            const half4_t* xs[1] = {x_rot + static_cast<size_t>(exp_tok_idx[base]) * 576u + wg_off};
-            trellis_chunk_576_mr<1>(chunk, r, lane, xs, sh_lut, p);
-        } else if (cnt == 2) {
-            const half4_t* xs[2] = {
-                x_rot + static_cast<size_t>(exp_tok_idx[base + 0]) * 576u + wg_off,
-                x_rot + static_cast<size_t>(exp_tok_idx[base + 1]) * 576u + wg_off,
-            };
-            trellis_chunk_576_mr<2>(chunk, r, lane, xs, sh_lut, p);
-        } else {
-            const half4_t* xs[4];
+        const half4_t* xs[4];
 #pragma unroll
-            for (int k = 0; k < 4; ++k) {
-                const int idx = min(base + k, end - 1);
-                xs[k] = x_rot + static_cast<size_t>(exp_tok_idx[idx]) * 576u + wg_off;
-            }
-            trellis_chunk_576_mr<4>(chunk, r, lane, xs, sh_lut, p);
+        for (int k = 0; k < 4; ++k) {
+            const int idx = min(base + k, end - 1);
+            xs[k] = x_rot + static_cast<size_t>(exp_tok_idx[idx]) * 576u + wg_off;
         }
+        trellis_chunk_576_mr<4>(chunk, r, lane, xs, sh_lut, p);
         for (int k = 0; k < cnt; ++k) red[wave][k][lane] = p[k];
         __syncthreads();
         if (tid < 32u) {
@@ -2015,24 +2014,13 @@ __global__ void __launch_bounds__(64, 6) k_fv51_moe_dn_grouped(
     for (int base = start; base < end; base += 4) {
         const int cnt = min(4, end - base);
         float p[4];
-        if (cnt == 1) {
-            const half4_t* xs[1] = {dn_rot + static_cast<size_t>(base) * 288u + wg_off};
-            trellis_chunk_576_mr<1>(chunk, r, lane, xs, sh_lut, p);
-        } else if (cnt == 2) {
-            const half4_t* xs[2] = {
-                dn_rot + static_cast<size_t>(base + 0) * 288u + wg_off,
-                dn_rot + static_cast<size_t>(base + 1) * 288u + wg_off,
-            };
-            trellis_chunk_576_mr<2>(chunk, r, lane, xs, sh_lut, p);
-        } else {
-            const half4_t* xs[4];
+        const half4_t* xs[4];
 #pragma unroll
-            for (int k = 0; k < 4; ++k) {
-                const int idx = min(base + k, end - 1);
-                xs[k] = dn_rot + static_cast<size_t>(idx) * 288u + wg_off;
-            }
-            trellis_chunk_576_mr<4>(chunk, r, lane, xs, sh_lut, p);
+        for (int k = 0; k < 4; ++k) {
+            const int idx = min(base + k, end - 1);
+            xs[k] = dn_rot + static_cast<size_t>(idx) * 288u + wg_off;
         }
+        trellis_chunk_576_mr<4>(chunk, r, lane, xs, sh_lut, p);
         for (int k = 0; k < cnt; ++k) red[wave][k][lane] = p[k];
         __syncthreads();
         if (tid < 32u) {

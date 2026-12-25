@@ -568,7 +568,11 @@ impl Inkling2Scratch {
             pf_moe_idx: mk(max_t * meta.top_k * 4)?,
             pf_moe_w: mk(max_t * meta.top_k * 4)?,
             pf_moe_offsets: mk((meta.n_experts + 1) * 4)?,
-            attn_split_sc: mk(MAX_BATCH_SLOTS * meta.n_head * 16 * (meta.head_dim + 2) * 4)?,
+            attn_split_sc: mk(MAX_VERIFY_TOKENS.max(MAX_BATCH_SLOTS)
+                * meta.n_head
+                * 32
+                * (meta.head_dim + 2)
+                * 4)?,
             taps: [
                 mk(max_t * d * 4)?,
                 mk(max_t * d * 4)?,
@@ -3383,8 +3387,9 @@ impl Inkling2Engine {
                             }
                         }
                     }
+                    let n_split_pf = if is_swa { 16 } else { 32 };
                     check_tki(
-                        (eng.tki.tki_attn_prefill_seq_dev)(
+                        (eng.tki.tki_attn_prefill_seq_dev_split)(
                             eng.sc.q.as_ptr() as *const f32,
                             eng.sc.r_raw.as_ptr() as *const f32,
                             eng.sc.sinks.as_ptr() as *const f32,
@@ -3395,6 +3400,7 @@ impl Inkling2Engine {
                             k_sc,
                             v_sc,
                             std::ptr::null(),
+                            eng.sc.attn_split_sc.as_mut_ptr() as *mut f32,
                             eng.sc.attn_out.as_mut_ptr() as *mut f32,
                             eng.sc.pos_dev.as_ptr() as *const i32,
                             n_tok as i32,
@@ -3408,9 +3414,10 @@ impl Inkling2Engine {
                             i32::from(is_swa),
                             kv_fmt,
                             0,
+                            n_split_pf,
                             s as *mut c_void,
                         ),
-                        "attn_prefill_seq_dev",
+                        "attn_prefill_seq_dev_split",
                     )?;
                 }
             } else {
@@ -3437,57 +3444,32 @@ impl Inkling2Engine {
                         ),
                         "kv_store_slots",
                     )?;
-                    if is_swa {
-                        check_tki(
-                            (eng.tki.tki_attn_decode_slots)(
-                                eng.sc.q.as_ptr() as *const f32,
-                                eng.sc.r_raw.as_ptr() as *const f32,
-                                eng.sc.sinks.as_ptr() as *const f32,
-                                eng.sc.gate_a.as_ptr() as *const f32,
-                                layer.rel_proj_t.as_ptr() as *const f32,
-                                descs_ptr,
-                                eng.sc.attn_out.as_mut_ptr() as *mut f32,
-                                n_tok as i32,
-                                meta.n_head as i32,
-                                meta.n_kv as i32,
-                                meta.head_dim as i32,
-                                meta.d_rel as i32,
-                                meta.rel_extent as i32,
-                                meta.swa_win as i32,
-                                1,
-                                kv_fmt,
-                                0,
-                                s as *mut c_void,
-                            ),
-                            "attn_decode_slots swa",
-                        )?;
-                    } else {
-                        check_tki(
-                            (eng.tki.tki_attn_decode_slots_split)(
-                                eng.sc.q.as_ptr() as *const f32,
-                                eng.sc.r_raw.as_ptr() as *const f32,
-                                eng.sc.sinks.as_ptr() as *const f32,
-                                eng.sc.gate_a.as_ptr() as *const f32,
-                                layer.rel_proj_t.as_ptr() as *const f32,
-                                descs_ptr,
-                                eng.sc.attn_split_sc.as_mut_ptr() as *mut f32,
-                                eng.sc.attn_out.as_mut_ptr() as *mut f32,
-                                n_tok as i32,
-                                meta.n_head as i32,
-                                meta.n_kv as i32,
-                                meta.head_dim as i32,
-                                meta.d_rel as i32,
-                                meta.rel_extent as i32,
-                                meta.swa_win as i32,
-                                0,
-                                kv_fmt,
-                                0,
-                                16,
-                                s as *mut c_void,
-                            ),
-                            "attn_decode_slots_split global",
-                        )?;
-                    }
+                    let n_split_dec = if is_swa { 16 } else { 32 };
+                    check_tki(
+                        (eng.tki.tki_attn_decode_slots_split)(
+                            eng.sc.q.as_ptr() as *const f32,
+                            eng.sc.r_raw.as_ptr() as *const f32,
+                            eng.sc.sinks.as_ptr() as *const f32,
+                            eng.sc.gate_a.as_ptr() as *const f32,
+                            layer.rel_proj_t.as_ptr() as *const f32,
+                            descs_ptr,
+                            eng.sc.attn_split_sc.as_mut_ptr() as *mut f32,
+                            eng.sc.attn_out.as_mut_ptr() as *mut f32,
+                            n_tok as i32,
+                            meta.n_head as i32,
+                            meta.n_kv as i32,
+                            meta.head_dim as i32,
+                            meta.d_rel as i32,
+                            meta.rel_extent as i32,
+                            meta.swa_win as i32,
+                            i32::from(is_swa),
+                            kv_fmt,
+                            0,
+                            n_split_dec,
+                            s as *mut c_void,
+                        ),
+                        "attn_decode_slots_split",
+                    )?;
                 }
             }
 

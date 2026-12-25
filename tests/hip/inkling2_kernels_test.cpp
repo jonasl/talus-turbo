@@ -250,6 +250,43 @@ static void test_shortconv_and_attn() {
     std::printf("attn_prefill_seq(f16): max_diff=%.3e\n", adiff);
     if (adiff > 1e-3f) std::exit(5);
 
+    // GQA-3 Shared Split-KV verify (T=6, n_split=8) & decode (last token, n_split=8) parity!
+    float* dsplit = nullptr;
+    int32_t* dpos = nullptr;
+    std::vector<int32_t> hpos(T);
+    for (int t = 0; t < T; ++t) hpos[t] = t;
+    CHECK_HIP(hipMalloc(&dsplit, T * n_head * 8 * (head_dim + 2) * 4));
+    CHECK_HIP(hipMalloc(&dpos, T * 4));
+    CHECK_HIP(hipMemcpy(dpos, hpos.data(), T * 4, hipMemcpyHostToDevice));
+    CHECK_HIP(hipMemset(dao, 0, ref_ao.size() * 4));
+    CHECK_HIP(hipError_t(tki_attn_prefill_seq_dev_split(
+        dq, dr, dsink, dgate, drel, dkb, dvb, nullptr, nullptr, nullptr, dsplit, dao,
+        dpos, T, n_head, n_kv, head_dim, d_rel, rel_extent, swa_win, T, 0, TKI_KV_F16, 0, 8, nullptr)));
+    CHECK_HIP(hipDeviceSynchronize());
+    CHECK_HIP(hipMemcpy(got_ao.data(), dao, got_ao.size() * 4, hipMemcpyDeviceToHost));
+    float avdiff = max_abs_diff(ref_ao, got_ao);
+    std::printf("attn_verify_gqa3_split:max_diff=%.3e\n", avdiff);
+    if (avdiff > 1e-3f) std::exit(6);
+
+    tki_attn_slot_desc_t hdesc{};
+    hdesc.k_buf = dkb; hdesc.v_buf = dvb; hdesc.k_scale = nullptr; hdesc.v_scale = nullptr;
+    hdesc.page_table = nullptr; hdesc.pos = T - 1; hdesc.kv_cap = T;
+    tki_attn_slot_desc_t* ddesc = nullptr;
+    CHECK_HIP(hipMalloc(&ddesc, sizeof(hdesc)));
+    CHECK_HIP(hipMemcpy(ddesc, &hdesc, sizeof(hdesc), hipMemcpyHostToDevice));
+    CHECK_HIP(hipMemset(dao, 0, q_dim * 4));
+    CHECK_HIP(hipError_t(tki_attn_decode_slots_split(
+        dq + (T - 1) * q_dim, dr + (T - 1) * n_head * d_rel, dsink + (T - 1) * n_head,
+        dgate + (T - 1) * q_dim, drel, ddesc, dsplit, dao,
+        1, n_head, n_kv, head_dim, d_rel, rel_extent, swa_win, 0, TKI_KV_F16, 0, 8, nullptr)));
+    CHECK_HIP(hipDeviceSynchronize());
+    std::vector<float> got_dec(q_dim), ref_dec(ref_ao.begin() + (T - 1) * q_dim, ref_ao.end());
+    CHECK_HIP(hipMemcpy(got_dec.data(), dao, q_dim * 4, hipMemcpyDeviceToHost));
+    float addiff = max_abs_diff(ref_dec, got_dec);
+    std::printf("attn_decode_gqa3_split:max_diff=%.3e\n", addiff);
+    if (addiff > 1e-3f) std::exit(7);
+    CHECK_HIP(hipFree(dsplit)); CHECK_HIP(hipFree(dpos)); CHECK_HIP(hipFree(ddesc));
+
     CHECK_HIP(hipFree(dcur)); CHECK_HIP(hipFree(dsw)); CHECK_HIP(hipFree(ddyn));
     CHECK_HIP(hipFree(dhist)); CHECK_HIP(hipFree(dsc));
     CHECK_HIP(hipFree(dq)); CHECK_HIP(hipFree(dr)); CHECK_HIP(hipFree(dk)); CHECK_HIP(hipFree(dv));

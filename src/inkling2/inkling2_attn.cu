@@ -14,6 +14,18 @@
 
 namespace {
 
+__device__ __forceinline__ float attn_dot2_f16(__half2 a, __half2 b, float acc) {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
+    typedef _Float16 f16x2_t __attribute__((ext_vector_type(2)));
+    f16x2_t va, vb;
+    __builtin_memcpy(&va, &a, 4);
+    __builtin_memcpy(&vb, &b, 4);
+    return __builtin_amdgcn_fdot2(va, vb, acc, false);
+#else
+    return fmaf(__low2float(a), __low2float(b), fmaf(__high2float(a), __high2float(b), acc));
+#endif
+}
+
 __device__ __forceinline__ float wave32_sum(float v) {
     v += __shfl_xor(v, 16, 32);
     v += __shfl_xor(v, 8, 32);
@@ -381,6 +393,352 @@ __global__ void __launch_bounds__(32) k_attn_decode_split_p1(
     dst[2 + d0 + 1] = o1;
     dst[2 + d0 + 2] = o2;
     dst[2 + d0 + 3] = o3;
+}
+
+// GQA-3 Shared Split-KV Decode Pass 1 (head_dim == 128, n_head == n_kv * 3):
+// 3 waves (96 threads) share ONE 8 KB LDS load of K/V[16][128] -> 3x fewer global KV reads
+// and full CU saturation on BOTH SWA (n_split=8) and Global (n_split=32)!
+// Grid: (n_kv, n_split, B), Block: 96 (3 waves x 32 lanes).
+__global__ void __launch_bounds__(96, 6) k_attn_decode_gqa3_split_p1(
+    const float* __restrict__ q,
+    const float* __restrict__ r,
+    const float* __restrict__ sinks,
+    const float* __restrict__ rel_proj_t,
+    const tki_attn_slot_desc_t* __restrict__ slots_dev,
+    float* __restrict__ split_scratch,
+    int B, int n_head, int n_kv,
+    int d_rel, int rel_extent, int swa_win,
+    int is_swa, int kv_fmt, int chunk_shift, int n_split) {
+    const int kvh = blockIdx.x;
+    const int sp = blockIdx.y;
+    const int b = blockIdx.z;
+    if (kvh >= n_kv || sp >= n_split || b >= B) return;
+
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;  // 0..2 -> Q head within GQA group
+    const int lane = tid & 31;
+    const int h = kvh * 3 + wave;
+    const int d0 = lane * 4;
+    const tki_attn_slot_desc_t sl = slots_dev[b];
+
+    const int pos = sl.pos;
+    const int k_start = is_swa ? max(0, pos - swa_win + 1) : 0;
+    const int total_k = pos - k_start + 1;
+    const int chunk = (total_k + n_split - 1) / n_split;
+    const int kp0_sp = k_start + sp * chunk;
+    const int kp1_sp = min(pos + 1, kp0_sp + chunk);
+
+    const int stride = 130; // head_dim (128) + 2
+    float* dst = split_scratch + ((static_cast<size_t>(b) * n_head + h) * n_split + sp) * stride;
+
+    if (kp0_sp >= kp1_sp && sp > 0) {
+        if (lane == 0) {
+            dst[0] = -1e30f;
+            dst[1] = 0.0f;
+        }
+        return;
+    }
+
+    const float4 qv = *reinterpret_cast<const float4*>(
+        q + (static_cast<size_t>(b) * n_head + h) * 128u + d0);
+    const float attn_scale = 0.08838834764831845f; // 1 / sqrt(128)
+    const __half2 qha = __floats2half2_rn(qv.x * attn_scale, qv.y * attn_scale);
+    const __half2 qhb = __floats2half2_rn(qv.z * attn_scale, qv.w * attn_scale);
+    const float r_lane = (lane < d_rel)
+        ? r[(static_cast<size_t>(b) * n_head + h) * d_rel + lane]
+        : 0.0f;
+    const int fmt = is_swa ? TKI_KV_F16 : kv_fmt;
+    const int n_grp = 2; // 128 / 64
+
+    float h_max = (sp == 0) ? sinks[static_cast<size_t>(b) * n_head + h] : -1e30f;
+    float h_sum = (sp == 0) ? 1.0f : 0.0f;
+    float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+
+    __shared__ __half s_k[16][128]; // 4 KB
+    __shared__ __half s_v[16][128]; // 4 KB
+
+    for (int kp_tile = kp0_sp; kp_tile < kp1_sp; kp_tile += 16) {
+        const int n_tile = min(16, kp1_sp - kp_tile);
+        // 96 threads cooperatively load n_tile x 128 K and V into LDS once for all 3 Q heads!
+        for (int idx = tid; idx < n_tile * 32; idx += 96) {
+            const int j = idx >> 5;
+            const int l = idx & 31;
+            const int kp = kp_tile + j;
+            const size_t row = phys_row_of(kp, sl.kv_cap, is_swa, sl.page_table, chunk_shift);
+            const size_t base = (row * static_cast<size_t>(n_kv) + static_cast<size_t>(kvh)) * 128u + l * 4;
+            if (fmt == TKI_KV_INT8 && sl.k_scale != nullptr && sl.v_scale != nullptr) {
+                const int grp = l >> 4;
+                const size_t sidx = (row * static_cast<size_t>(n_kv) + static_cast<size_t>(kvh)) * n_grp + grp;
+                const float ksc = __half2float(static_cast<const __half*>(sl.k_scale)[sidx]);
+                const float vsc = __half2float(static_cast<const __half*>(sl.v_scale)[sidx]);
+                const char4 kq = *reinterpret_cast<const char4*>(static_cast<const int8_t*>(sl.k_buf) + base);
+                const char4 vq = *reinterpret_cast<const char4*>(static_cast<const int8_t*>(sl.v_buf) + base);
+                s_k[j][l * 4 + 0] = __float2half(static_cast<float>(kq.x) * ksc);
+                s_k[j][l * 4 + 1] = __float2half(static_cast<float>(kq.y) * ksc);
+                s_k[j][l * 4 + 2] = __float2half(static_cast<float>(kq.z) * ksc);
+                s_k[j][l * 4 + 3] = __float2half(static_cast<float>(kq.w) * ksc);
+                s_v[j][l * 4 + 0] = __float2half(static_cast<float>(vq.x) * vsc);
+                s_v[j][l * 4 + 1] = __float2half(static_cast<float>(vq.y) * vsc);
+                s_v[j][l * 4 + 2] = __float2half(static_cast<float>(vq.z) * vsc);
+                s_v[j][l * 4 + 3] = __float2half(static_cast<float>(vq.w) * vsc);
+            } else {
+                *reinterpret_cast<uint2*>(&s_k[j][l * 4]) =
+                    *reinterpret_cast<const uint2*>(static_cast<const __half*>(sl.k_buf) + base);
+                *reinterpret_cast<uint2*>(&s_v[j][l * 4]) =
+                    *reinterpret_cast<const uint2*>(static_cast<const __half*>(sl.v_buf) + base);
+            }
+        }
+        __syncthreads();
+
+        for (int j = 0; j < n_tile; ++j) {
+            const uint2 kh2 = *reinterpret_cast<const uint2*>(&s_k[j][d0]);
+            const uint2 vh2 = *reinterpret_cast<const uint2*>(&s_v[j][d0]);
+            const __half2 ka = *reinterpret_cast<const __half2*>(&kh2.x);
+            const __half2 kb = *reinterpret_cast<const __half2*>(&kh2.y);
+            const __half2 va = *reinterpret_cast<const __half2*>(&vh2.x);
+            const __half2 vb = *reinterpret_cast<const __half2*>(&vh2.y);
+            const float v0 = __low2float(va), v1 = __high2float(va);
+            const float v2 = __low2float(vb), v3 = __high2float(vb);
+
+            float dot = wave32_sum(attn_dot2_f16(qha, ka, attn_dot2_f16(qhb, kb, 0.0f)));
+
+            const int dist = pos - (kp_tile + j);
+            float rbias = 0.0f;
+            if (dist < rel_extent) {
+                const float rp = (lane < d_rel) ? rel_proj_t[static_cast<size_t>(dist) * d_rel + lane] : 0.0f;
+                rbias = __shfl(wave16_sum(r_lane * rp), 0, 32);
+            }
+
+            const float sc = dot + rbias;
+            if (sc > h_max) {
+                const float exp_old = (h_sum > 0.0f) ? __expf(h_max - sc) : 0.0f;
+                h_sum = h_sum * exp_old + 1.0f;
+                o0 = fmaf(o0, exp_old, v0);
+                o1 = fmaf(o1, exp_old, v1);
+                o2 = fmaf(o2, exp_old, v2);
+                o3 = fmaf(o3, exp_old, v3);
+                h_max = sc;
+            } else {
+                const float w = __expf(sc - h_max);
+                h_sum += w;
+                o0 = fmaf(w, v0, o0);
+                o1 = fmaf(w, v1, o1);
+                o2 = fmaf(w, v2, o2);
+                o3 = fmaf(w, v3, o3);
+            }
+        }
+        __syncthreads();
+    }
+
+    if (lane == 0) {
+        dst[0] = h_max;
+        dst[1] = h_sum;
+    }
+    dst[2 + d0 + 0] = o0;
+    dst[2 + d0 + 1] = o1;
+    dst[2 + d0 + 2] = o2;
+    dst[2 + d0 + 3] = o3;
+}
+
+// GQA-3 Shared Split-KV Speculative Verify Pass 1 (T = 1..15, head_dim == 128, n_head == n_kv * 3):
+// Up to 8 query tokens x 3 GQA heads = 24 queries share ONE 8 KB LDS load of K/V[16][128]!
+// Reduces 32K global KV traffic for an 8-token FEAG3 verify step by 24x (48x with INT8 KV!).
+// Grid: (n_kv, n_split, (T + 7) / 8), Block: 384 (12 waves = 4 base tokens x 3 GQA heads;
+// each wave processes 2 tokens [t0 + q_loc, t0 + q_loc + 4] when T > 4!).
+__global__ void __launch_bounds__(384, 2) k_attn_verify_gqa3_split_p1(
+    const float* __restrict__ q,
+    const float* __restrict__ r,
+    const float* __restrict__ sinks,
+    const float* __restrict__ rel_proj_t,
+    const void* __restrict__ k_buf,
+    const void* __restrict__ v_buf,
+    const void* __restrict__ k_scale,
+    const void* __restrict__ v_scale,
+    const int32_t* __restrict__ page_table,
+    float* __restrict__ split_scratch,
+    const int32_t* __restrict__ pos_dev,
+    int pos0, int T, int n_head, int n_kv,
+    int d_rel, int rel_extent, int swa_win, int kv_cap,
+    int is_swa, int kv_fmt, int chunk_shift, int n_split) {
+    const int kvh = blockIdx.x;
+    const int sp = blockIdx.y;
+    const int t0 = blockIdx.z * 8;
+    if (kvh >= n_kv || sp >= n_split || t0 >= T) return;
+
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;           // 0..11
+    const int lane = tid & 31;
+    const int q_loc = wave / 3;          // 0..3
+    const int h_loc = wave - q_loc * 3;  // 0..2
+    const int h = kvh * 3 + h_loc;
+    const int d0 = lane * 4;
+
+    const int ta = t0 + q_loc;
+    const int tb = t0 + q_loc + 4;
+    const bool va = (ta < T);
+    const bool vb = (tb < T);
+
+    const int t_last = min(t0 + 7, T - 1);
+    const int pos_first = pos_dev ? pos_dev[t0] : (pos0 + t0);
+    const int pos_last  = pos_dev ? pos_dev[t_last] : (pos0 + t_last);
+
+    const int k_start_tile = is_swa ? max(0, pos_first - swa_win + 1) : 0;
+    const int total_k = pos_last - k_start_tile + 1;
+    const int chunk = (total_k + n_split - 1) / n_split;
+    const int kp0_sp = k_start_tile + sp * chunk;
+    const int kp1_sp = min(pos_last + 1, kp0_sp + chunk);
+
+    const int stride = 130;
+    if (kp0_sp >= kp1_sp && sp > 0) {
+        if (lane == 0) {
+            if (va) {
+                float* da = split_scratch + ((static_cast<size_t>(ta) * n_head + h) * n_split + sp) * stride;
+                da[0] = -1e30f; da[1] = 0.0f;
+            }
+            if (vb) {
+                float* db = split_scratch + ((static_cast<size_t>(tb) * n_head + h) * n_split + sp) * stride;
+                db[0] = -1e30f; db[1] = 0.0f;
+            }
+        }
+        return;
+    }
+
+    const int pos_a = va ? (pos_dev ? pos_dev[ta] : (pos0 + ta)) : 0;
+    const int pos_b = vb ? (pos_dev ? pos_dev[tb] : (pos0 + tb)) : 0;
+    const int ks_a = is_swa ? max(0, pos_a - swa_win + 1) : 0;
+    const int ks_b = is_swa ? max(0, pos_b - swa_win + 1) : 0;
+
+    const float attn_scale = 0.08838834764831845f;
+    __half2 qha0 = __float2half2_rn(0.0f), qha1 = __float2half2_rn(0.0f);
+    __half2 qhb0 = __float2half2_rn(0.0f), qhb1 = __float2half2_rn(0.0f);
+    float ra_lane = 0.0f, rb_lane = 0.0f;
+    float ma = -1e30f, sa = 0.0f;
+    float mb = -1e30f, sb = 0.0f;
+    if (va) {
+        const float4 qva = *reinterpret_cast<const float4*>(q + (static_cast<size_t>(ta) * n_head + h) * 128u + d0);
+        qha0 = __floats2half2_rn(qva.x * attn_scale, qva.y * attn_scale);
+        qha1 = __floats2half2_rn(qva.z * attn_scale, qva.w * attn_scale);
+        if (lane < d_rel) ra_lane = r[(static_cast<size_t>(ta) * n_head + h) * d_rel + lane];
+        if (sp == 0) { ma = sinks[static_cast<size_t>(ta) * n_head + h]; sa = 1.0f; }
+    }
+    if (vb) {
+        const float4 qvb = *reinterpret_cast<const float4*>(q + (static_cast<size_t>(tb) * n_head + h) * 128u + d0);
+        qhb0 = __floats2half2_rn(qvb.x * attn_scale, qvb.y * attn_scale);
+        qhb1 = __floats2half2_rn(qvb.z * attn_scale, qvb.w * attn_scale);
+        if (lane < d_rel) rb_lane = r[(static_cast<size_t>(tb) * n_head + h) * d_rel + lane];
+        if (sp == 0) { mb = sinks[static_cast<size_t>(tb) * n_head + h]; sb = 1.0f; }
+    }
+    float oa0 = 0.0f, oa1 = 0.0f, oa2 = 0.0f, oa3 = 0.0f;
+    float ob0 = 0.0f, ob1 = 0.0f, ob2 = 0.0f, ob3 = 0.0f;
+    const int fmt = is_swa ? TKI_KV_F16 : kv_fmt;
+    const int n_grp = 2;
+
+    __shared__ __half s_k[16][128]; // 4 KB
+    __shared__ __half s_v[16][128]; // 4 KB
+
+    for (int kp_tile = kp0_sp; kp_tile < kp1_sp; kp_tile += 16) {
+        const int n_tile = min(16, kp1_sp - kp_tile);
+        for (int idx = tid; idx < n_tile * 32; idx += 384) {
+            const int j = idx >> 5;
+            const int l = idx & 31;
+            const int kp = kp_tile + j;
+            const size_t row = phys_row_of(kp, kv_cap, is_swa, page_table, chunk_shift);
+            const size_t base = (row * static_cast<size_t>(n_kv) + static_cast<size_t>(kvh)) * 128u + l * 4;
+            if (fmt == TKI_KV_INT8 && k_scale != nullptr && v_scale != nullptr) {
+                const int grp = l >> 4;
+                const size_t sidx = (row * static_cast<size_t>(n_kv) + static_cast<size_t>(kvh)) * n_grp + grp;
+                const float ksc = __half2float(static_cast<const __half*>(k_scale)[sidx]);
+                const float vsc = __half2float(static_cast<const __half*>(v_scale)[sidx]);
+                const char4 kq = *reinterpret_cast<const char4*>(static_cast<const int8_t*>(k_buf) + base);
+                const char4 vq = *reinterpret_cast<const char4*>(static_cast<const int8_t*>(v_buf) + base);
+                s_k[j][l * 4 + 0] = __float2half(static_cast<float>(kq.x) * ksc);
+                s_k[j][l * 4 + 1] = __float2half(static_cast<float>(kq.y) * ksc);
+                s_k[j][l * 4 + 2] = __float2half(static_cast<float>(kq.z) * ksc);
+                s_k[j][l * 4 + 3] = __float2half(static_cast<float>(kq.w) * ksc);
+                s_v[j][l * 4 + 0] = __float2half(static_cast<float>(vq.x) * vsc);
+                s_v[j][l * 4 + 1] = __float2half(static_cast<float>(vq.y) * vsc);
+                s_v[j][l * 4 + 2] = __float2half(static_cast<float>(vq.z) * vsc);
+                s_v[j][l * 4 + 3] = __float2half(static_cast<float>(vq.w) * vsc);
+            } else {
+                *reinterpret_cast<uint2*>(&s_k[j][l * 4]) =
+                    *reinterpret_cast<const uint2*>(static_cast<const __half*>(k_buf) + base);
+                *reinterpret_cast<uint2*>(&s_v[j][l * 4]) =
+                    *reinterpret_cast<const uint2*>(static_cast<const __half*>(v_buf) + base);
+            }
+        }
+        __syncthreads();
+
+        if (va || vb) {
+            for (int j = 0; j < n_tile; ++j) {
+                const int kp = kp_tile + j;
+                const uint2 kh2 = *reinterpret_cast<const uint2*>(&s_k[j][d0]);
+                const uint2 vh2 = *reinterpret_cast<const uint2*>(&s_v[j][d0]);
+                const __half2 ka = *reinterpret_cast<const __half2*>(&kh2.x);
+                const __half2 kb = *reinterpret_cast<const __half2*>(&kh2.y);
+                const __half2 va_h = *reinterpret_cast<const __half2*>(&vh2.x);
+                const __half2 vb_h = *reinterpret_cast<const __half2*>(&vh2.y);
+                const float v0 = __low2float(va_h), v1 = __high2float(va_h);
+                const float v2 = __low2float(vb_h), v3 = __high2float(vb_h);
+
+                if (va && kp >= ks_a && kp <= pos_a) {
+                    float dot = wave32_sum(attn_dot2_f16(qha0, ka, attn_dot2_f16(qha1, kb, 0.0f)));
+                    const int dist = pos_a - kp;
+                    float rbias = 0.0f;
+                    if (dist < rel_extent) {
+                        const float rp = (lane < d_rel) ? rel_proj_t[static_cast<size_t>(dist) * d_rel + lane] : 0.0f;
+                        rbias = __shfl(wave16_sum(ra_lane * rp), 0, 32);
+                    }
+                    const float sc = dot + rbias;
+                    if (sc > ma) {
+                        const float eo = (sa > 0.0f) ? __expf(ma - sc) : 0.0f;
+                        sa = sa * eo + 1.0f;
+                        oa0 = fmaf(oa0, eo, v0); oa1 = fmaf(oa1, eo, v1);
+                        oa2 = fmaf(oa2, eo, v2); oa3 = fmaf(oa3, eo, v3);
+                        ma = sc;
+                    } else {
+                        const float w = __expf(sc - ma);
+                        sa += w;
+                        oa0 = fmaf(w, v0, oa0); oa1 = fmaf(w, v1, oa1);
+                        oa2 = fmaf(w, v2, oa2); oa3 = fmaf(w, v3, oa3);
+                    }
+                }
+                if (vb && kp >= ks_b && kp <= pos_b) {
+                    float dot = wave32_sum(attn_dot2_f16(qhb0, ka, attn_dot2_f16(qhb1, kb, 0.0f)));
+                    const int dist = pos_b - kp;
+                    float rbias = 0.0f;
+                    if (dist < rel_extent) {
+                        const float rp = (lane < d_rel) ? rel_proj_t[static_cast<size_t>(dist) * d_rel + lane] : 0.0f;
+                        rbias = __shfl(wave16_sum(rb_lane * rp), 0, 32);
+                    }
+                    const float sc = dot + rbias;
+                    if (sc > mb) {
+                        const float eo = (sb > 0.0f) ? __expf(mb - sc) : 0.0f;
+                        sb = sb * eo + 1.0f;
+                        ob0 = fmaf(ob0, eo, v0); ob1 = fmaf(ob1, eo, v1);
+                        ob2 = fmaf(ob2, eo, v2); ob3 = fmaf(ob3, eo, v3);
+                        mb = sc;
+                    } else {
+                        const float w = __expf(sc - mb);
+                        sb += w;
+                        ob0 = fmaf(w, v0, ob0); ob1 = fmaf(w, v1, ob1);
+                        ob2 = fmaf(w, v2, ob2); ob3 = fmaf(w, v3, ob3);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (va) {
+        float* da = split_scratch + ((static_cast<size_t>(ta) * n_head + h) * n_split + sp) * stride;
+        if (lane == 0) { da[0] = ma; da[1] = sa; }
+        da[2 + d0 + 0] = oa0; da[2 + d0 + 1] = oa1; da[2 + d0 + 2] = oa2; da[2 + d0 + 3] = oa3;
+    }
+    if (vb) {
+        float* db = split_scratch + ((static_cast<size_t>(tb) * n_head + h) * n_split + sp) * stride;
+        if (lane == 0) { db[0] = mb; db[1] = sb; }
+        db[2 + d0 + 0] = ob0; db[2 + d0 + 1] = ob1; db[2 + d0 + 2] = ob2; db[2 + d0 + 3] = ob3;
+    }
 }
 
 // Split-KV Pass 2: Grid (n_head, B), Block 32 -> merge n_split partials + fuse sigmoid(gate_a)
@@ -917,11 +1275,19 @@ int tki_attn_decode_slots_split(const float* q, const float* r, const float* sin
                                      is_swa, kv_fmt, chunk_shift, stream);
     }
     hipStream_t s = static_cast<hipStream_t>(stream);
-    dim3 g1(static_cast<unsigned>(n_head), static_cast<unsigned>(n_split), static_cast<unsigned>(B));
-    hipLaunchKernelGGL(k_attn_decode_split_p1, g1, dim3(32), 0, s,
-                       q, r, sinks, rel_proj_t, slots_dev, split_scratch,
-                       B, n_head, n_kv, head_dim, d_rel, rel_extent, swa_win,
-                       is_swa, kv_fmt, chunk_shift, n_split);
+    if (head_dim == 128 && n_head == n_kv * 3) {
+        dim3 g1(static_cast<unsigned>(n_kv), static_cast<unsigned>(n_split), static_cast<unsigned>(B));
+        hipLaunchKernelGGL(k_attn_decode_gqa3_split_p1, g1, dim3(96), 0, s,
+                           q, r, sinks, rel_proj_t, slots_dev, split_scratch,
+                           B, n_head, n_kv, d_rel, rel_extent, swa_win,
+                           is_swa, kv_fmt, chunk_shift, n_split);
+    } else {
+        dim3 g1(static_cast<unsigned>(n_head), static_cast<unsigned>(n_split), static_cast<unsigned>(B));
+        hipLaunchKernelGGL(k_attn_decode_split_p1, g1, dim3(32), 0, s,
+                           q, r, sinks, rel_proj_t, slots_dev, split_scratch,
+                           B, n_head, n_kv, head_dim, d_rel, rel_extent, swa_win,
+                           is_swa, kv_fmt, chunk_shift, n_split);
+    }
     dim3 g2(static_cast<unsigned>(n_head), static_cast<unsigned>(B));
     hipLaunchKernelGGL(k_attn_decode_split_p2, g2, dim3(32), 0, s,
                        split_scratch, gate_a, out, B, n_head, head_dim, n_split);
@@ -948,24 +1314,37 @@ int tki_attn_prefill_seq(const float* q, const float* r, const float* sinks, con
     return static_cast<int>(hipGetLastError());
 }
 
-int tki_attn_prefill_seq_dev(const float* q, const float* r, const float* sinks, const float* gate_a,
-                             const float* rel_proj_t,
-                             const void* k_buf, const void* v_buf,
-                             const void* k_scale, const void* v_scale,
-                             const int32_t* page_table,
-                             float* out,
-                             const int32_t* pos_dev, int T, int n_head, int n_kv, int head_dim,
-                             int d_rel, int rel_extent, int swa_win, int kv_cap,
-                             int is_swa, int kv_fmt, int chunk_shift, void* stream) {
+int tki_attn_prefill_seq_dev_split(const float* q, const float* r, const float* sinks, const float* gate_a,
+                                   const float* rel_proj_t,
+                                   const void* k_buf, const void* v_buf,
+                                   const void* k_scale, const void* v_scale,
+                                   const int32_t* page_table,
+                                   float* split_scratch, float* out,
+                                   const int32_t* pos_dev, int T, int n_head, int n_kv, int head_dim,
+                                   int d_rel, int rel_extent, int swa_win, int kv_cap,
+                                   int is_swa, int kv_fmt, int chunk_shift, int n_split, void* stream) {
     if (T <= 0) return 0;
     hipStream_t s = static_cast<hipStream_t>(stream);
-    if (T >= 16 && head_dim == 128 && d_rel == 16) {
+    if (T > 16 && head_dim == 128 && d_rel == 16) {
         dim3 grid(static_cast<unsigned>(n_head), static_cast<unsigned>((T + 15) / 16));
         hipLaunchKernelGGL(k_attn_prefill_wmma_128, grid, dim3(32), 0, s,
                            q, r, sinks, gate_a, rel_proj_t,
                            k_buf, v_buf, k_scale, v_scale, page_table, out,
                            pos_dev, 0, T, n_head, n_kv, d_rel, rel_extent, swa_win, kv_cap,
                            is_swa, kv_fmt, chunk_shift);
+        return static_cast<int>(hipGetLastError());
+    }
+    if (head_dim == 128 && n_head == n_kv * 3 && split_scratch != nullptr && n_split >= 1) {
+        dim3 g1(static_cast<unsigned>(n_kv), static_cast<unsigned>(n_split),
+                static_cast<unsigned>((T + 7) / 8));
+        hipLaunchKernelGGL(k_attn_verify_gqa3_split_p1, g1, dim3(384), 0, s,
+                           q, r, sinks, rel_proj_t,
+                           k_buf, v_buf, k_scale, v_scale, page_table, split_scratch,
+                           pos_dev, 0, T, n_head, n_kv, d_rel, rel_extent, swa_win, kv_cap,
+                           is_swa, kv_fmt, chunk_shift, n_split);
+        dim3 g2(static_cast<unsigned>(n_head), static_cast<unsigned>(T));
+        hipLaunchKernelGGL(k_attn_decode_split_p2, g2, dim3(32), 0, s,
+                           split_scratch, gate_a, out, T, n_head, head_dim, n_split);
         return static_cast<int>(hipGetLastError());
     }
     dim3 grid(static_cast<unsigned>(n_head), static_cast<unsigned>(T));
@@ -975,6 +1354,22 @@ int tki_attn_prefill_seq_dev(const float* q, const float* r, const float* sinks,
                        pos_dev, 0, T, n_head, n_kv, head_dim, d_rel, rel_extent, swa_win, kv_cap,
                        is_swa, kv_fmt, chunk_shift);
     return static_cast<int>(hipGetLastError());
+}
+
+int tki_attn_prefill_seq_dev(const float* q, const float* r, const float* sinks, const float* gate_a,
+                             const float* rel_proj_t,
+                             const void* k_buf, const void* v_buf,
+                             const void* k_scale, const void* v_scale,
+                             const int32_t* page_table,
+                             float* out,
+                             const int32_t* pos_dev, int T, int n_head, int n_kv, int head_dim,
+                             int d_rel, int rel_extent, int swa_win, int kv_cap,
+                             int is_swa, int kv_fmt, int chunk_shift, void* stream) {
+    return tki_attn_prefill_seq_dev_split(q, r, sinks, gate_a, rel_proj_t,
+                                          k_buf, v_buf, k_scale, v_scale, page_table,
+                                          nullptr, out, pos_dev, T, n_head, n_kv, head_dim,
+                                          d_rel, rel_extent, swa_win, kv_cap,
+                                          is_swa, kv_fmt, chunk_shift, 0, stream);
 }
 
 }  // extern "C"
