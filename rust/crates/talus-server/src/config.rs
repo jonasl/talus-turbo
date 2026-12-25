@@ -174,7 +174,7 @@ pub struct UnifiedKv {
     pub grow_given: bool,
     /// Idle eviction interval in seconds (0 = disabled).
     pub idle_evict_s: i64,
-    /// KV format: "auto", "fp16", "int8", "q4_0", "k8v4".
+    /// KV format: "auto", "fp16", "int8", "q4_0", "k8v4", "rht_k4v4", "rht_k4v2", "rht_k2v2".
     pub format: String,
 }
 
@@ -203,7 +203,9 @@ impl UnifiedKv {
                 v,
                 "format",
                 "kv",
-                &["auto", "fp16", "int8", "q4_0", "k8v4"],
+                &[
+                    "auto", "fp16", "int8", "q4_0", "k8v4", "rht_k4v4", "rht_k4v2", "rht_k2v2",
+                ],
                 "auto",
             )?,
         })

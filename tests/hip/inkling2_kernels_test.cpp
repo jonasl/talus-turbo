@@ -320,6 +320,144 @@ static void test_shortconv_and_attn() {
     CHECK_HIP(hipFree(dkq4)); CHECK_HIP(hipFree(dvq4)); CHECK_HIP(hipFree(dks4)); CHECK_HIP(hipFree(dvs4));
     CHECK_HIP(hipFree(dsplit)); CHECK_HIP(hipFree(dpos)); CHECK_HIP(hipFree(ddesc));
 
+    // Shared RHT + Lloyd-Max KV formats (rht_k4v4, rht_k4v2, rht_k2v2):
+    // Verify BOTH quality vs FP16 reference (cosine sim) AND exact cross-kernel parity across:
+    //   1. Wave32 prefill (tki_attn_prefill_seq)
+    //   2. WMMA 16x16x16 prefill (tki_attn_prefill_seq_dev_split, T=32 > 16)
+    //   3. GQA-3 Split-KV verify (tki_attn_prefill_seq_dev_split, T=8 <= 16)
+    //   4. GQA-3 Split-KV decode (tki_attn_decode_slots_split, last token)
+    {
+        const int Tr = 32;
+        auto qr = make_vec(Tr * q_dim, 60);
+        auto rr = make_vec(Tr * n_head * d_rel, 61);
+        auto kr = make_vec(Tr * kv_dim, 62);
+        auto vr = make_vec(Tr * kv_dim, 63);
+        // Inject heavy channel outliers into K/V (simulating real transformer attention channels)
+        for (int t = 0; t < Tr; ++t) {
+            for (int kh = 0; kh < n_kv; ++kh) {
+                kr[(t * n_kv + kh) * head_dim + 3] *= 12.0f;
+                vr[(t * n_kv + kh) * head_dim + 7] *= 8.0f;
+            }
+        }
+        auto sr = make_vec(Tr * n_head, 64);
+        auto gr = make_vec(Tr * q_dim, 65);
+        std::vector<int32_t> hpos32(Tr);
+        for (int t = 0; t < Tr; ++t) hpos32[t] = t;
+
+        float *dqr, *drr, *dkr, *dvr, *dsr, *dgr, *daor, *dspl32;
+        int32_t *dpos32;
+        void *dkf16, *dvf16;
+        CHECK_HIP(hipMalloc(&dqr, qr.size() * 4)); CHECK_HIP(hipMalloc(&drr, rr.size() * 4));
+        CHECK_HIP(hipMalloc(&dkr, kr.size() * 4)); CHECK_HIP(hipMalloc(&dvr, vr.size() * 4));
+        CHECK_HIP(hipMalloc(&dsr, sr.size() * 4)); CHECK_HIP(hipMalloc(&dgr, gr.size() * 4));
+        CHECK_HIP(hipMalloc(&daor, Tr * q_dim * 4));
+        CHECK_HIP(hipMalloc(&dspl32, Tr * n_head * 8 * (head_dim + 2) * 4));
+        CHECK_HIP(hipMalloc(&dpos32, Tr * 4));
+        CHECK_HIP(hipMalloc(&dkf16, Tr * kv_dim * 2)); CHECK_HIP(hipMalloc(&dvf16, Tr * kv_dim * 2));
+        CHECK_HIP(hipMemcpy(dqr, qr.data(), qr.size() * 4, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(drr, rr.data(), rr.size() * 4, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(dkr, kr.data(), kr.size() * 4, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(dvr, vr.data(), vr.size() * 4, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(dsr, sr.data(), sr.size() * 4, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(dgr, gr.data(), gr.size() * 4, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(dpos32, hpos32.data(), Tr * 4, hipMemcpyHostToDevice));
+
+        CHECK_HIP(hipError_t(tki_kv_store_seq(dkr, dvr, dkf16, dvf16, nullptr, nullptr, nullptr,
+                                              0, Tr, n_kv, head_dim, Tr, 0, TKI_KV_F16, 0, nullptr)));
+        CHECK_HIP(hipError_t(tki_attn_prefill_seq(dqr, drr, dsr, dgr, drel, dkf16, dvf16, nullptr, nullptr, nullptr, daor,
+                                                  0, Tr, n_head, n_kv, head_dim, d_rel, rel_extent, swa_win, Tr, 0, TKI_KV_F16, 0, nullptr)));
+        CHECK_HIP(hipDeviceSynchronize());
+        std::vector<float> ref_f16(Tr * q_dim);
+        CHECK_HIP(hipMemcpy(ref_f16.data(), daor, ref_f16.size() * 4, hipMemcpyDeviceToHost));
+
+        auto cosine_sim = [](const std::vector<float>& a, const std::vector<float>& b) {
+            double dot = 0.0, na = 0.0, nb = 0.0;
+            for (size_t i = 0; i < a.size(); ++i) {
+                dot += double(a[i]) * double(b[i]);
+                na += double(a[i]) * double(a[i]);
+                nb += double(b[i]) * double(b[i]);
+            }
+            return float(dot / (std::sqrt(na * nb) + 1e-12));
+        };
+
+        struct RhtCase { int fmt; const char* name; size_t kb; size_t vb; float min_cos; };
+        const RhtCase cases[3] = {
+            {TKI_KV_RHT_K4V4, "rht_k4v4", size_t(Tr) * kv_dim / 2, size_t(Tr) * kv_dim / 2, 0.990f},
+            {TKI_KV_RHT_K4V2, "rht_k4v2", size_t(Tr) * kv_dim / 2, size_t(Tr) * kv_dim / 4, 0.925f},
+            {TKI_KV_RHT_K2V2, "rht_k2v2", size_t(Tr) * kv_dim / 4, size_t(Tr) * kv_dim / 4, 0.910f},
+        };
+        tki_attn_slot_desc_t* ddesc_r = nullptr;
+        CHECK_HIP(hipMalloc(&ddesc_r, sizeof(tki_attn_slot_desc_t)));
+
+        for (const auto& tc : cases) {
+            void *dkc, *dvc, *dksc, *dvsc;
+            CHECK_HIP(hipMalloc(&dkc, tc.kb)); CHECK_HIP(hipMalloc(&dvc, tc.vb));
+            CHECK_HIP(hipMalloc(&dksc, size_t(Tr) * n_kv * n_grp * 2));
+            CHECK_HIP(hipMalloc(&dvsc, size_t(Tr) * n_kv * n_grp * 2));
+            CHECK_HIP(hipError_t(tki_kv_store_seq(dkr, dvr, dkc, dvc, dksc, dvsc, nullptr,
+                                                  0, Tr, n_kv, head_dim, Tr, 0, tc.fmt, 0, nullptr)));
+
+            // 1. Wave32 prefill reference on quantized RHT KV
+            CHECK_HIP(hipMemset(daor, 0, Tr * q_dim * 4));
+            CHECK_HIP(hipError_t(tki_attn_prefill_seq(dqr, drr, dsr, dgr, drel, dkc, dvc, dksc, dvsc, nullptr, daor,
+                                                      0, Tr, n_head, n_kv, head_dim, d_rel, rel_extent, swa_win, Tr, 0, tc.fmt, 0, nullptr)));
+            CHECK_HIP(hipDeviceSynchronize());
+            std::vector<float> got_w32(Tr * q_dim);
+            CHECK_HIP(hipMemcpy(got_w32.data(), daor, got_w32.size() * 4, hipMemcpyDeviceToHost));
+            float csim = cosine_sim(ref_f16, got_w32);
+
+            // 2. WMMA prefill (T=32 > 16) parity vs Wave32
+            CHECK_HIP(hipMemset(daor, 0, Tr * q_dim * 4));
+            CHECK_HIP(hipError_t(tki_attn_prefill_seq_dev_split(
+                dqr, drr, dsr, dgr, drel, dkc, dvc, dksc, dvsc, nullptr, dspl32, daor,
+                dpos32, Tr, n_head, n_kv, head_dim, d_rel, rel_extent, swa_win, Tr, 0, tc.fmt, 0, 8, nullptr)));
+            CHECK_HIP(hipDeviceSynchronize());
+            std::vector<float> got_wmma(Tr * q_dim);
+            CHECK_HIP(hipMemcpy(got_wmma.data(), daor, got_wmma.size() * 4, hipMemcpyDeviceToHost));
+            float dwmma = max_abs_diff(got_w32, got_wmma);
+
+            // 3. GQA-3 Split-KV verify (last 8 tokens, T=8 <= 16) parity vs Wave32
+            const int Tv = 8, voff = Tr - Tv;
+            CHECK_HIP(hipMemset(daor, 0, Tv * q_dim * 4));
+            CHECK_HIP(hipError_t(tki_attn_prefill_seq_dev_split(
+                dqr + voff * q_dim, drr + voff * n_head * d_rel, dsr + voff * n_head, dgr + voff * q_dim,
+                drel, dkc, dvc, dksc, dvsc, nullptr, dspl32, daor,
+                dpos32 + voff, Tv, n_head, n_kv, head_dim, d_rel, rel_extent, swa_win, Tr, 0, tc.fmt, 0, 8, nullptr)));
+            CHECK_HIP(hipDeviceSynchronize());
+            std::vector<float> got_ver(Tv * q_dim), ref_ver(got_w32.begin() + voff * q_dim, got_w32.end());
+            CHECK_HIP(hipMemcpy(got_ver.data(), daor, got_ver.size() * 4, hipMemcpyDeviceToHost));
+            float dver = max_abs_diff(ref_ver, got_ver);
+
+            // 4. GQA-3 Split-KV decode (last token) parity vs Wave32
+            tki_attn_slot_desc_t hr{};
+            hr.k_buf = dkc; hr.v_buf = dvc; hr.k_scale = dksc; hr.v_scale = dvsc;
+            hr.page_table = nullptr; hr.pos = Tr - 1; hr.kv_cap = Tr;
+            CHECK_HIP(hipMemcpy(ddesc_r, &hr, sizeof(hr), hipMemcpyHostToDevice));
+            CHECK_HIP(hipMemset(daor, 0, q_dim * 4));
+            CHECK_HIP(hipError_t(tki_attn_decode_slots_split(
+                dqr + (Tr - 1) * q_dim, drr + (Tr - 1) * n_head * d_rel, dsr + (Tr - 1) * n_head,
+                dgr + (Tr - 1) * q_dim, drel, ddesc_r, dspl32, daor,
+                1, n_head, n_kv, head_dim, d_rel, rel_extent, swa_win, 0, tc.fmt, 0, 8, nullptr)));
+            CHECK_HIP(hipDeviceSynchronize());
+            std::vector<float> got_dr(q_dim), ref_dr(got_w32.begin() + (Tr - 1) * q_dim, got_w32.end());
+            CHECK_HIP(hipMemcpy(got_dr.data(), daor, q_dim * 4, hipMemcpyDeviceToHost));
+            float ddec = max_abs_diff(ref_dr, got_dr);
+
+            std::printf("attn_%s:         cos_vs_f16=%.5f  wmma_diff=%.3e  ver_diff=%.3e  dec_diff=%.3e\n",
+                        tc.name, csim, dwmma, dver, ddec);
+            if (csim < tc.min_cos || dwmma > 5e-3f || dver > 5e-3f || ddec > 5e-3f) std::exit(10);
+
+            CHECK_HIP(hipFree(dkc)); CHECK_HIP(hipFree(dvc));
+            CHECK_HIP(hipFree(dksc)); CHECK_HIP(hipFree(dvsc));
+        }
+
+        CHECK_HIP(hipFree(ddesc_r));
+        CHECK_HIP(hipFree(dqr)); CHECK_HIP(hipFree(drr)); CHECK_HIP(hipFree(dkr)); CHECK_HIP(hipFree(dvr));
+        CHECK_HIP(hipFree(dsr)); CHECK_HIP(hipFree(dgr)); CHECK_HIP(hipFree(daor));
+        CHECK_HIP(hipFree(dspl32)); CHECK_HIP(hipFree(dpos32));
+        CHECK_HIP(hipFree(dkf16)); CHECK_HIP(hipFree(dvf16));
+    }
+
     CHECK_HIP(hipFree(dcur)); CHECK_HIP(hipFree(dsw)); CHECK_HIP(hipFree(ddyn));
     CHECK_HIP(hipFree(dhist)); CHECK_HIP(hipFree(dsc));
     CHECK_HIP(hipFree(dq)); CHECK_HIP(hipFree(dr)); CHECK_HIP(hipFree(dk)); CHECK_HIP(hipFree(dv));

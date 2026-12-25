@@ -32,13 +32,23 @@ use crate::dspark::{DSparkRuntime, DSparkTargetVocab};
 use crate::inkling2::feag3::{is_feag3_weights, Feag3Runtime};
 use crate::inkling2::ffi::{
     check_tki, Tki, TkiAttnSlotDesc, TkiBlockPtrs12, TkiFPtr3, TkiMutFPtr3, TkiPtr3, TKI_KV_F16,
-    TKI_KV_INT8, TKI_KV_Q4,
+    TKI_KV_INT8, TKI_KV_Q4, TKI_KV_RHT_K2V2, TKI_KV_RHT_K4V2, TKI_KV_RHT_K4V4,
 };
 
+/// Bytes per KV row for either K (`is_v == false`) or V (`is_v == true`).
+/// Supports symmetric formats (FP16/INT8/Q4/RHT-K4V4/RHT-K2V2) and asymmetric RHT-K4V2.
 #[inline]
-fn kv_row_bytes(kv_dim: usize, kv_fmt: i32) -> usize {
+fn kv_row_bytes(kv_dim: usize, kv_fmt: i32, is_v: bool) -> usize {
     match kv_fmt {
-        TKI_KV_Q4 => kv_dim / 2,
+        TKI_KV_Q4 | TKI_KV_RHT_K4V4 => kv_dim / 2,
+        TKI_KV_RHT_K4V2 => {
+            if is_v {
+                kv_dim / 4
+            } else {
+                kv_dim / 2
+            }
+        }
+        TKI_KV_RHT_K2V2 => kv_dim / 4,
         TKI_KV_INT8 => kv_dim,
         _ => kv_dim * 2,
     }
@@ -46,7 +56,10 @@ fn kv_row_bytes(kv_dim: usize, kv_fmt: i32) -> usize {
 
 #[inline]
 fn kv_has_scales(kv_fmt: i32) -> bool {
-    kv_fmt == TKI_KV_INT8 || kv_fmt == TKI_KV_Q4
+    matches!(
+        kv_fmt,
+        TKI_KV_INT8 | TKI_KV_Q4 | TKI_KV_RHT_K4V4 | TKI_KV_RHT_K4V2 | TKI_KV_RHT_K2V2
+    )
 }
 use crate::inkling2::weights::{
     DevMatrix, Inkling2LayerProj, Inkling2Meta, Inkling2VocabWeights, Inkling2Weights,
@@ -450,7 +463,8 @@ impl Inkling2Session {
 
         let kv_dim = meta.kv_dim();
         let n_grp = meta.n_kv * (meta.head_dim / 64);
-        let row_b = kv_row_bytes(kv_dim, kv_fmt);
+        let k_row_b = kv_row_bytes(kv_dim, kv_fmt, false);
+        let v_row_b = kv_row_bytes(kv_dim, kv_fmt, true);
         let old_cap = self.global_cap;
 
         let mut new_k = Vec::with_capacity(meta.n_global_visits);
@@ -459,16 +473,17 @@ impl Inkling2Session {
         let mut new_vs = Vec::new();
 
         for g in 0..meta.n_global_visits {
-            let kb = DevBuf::alloc(new_cap * row_b)?;
-            let vb = DevBuf::alloc(new_cap * row_b)?;
+            let kb = DevBuf::alloc(new_cap * k_row_b)?;
+            let vb = DevBuf::alloc(new_cap * v_row_b)?;
             if old_cap > 0 && g < self.k_glob.len() {
-                let copy_b = old_cap * row_b;
+                let copy_kb = old_cap * k_row_b;
+                let copy_vb = old_cap * v_row_b;
                 unsafe {
                     hip_ok(
                         hipMemcpyAsync(
                             kb.as_mut_ptr(),
                             self.k_glob[g].as_ptr(),
-                            copy_b,
+                            copy_kb,
                             hipMemcpyDeviceToDevice,
                             stream,
                         ),
@@ -478,7 +493,7 @@ impl Inkling2Session {
                         hipMemcpyAsync(
                             vb.as_mut_ptr(),
                             self.v_glob[g].as_ptr(),
-                            copy_b,
+                            copy_vb,
                             hipMemcpyDeviceToDevice,
                             stream,
                         ),
@@ -1211,7 +1226,8 @@ impl Inkling2Engine {
         let meta = &self.weights.meta;
         let kv_dim = meta.kv_dim();
         let n_grp = meta.n_kv * (meta.head_dim / 64);
-        let glob_b = sess.n_seen * kv_row_bytes(kv_dim, self.opts.kv_format);
+        let glob_kb = sess.n_seen * kv_row_bytes(kv_dim, self.opts.kv_format, false);
+        let glob_vb = sess.n_seen * kv_row_bytes(kv_dim, self.opts.kv_format, true);
         let glob_sb = sess.n_seen * n_grp * 2;
         let swa_rows = sess.n_seen.min(sess.swa_ring);
         let swa_b = swa_rows * kv_dim * 2;
@@ -1225,8 +1241,8 @@ impl Inkling2Engine {
         let mut k_glob = Vec::with_capacity(sess.k_glob.len());
         let mut v_glob = Vec::with_capacity(sess.v_glob.len());
         for (kb, vb) in sess.k_glob.iter().zip(sess.v_glob.iter()) {
-            k_glob.push(d2h(kb, glob_b)?);
-            v_glob.push(d2h(vb, glob_b)?);
+            k_glob.push(d2h(kb, glob_kb)?);
+            v_glob.push(d2h(vb, glob_vb)?);
         }
         let mut ks_glob = Vec::with_capacity(sess.ks_glob.len());
         let mut vs_glob = Vec::with_capacity(sess.vs_glob.len());
@@ -1637,107 +1653,9 @@ impl Inkling2Engine {
         slot: usize,
         tokens: &[i32],
         want_logits: bool,
-        mut on_visit: Option<&mut dyn FnMut(usize)>,
+        on_visit: Option<&mut dyn FnMut(usize)>,
     ) -> Result<Option<Vec<f32>>> {
-        let t_len = tokens.len();
-        if t_len == 0 {
-            return Ok(None);
-        }
-        if t_len > self.opts.max_chunk {
-            return Err(invalid(format!(
-                "prefill_chunk T={t_len} > max_chunk={}",
-                self.opts.max_chunk
-            )));
-        }
-        let meta = self.weights.meta.clone();
-        let pos0 = self.sessions[slot].n_seen;
-        let end_pos = pos0 + t_len;
-        if end_pos > self.opts.max_ctx {
-            return Err(invalid(format!(
-                "KV pool full: pos {end_pos} exceeds max_ctx {}",
-                self.opts.max_ctx
-            )));
-        }
-        let old_cap = self.sessions[slot].global_cap;
-        self.sessions[slot].alloc_base(&meta, end_pos, self.opts.kv_format)?;
-        self.sessions[slot].ensure_global_cap(&meta, end_pos, self.opts.kv_format, self.stream)?;
-        if self.sessions[slot].global_cap != old_cap {
-            self.drop_graphs();
-        }
-        self.sessions[slot].last_used = Instant::now();
-
-        let pos_host: Vec<i32> = (0..t_len).map(|i| (pos0 + i) as i32).collect();
-        unsafe {
-            hip_ok(
-                hipMemcpyAsync(
-                    self.sc.tok_ids.as_mut_ptr(),
-                    tokens.as_ptr() as *const c_void,
-                    t_len * 4,
-                    hipMemcpyHostToDevice,
-                    self.stream,
-                ),
-                "h2d tok_ids",
-            )?;
-            hip_ok(
-                hipMemcpyAsync(
-                    self.sc.pos_dev.as_mut_ptr(),
-                    pos_host.as_ptr() as *const c_void,
-                    t_len * 4,
-                    hipMemcpyHostToDevice,
-                    self.stream,
-                ),
-                "h2d pos_dev",
-            )?;
-        }
-
-        let mut embed_overrides: Vec<(usize, &[f32])> = Vec::new();
-        self.run_48_visits(
-            &[slot],
-            Some((slot, pos0)),
-            t_len,
-            want_logits,
-            false,
-            &embed_overrides,
-            &mut on_visit,
-        )?;
-        let _ = &mut embed_overrides;
-
-        self.sessions[slot].n_seen = end_pos;
-        self.sessions[slot].seen_tokens.extend_from_slice(tokens);
-
-        if let Some(ref ds) = self.dspark {
-            let taps = [
-                self.sc.taps[0].as_ptr() as *const f32,
-                self.sc.taps[1].as_ptr() as *const f32,
-                self.sc.taps[2].as_ptr() as *const f32,
-                self.sc.taps[3].as_ptr() as *const f32,
-            ];
-            ds.ingest_taps(slot, taps, &pos_host, &self.tki, &self.backend, self.stream)?;
-        }
-
-        if want_logits {
-            let v_u = meta.vocab_unpadded;
-            let mut out = vec![0.0f32; v_u];
-            unsafe {
-                hip_ok(
-                    hipMemcpyAsync(
-                        out.as_mut_ptr() as *mut c_void,
-                        self.sc.logits.as_ptr(),
-                        v_u * 4,
-                        hipMemcpyDeviceToHost,
-                        self.stream,
-                    ),
-                    "d2h logits",
-                )?;
-                hip_ok(hipStreamSynchronize(self.stream), "sync prefill logits")?;
-            }
-            Ok(Some(out))
-        } else {
-            unsafe {
-                hip_ok(hipStreamSynchronize(self.stream), "sync prefill chunk")?;
-            }
-            Ok(None)
-        }
+        self.prefill_chunk_with_vision(slot, tokens, &[], want_logits, on_visit)
     }
 
     /// Same as [`Self::prefill_chunk`], but replaces token positions `(local_idx, embed_row)` in
@@ -1801,6 +1719,7 @@ impl Inkling2Engine {
             )?;
         }
 
+        let npu_was_healthy = self.fv51_npu.as_ref().is_some_and(|n| n.healthy(&self.tki));
         self.run_48_visits(
             &[slot],
             Some((slot, pos0)),
@@ -1824,7 +1743,7 @@ impl Inkling2Engine {
             ds.ingest_taps(slot, taps, &pos_host, &self.tki, &self.backend, self.stream)?;
         }
 
-        if want_logits {
+        let out = if want_logits {
             let v_u = meta.vocab_unpadded;
             let mut out = vec![0.0f32; v_u];
             unsafe {
@@ -1840,13 +1759,33 @@ impl Inkling2Engine {
                 )?;
                 hip_ok(hipStreamSynchronize(self.stream), "sync prefill logits")?;
             }
-            Ok(Some(out))
+            Some(out)
         } else {
             unsafe {
                 hip_ok(hipStreamSynchronize(self.stream), "sync prefill chunk")?;
             }
-            Ok(None)
+            None
+        };
+
+        // Guard against silent XRT timeout/corruption mid-chunk: if NPU transitioned from
+        // healthy -> unhealthy while async NPU jobs ran, discard the tainted slot state and
+        // fail cleanly so subsequent chunks/retries run on pure GPU instead of emitting garbage.
+        if npu_was_healthy
+            && self
+                .fv51_npu
+                .as_ref()
+                .is_some_and(|n| !n.healthy(&self.tki))
+        {
+            eprintln!(
+                "talus-fv51-npu: NPU became unhealthy during prefill chunk (pos0={pos0}, T={t_len}); resetting slot and disabling NPU"
+            );
+            let _ = self.reset_slot(slot);
+            return Err(invalid(
+                "talus-fv51-npu: NPU failure mid-prefill chunk (GPU fallback active for retry)",
+            ));
         }
+
+        Ok(out)
     }
 
     /// Upload all 48-visit per-slot KV descriptors and ShortConv history pointers in one batch
@@ -4286,6 +4225,22 @@ impl Inkling2Engine {
                                                     "fv51_npu_moe_dn_join",
                                                 )?;
                                                 dn_npu_done = true;
+                                            } else {
+                                                // Partial NPU scatters may have atomicAdd'd into moe_out;
+                                                // join stage_stream and re-zero before GPU fallback.
+                                                let _ = (eng.tki.tki_fv51_npu_moe_stream_join)(
+                                                    npu.ctx,
+                                                    s as *mut c_void,
+                                                );
+                                                hip_ok(
+                                                    hipMemsetAsync(
+                                                        eng.sc.moe_out.as_mut_ptr(),
+                                                        0,
+                                                        bytes_td,
+                                                        s,
+                                                    ),
+                                                    "re-zero moe_out after npu fallback",
+                                                )?;
                                             }
                                         }
                                     }

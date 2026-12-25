@@ -32,9 +32,12 @@ extern "C" {
 #define TKI_ABI_VERSION 1
 
 /* Global KV storage formats (aligned with talus-mem::kv_vmm::KvFormat). */
-#define TKI_KV_F16  0
-#define TKI_KV_INT8 1
-#define TKI_KV_Q4   2
+#define TKI_KV_F16      0
+#define TKI_KV_INT8     1
+#define TKI_KV_Q4       2
+#define TKI_KV_RHT_K4V4 3
+#define TKI_KV_RHT_K4V2 4
+#define TKI_KV_RHT_K2V2 5
 
 /* Up to 12 depth-block base pointers passed BY VALUE (zero H2D, 100% HIP-graph safe). */
 typedef struct tki_block_ptrs12 {
