@@ -1235,6 +1235,88 @@ __global__ void __launch_bounds__(256) k_nvfp4_grouped_mm(
     }
 }
 
+// Single-launch GPU grouped Q8_0 MoE GEMM: reads each active Q8_0 expert row ONCE per 8-token tile!
+// Grid: ((n_out + 7) / 8, n_experts), Block: 256 (8 waves, 1 wave per output row)
+template <bool GATHER_X>
+__global__ void __launch_bounds__(256) k_q8_0_grouped_mm(
+    const uint8_t* __restrict__ w_exps,
+    size_t expert_bytes,
+    const int32_t* __restrict__ exp_offsets,
+    const int32_t* __restrict__ exp_tok_idx,
+    const float* __restrict__ exp_weights,
+    const float* __restrict__ x,
+    float* __restrict__ y,
+    int n_experts, int n_in, int n_out) {
+    const int eid = blockIdx.y;
+    if (eid >= n_experts) return;
+    const int start = exp_offsets[eid];
+    const int end = exp_offsets[eid + 1];
+    if (start >= end) return;
+
+    const int wave = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int o = blockIdx.x * 8 + wave;
+    if (o >= n_out) return;
+
+    const int n_blk = n_in >> 5;  // 32 elems per Q8_0 block (34 bytes each)
+    const uint8_t* row_w = w_exps + static_cast<size_t>(eid) * expert_bytes
+                         + static_cast<size_t>(o) * static_cast<size_t>(n_blk) * 34u;
+
+    for (int p0 = start; p0 < end; p0 += 8) {
+        const int mc = (end - p0) < 8 ? (end - p0) : 8;
+        const float* x_ptrs[8];
+        int32_t tids[8];
+        float wts[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            if (j < mc) {
+                const int pos = p0 + j;
+                tids[j] = exp_tok_idx[pos];
+                wts[j] = exp_weights ? exp_weights[pos] : 1.0f;
+                const int x_row = GATHER_X ? tids[j] : pos;
+                x_ptrs[j] = x + static_cast<size_t>(x_row) * n_in;
+            } else {
+                x_ptrs[j] = nullptr;
+                tids[j] = 0;
+                wts[j] = 0.0f;
+            }
+        }
+
+        float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        for (int b = lane; b < n_blk; b += 32) {
+            const uint8_t* bp = row_w + static_cast<size_t>(b) * 34u;
+            uint16_t d_bits;
+            memcpy(&d_bits, bp, 2);
+            const float d = __half2float(*reinterpret_cast<const __half*>(&d_bits));
+            const int8_t* qs = reinterpret_cast<const int8_t*>(bp + 2);
+            const int base = b << 5;
+            for (int j = 0; j < mc; ++j) {
+                const float* xp = x_ptrs[j] + base;
+                float sub = 0.0f;
+#pragma unroll
+                for (int q = 0; q < 32; q += 4) {
+                    const float4 xv = *reinterpret_cast<const float4*>(xp + q);
+                    sub = fmaf(static_cast<float>(qs[q + 0]), xv.x, sub);
+                    sub = fmaf(static_cast<float>(qs[q + 1]), xv.y, sub);
+                    sub = fmaf(static_cast<float>(qs[q + 2]), xv.z, sub);
+                    sub = fmaf(static_cast<float>(qs[q + 3]), xv.w, sub);
+                }
+                acc[j] = fmaf(d, sub, acc[j]);
+            }
+        }
+        for (int j = 0; j < mc; ++j) {
+            const float sum = wave32_sum(acc[j]);
+            if (lane == 0) {
+                if constexpr (GATHER_X) {
+                    y[static_cast<size_t>(p0 + j) * n_out + o] = sum;
+                } else {
+                    atomicAdd(&y[static_cast<size_t>(tids[j]) * n_out + o], sum * wts[j]);
+                }
+            }
+        }
+    }
+}
+
 // Grid: ((N + 7) / 8, M), Block: 256 (8 waves, 1 wave per output row)
 __global__ void __launch_bounds__(256) k_bf16_matmul(
     const float* __restrict__ x,
@@ -1605,6 +1687,26 @@ int tki_nvfp4_grouped_mm(const void* w_exps, size_t expert_bytes,
     } else {
         hipLaunchKernelGGL((k_nvfp4_grouped_mm<false>), grid, dim3(256), 0, s,
                            static_cast<const uint8_t*>(w_exps), expert_bytes, expert_scales,
+                           exp_offsets, exp_tok_idx, exp_weights, x, y, n_experts, n_in, n_out);
+    }
+    return static_cast<int>(hipGetLastError());
+}
+
+int tki_q8_0_grouped_mm(const void* w_exps, size_t expert_bytes,
+                        const int32_t* exp_offsets, const int32_t* exp_tok_idx,
+                        const float* exp_weights,
+                        const float* x, float* y,
+                        int n_experts, int n_in, int n_out, int gather_x, void* stream) {
+    if (n_experts <= 0 || n_in <= 0 || n_out <= 0) return 0;
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    dim3 grid(static_cast<unsigned>((n_out + 7) / 8), static_cast<unsigned>(n_experts));
+    if (gather_x) {
+        hipLaunchKernelGGL((k_q8_0_grouped_mm<true>), grid, dim3(256), 0, s,
+                           static_cast<const uint8_t*>(w_exps), expert_bytes,
+                           exp_offsets, exp_tok_idx, exp_weights, x, y, n_experts, n_in, n_out);
+    } else {
+        hipLaunchKernelGGL((k_q8_0_grouped_mm<false>), grid, dim3(256), 0, s,
+                           static_cast<const uint8_t*>(w_exps), expert_bytes,
                            exp_offsets, exp_tok_idx, exp_weights, x, y, n_experts, n_in, n_out);
     }
     return static_cast<int>(hipGetLastError());

@@ -4284,6 +4284,26 @@ fn attach_pictures(
             )?;
         let rows: Vec<i64> = payload.pictures.iter().map(|p| p.n).collect();
         *ids = crate::frontend::splice_nemochonk_ids(ids, &rows, img_tok, img_end)?;
+    } else if enc.family() == "inkling2" {
+        let img_tok = tok
+            .encode("<|content_image|>", true)
+            .into_iter()
+            .next()
+            .ok_or(
+                "the tokenizer has no <|content_image|> token: this model was not built for images",
+            )?;
+        let mut expanded = Vec::with_capacity(ids.len() + 256);
+        let mut pic_idx = 0usize;
+        for &id in ids.iter() {
+            if id == img_tok && pic_idx < payload.pictures.len() {
+                let n = payload.pictures[pic_idx].n.max(1) as usize;
+                expanded.resize(expanded.len() + n, img_tok);
+                pic_idx += 1;
+            } else {
+                expanded.push(id);
+            }
+        }
+        *ids = expanded;
     } else if enc.family() == "gemma4" {
         // gemma-4's contract: the template already wrote one `<|image|>` per picture;
         // expand each to `<|image>` + rows x `<|image|>` + `<image|>` (gufo's shape).

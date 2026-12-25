@@ -1006,6 +1006,7 @@ impl VisionEncoder {
         }
         let (align, min_t, max_t) = st.geom.unwrap();
         let is_nemochonk = self.cfg.family == "nemochonk";
+        let is_inkling2 = self.cfg.family == "inkling2";
         // gemma-4's contract ignores the token limits' pixel bounds: one fixed
         // soft-token budget (`max_tokens` overrides it), aspect-preserving grid.
         let g4 = self.cfg.family == "gemma4";
@@ -1029,6 +1030,18 @@ impl VisionEncoder {
                 let (pw, ph, n) = if is_nemochonk {
                     // For nemochonk, VGEOM carries (align=28, longest_edge=1540, max_tokens=3079).
                     pixtral_resized_size(w, h, min_t, align)
+                } else if is_inkling2 {
+                    // For inkling2, VGEOM carries (align=40, max_side=640, max_tokens=256).
+                    let max_side = min_t.max(align);
+                    let (mut sw, mut sh) = (w, h);
+                    if sw.max(sh) > max_side {
+                        let scale = (max_side as f64) / (sw.max(sh) as f64);
+                        sw = ((sw as f64 * scale).round() as i64).max(1);
+                        sh = ((sh as f64 * scale).round() as i64).max(1);
+                    }
+                    let pw = ((sw + align - 1) / align) * align;
+                    let ph = ((sh + align - 1) / align) * align;
+                    (pw, ph, (pw / align) * (ph / align))
                 } else if g4 {
                     let (pw, ph) = gemma4_resized_size(w, h, budget).ok_or_else(|| {
                         "vision: the picture cannot fit the token budget".to_string()

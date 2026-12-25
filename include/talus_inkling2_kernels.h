@@ -304,6 +304,15 @@ int tki_nvfp4_grouped_mm(const void* w_exps, size_t expert_bytes,
                          const float* x, float* y,
                          int n_experts, int n_in, int n_out, int gather_x, void* stream);
 
+/* Single-launch GPU grouped Q8_0 MoE GEMM (reads each active Q8_0 expert row once per 8 tokens!):
+ *   - If gather_x == 1 (gate_up): reads x[exp_tok_idx[pos], :] -> writes y[pos, :]
+ *   - If gather_x == 0 (down):    reads x[pos, :] -> atomicAdds exp_weights[pos] * dot into y[exp_tok_idx[pos], :] */
+int tki_q8_0_grouped_mm(const void* w_exps, size_t expert_bytes,
+                        const int32_t* exp_offsets, const int32_t* exp_tok_idx,
+                        const float* exp_weights,
+                        const float* x, float* y,
+                        int n_experts, int n_in, int n_out, int gather_x, void* stream);
+
 /* Small BF16 weight matrix multiply: y[M, N] = x[M, K] @ W_bf16[N, K]^T (for sink_proj, dyn_conv_proj). */
 int tki_bf16_matmul(const float* x, const uint16_t* w_bf16, float* y,
                     int M, int N, int K, void* stream);
@@ -389,6 +398,27 @@ int tki_dspark_markov_score_top1(const uint16_t* markov_w2_bf16,
                                  int32_t* out_id_slot,
                                  float* out_conf_slot,
                                  void* stream);
+
+/* ---- 10. Inkling-2-Mini 23-layer ViT kernels (LayerNorm, Axial 2D RoPE, Bidir Attn, LayerScale, GELU, BF16->FP16 WMMA) ---- */
+
+int tki_vit_layernorm(const float* x, const float* w, const float* b, float* out,
+                      int rows, int D, float eps, void* stream);
+
+int tki_vit_rope_2d(float* q, float* k, const float* cos_tbl, const float* sin_tbl,
+                    int S, int n_head, int head_dim, void* stream);
+
+int tki_vit_attn_bidir(const float* q, const float* k, const float* v, float* out,
+                       int S, int n_head, int head_dim, void* stream);
+
+int tki_vit_gelu_exact(float* x, int n, void* stream);
+
+int tki_vit_layerscale_add(float* cur, const float* proj, const float* gamma,
+                           int rows, int D, void* stream);
+
+int tki_vit_bf16_gemm_bias(void* blas_handle, const uint16_t* w_bf16, const float* bias,
+                           const float* x_f32, float* y_f32,
+                           void* scratch_w_f16, void* scratch_x_f16,
+                           int M, int K, int N, void* stream);
 
 #ifdef __cplusplus
 }

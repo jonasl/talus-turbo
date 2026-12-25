@@ -659,6 +659,10 @@ impl Inkling2Engine {
         &self.weights.meta
     }
 
+    pub fn blas_handle(&self) -> *mut c_void {
+        self.blas_handle
+    }
+
     pub fn mem_figures(&self) -> Inkling2MemFigures {
         let kv: usize = self.sessions.iter().map(|s| s.kv_bytes).sum();
         Inkling2MemFigures {
@@ -1219,12 +1223,124 @@ impl Inkling2Engine {
             )?;
         }
 
+        let mut embed_overrides: Vec<(usize, &[f32])> = Vec::new();
         self.run_48_visits(
             &[slot],
             Some((slot, pos0)),
             t_len,
             want_logits,
             false,
+            &embed_overrides,
+            &mut on_visit,
+        )?;
+        let _ = &mut embed_overrides;
+
+        self.sessions[slot].n_seen = end_pos;
+        self.sessions[slot].seen_tokens.extend_from_slice(tokens);
+
+        if let Some(ref ds) = self.dspark {
+            let taps = [
+                self.sc.taps[0].as_ptr() as *const f32,
+                self.sc.taps[1].as_ptr() as *const f32,
+                self.sc.taps[2].as_ptr() as *const f32,
+                self.sc.taps[3].as_ptr() as *const f32,
+            ];
+            ds.ingest_taps(slot, taps, &pos_host, &self.tki, &self.backend, self.stream)?;
+        }
+
+        if want_logits {
+            let v_u = meta.vocab_unpadded;
+            let mut out = vec![0.0f32; v_u];
+            unsafe {
+                hip_ok(
+                    hipMemcpyAsync(
+                        out.as_mut_ptr() as *mut c_void,
+                        self.sc.logits.as_ptr(),
+                        v_u * 4,
+                        hipMemcpyDeviceToHost,
+                        self.stream,
+                    ),
+                    "d2h logits",
+                )?;
+                hip_ok(hipStreamSynchronize(self.stream), "sync prefill logits")?;
+            }
+            Ok(Some(out))
+        } else {
+            unsafe {
+                hip_ok(hipStreamSynchronize(self.stream), "sync prefill chunk")?;
+            }
+            Ok(None)
+        }
+    }
+
+    /// Same as [`Self::prefill_chunk`], but replaces token positions `(local_idx, embed_row)` in
+    /// `self.sc.cur` with pre-computed ViT soft-token embeddings (for `<|content_image|>` spans).
+    pub fn prefill_chunk_with_vision(
+        &mut self,
+        slot: usize,
+        tokens: &[i32],
+        vision_overrides: &[(usize, &[f32])],
+        want_logits: bool,
+        mut on_visit: Option<&mut dyn FnMut(usize)>,
+    ) -> Result<Option<Vec<f32>>> {
+        let t_len = tokens.len();
+        if t_len == 0 {
+            return Ok(None);
+        }
+        if t_len > self.opts.max_chunk {
+            return Err(invalid(format!(
+                "prefill_chunk T={t_len} > max_chunk={}",
+                self.opts.max_chunk
+            )));
+        }
+        let meta = self.weights.meta.clone();
+        let pos0 = self.sessions[slot].n_seen;
+        let end_pos = pos0 + t_len;
+        if end_pos > self.opts.max_ctx {
+            return Err(invalid(format!(
+                "KV pool full: pos {end_pos} exceeds max_ctx {}",
+                self.opts.max_ctx
+            )));
+        }
+        let old_cap = self.sessions[slot].global_cap;
+        self.sessions[slot].alloc_base(&meta, end_pos, self.opts.kv_format)?;
+        self.sessions[slot].ensure_global_cap(&meta, end_pos, self.opts.kv_format, self.stream)?;
+        if self.sessions[slot].global_cap != old_cap {
+            self.drop_graphs();
+        }
+        self.sessions[slot].last_used = Instant::now();
+
+        let pos_host: Vec<i32> = (0..t_len).map(|i| (pos0 + i) as i32).collect();
+        unsafe {
+            hip_ok(
+                hipMemcpyAsync(
+                    self.sc.tok_ids.as_mut_ptr(),
+                    tokens.as_ptr() as *const c_void,
+                    t_len * 4,
+                    hipMemcpyHostToDevice,
+                    self.stream,
+                ),
+                "h2d tok_ids",
+            )?;
+            hip_ok(
+                hipMemcpyAsync(
+                    self.sc.pos_dev.as_mut_ptr(),
+                    pos_host.as_ptr() as *const c_void,
+                    t_len * 4,
+                    hipMemcpyHostToDevice,
+                    self.stream,
+                ),
+                "h2d pos_dev",
+            )?;
+        }
+
+        self.run_48_visits(
+            &[slot],
+            Some((slot, pos0)),
+            t_len,
+            want_logits,
+            false,
+            vision_overrides,
             &mut on_visit,
         )?;
 
@@ -1465,7 +1581,8 @@ impl Inkling2Engine {
                     )?;
                 }
                 let mut no_cb: Option<&mut dyn FnMut(usize)> = None;
-                let cap_res = self.run_48_visits(slot_ids, None, b_len, true, true, &mut no_cb);
+                let cap_res =
+                    self.run_48_visits(slot_ids, None, b_len, true, true, &[], &mut no_cb);
                 unsafe {
                     let end_rc = hipStreamEndCapture(self.stream, &mut graph);
                     if cap_res.is_err() || !end_rc.is_success() || graph.is_null() {
@@ -1490,7 +1607,7 @@ impl Inkling2Engine {
             }
         } else {
             let mut no_cb: Option<&mut dyn FnMut(usize)> = None;
-            self.run_48_visits(slot_ids, None, b_len, true, true, &mut no_cb)?;
+            self.run_48_visits(slot_ids, None, b_len, true, true, &[], &mut no_cb)?;
         }
 
         for (&s, &tok) in slot_ids.iter().zip(tokens.iter()) {
@@ -1805,7 +1922,7 @@ impl Inkling2Engine {
                 }
                 let mut no_cb: Option<&mut dyn FnMut(usize)> = None;
                 let cap_res =
-                    self.run_48_visits(&[slot], Some((slot, pos0)), m, true, true, &mut no_cb);
+                    self.run_48_visits(&[slot], Some((slot, pos0)), m, true, true, &[], &mut no_cb);
                 unsafe {
                     let end_rc = hipStreamEndCapture(self.stream, &mut graph);
                     if cap_res.is_err() || !end_rc.is_success() || graph.is_null() {
@@ -1813,7 +1930,15 @@ impl Inkling2Engine {
                             let _ = hipGraphDestroy(graph);
                         }
                         self.use_graphs = false;
-                        self.run_48_visits(&[slot], Some((slot, pos0)), m, true, true, &mut no_cb)?;
+                        self.run_48_visits(
+                            &[slot],
+                            Some((slot, pos0)),
+                            m,
+                            true,
+                            true,
+                            &[],
+                            &mut no_cb,
+                        )?;
                     } else {
                         let inst_rc = hipGraphInstantiate(
                             &mut exec,
@@ -1831,6 +1956,7 @@ impl Inkling2Engine {
                                 m,
                                 true,
                                 true,
+                                &[],
                                 &mut no_cb,
                             )?;
                         } else {
@@ -1845,7 +1971,7 @@ impl Inkling2Engine {
             }
         } else {
             let mut no_cb: Option<&mut dyn FnMut(usize)> = None;
-            self.run_48_visits(&[slot], Some((slot, pos0)), m, true, true, &mut no_cb)?;
+            self.run_48_visits(&[slot], Some((slot, pos0)), m, true, true, &[], &mut no_cb)?;
         }
 
         self.sessions[slot].n_seen = end_pos;
@@ -1881,6 +2007,7 @@ impl Inkling2Engine {
         n_tok: usize,
         want_logits: bool,
         all_logits: bool,
+        embed_overrides: &[(usize, &[f32])],
         on_visit: &mut Option<&mut dyn FnMut(usize)>,
     ) -> Result<()> {
         let meta = &self.weights.meta;
@@ -1915,6 +2042,22 @@ impl Inkling2Engine {
             );
             if rc != TK_OK {
                 return Err(invalid(format!("tk_rms_norm embed failed: {rc}")));
+            }
+            // Overwrite `<|content_image|>` rows with GPU ViT soft-token embeddings when present.
+            for &(local_idx, row) in embed_overrides {
+                if local_idx < n_tok && row.len() >= d {
+                    hip_ok(
+                        hipMemcpyAsync(
+                            (self.sc.cur.as_mut_ptr() as *mut f32).add(local_idx * d)
+                                as *mut c_void,
+                            row.as_ptr() as *const c_void,
+                            d * 4,
+                            hipMemcpyHostToDevice,
+                            s,
+                        ),
+                        "h2d vision embed override",
+                    )?;
+                }
             }
         }
 
@@ -2869,12 +3012,16 @@ impl Inkling2Engine {
                 )?;
             }
 
-            // MoE Experts: 100% on-GPU grouped NVFP4 kernel (zero host sync, HIP-graph safe!)
-            // for all multi-token NVFP4 prefill/verify (n_tok >= 2), or indirect MMVQ for solo decode / Coda.
+            // MoE Experts: 100% on-GPU grouped NVFP4 / Q8_0 kernels (zero host sync, HIP-graph safe!)
+            // for all multi-token prefill/verify (n_tok >= 2), or indirect MMVQ for solo decode.
             let n_ids = n_tok * meta.top_k;
-            let use_grouped_nvfp4 = n_tok >= 2 && layer.exp_gu.qtype == QuantType::NVFP4;
+            let use_grouped_gpu = n_tok >= 2
+                && (layer.exp_gu.qtype == QuantType::NVFP4
+                    || (layer.exp_gu.qtype == QuantType::Q8_0
+                        && layer.exp_dn.qtype == QuantType::Q8_0));
 
-            if use_grouped_nvfp4 {
+            if use_grouped_gpu {
+                let is_nvfp4 = layer.exp_gu.qtype == QuantType::NVFP4;
                 let gu_scale_ptr = layer
                     .exp_gu_scale
                     .as_ref()
@@ -2898,24 +3045,44 @@ impl Inkling2Engine {
                         ),
                         "moe_group_tokens",
                     )?;
-                    check_tki(
-                        (eng.tki.tki_nvfp4_grouped_mm)(
-                            layer.exp_gu.buf.as_ptr(),
-                            layer.exp_gu.expert_bytes,
-                            gu_scale_ptr,
-                            eng.sc.pf_moe_offsets.as_ptr() as *const i32,
-                            eng.sc.pf_moe_idx.as_ptr() as *const i32,
-                            std::ptr::null(),
-                            eng.sc.mlp_in.as_ptr() as *const f32,
-                            eng.sc.moe_gu.as_mut_ptr() as *mut f32,
-                            meta.n_experts as i32,
-                            d as i32,
-                            (2 * meta.inter) as i32,
-                            1,
-                            s as *mut c_void,
-                        ),
-                        "nvfp4_grouped_mm gu",
-                    )?;
+                    if is_nvfp4 {
+                        check_tki(
+                            (eng.tki.tki_nvfp4_grouped_mm)(
+                                layer.exp_gu.buf.as_ptr(),
+                                layer.exp_gu.expert_bytes,
+                                gu_scale_ptr,
+                                eng.sc.pf_moe_offsets.as_ptr() as *const i32,
+                                eng.sc.pf_moe_idx.as_ptr() as *const i32,
+                                std::ptr::null(),
+                                eng.sc.mlp_in.as_ptr() as *const f32,
+                                eng.sc.moe_gu.as_mut_ptr() as *mut f32,
+                                meta.n_experts as i32,
+                                d as i32,
+                                (2 * meta.inter) as i32,
+                                1,
+                                s as *mut c_void,
+                            ),
+                            "nvfp4_grouped_mm gu",
+                        )?;
+                    } else {
+                        check_tki(
+                            (eng.tki.tki_q8_0_grouped_mm)(
+                                layer.exp_gu.buf.as_ptr(),
+                                layer.exp_gu.expert_bytes,
+                                eng.sc.pf_moe_offsets.as_ptr() as *const i32,
+                                eng.sc.pf_moe_idx.as_ptr() as *const i32,
+                                std::ptr::null(),
+                                eng.sc.mlp_in.as_ptr() as *const f32,
+                                eng.sc.moe_gu.as_mut_ptr() as *mut f32,
+                                meta.n_experts as i32,
+                                d as i32,
+                                (2 * meta.inter) as i32,
+                                1,
+                                s as *mut c_void,
+                            ),
+                            "q8_0_grouped_mm gu",
+                        )?;
+                    }
                     check_tki(
                         (eng.tki.tki_situ_concat)(
                             eng.sc.moe_gu.as_ptr() as *const f32,
@@ -2932,24 +3099,44 @@ impl Inkling2Engine {
                         hipMemsetAsync(eng.sc.moe_out.as_mut_ptr(), 0, bytes_td, s),
                         "zero moe_out grouped",
                     )?;
-                    check_tki(
-                        (eng.tki.tki_nvfp4_grouped_mm)(
-                            layer.exp_dn.buf.as_ptr(),
-                            layer.exp_dn.expert_bytes,
-                            dn_scale_ptr,
-                            eng.sc.pf_moe_offsets.as_ptr() as *const i32,
-                            eng.sc.pf_moe_idx.as_ptr() as *const i32,
-                            eng.sc.pf_moe_w.as_ptr() as *const f32,
-                            eng.sc.moe_act.as_ptr() as *const f32,
-                            eng.sc.moe_out.as_mut_ptr() as *mut f32,
-                            meta.n_experts as i32,
-                            meta.inter as i32,
-                            d as i32,
-                            0,
-                            s as *mut c_void,
-                        ),
-                        "nvfp4_grouped_mm dn",
-                    )?;
+                    if is_nvfp4 {
+                        check_tki(
+                            (eng.tki.tki_nvfp4_grouped_mm)(
+                                layer.exp_dn.buf.as_ptr(),
+                                layer.exp_dn.expert_bytes,
+                                dn_scale_ptr,
+                                eng.sc.pf_moe_offsets.as_ptr() as *const i32,
+                                eng.sc.pf_moe_idx.as_ptr() as *const i32,
+                                eng.sc.pf_moe_w.as_ptr() as *const f32,
+                                eng.sc.moe_act.as_ptr() as *const f32,
+                                eng.sc.moe_out.as_mut_ptr() as *mut f32,
+                                meta.n_experts as i32,
+                                meta.inter as i32,
+                                d as i32,
+                                0,
+                                s as *mut c_void,
+                            ),
+                            "nvfp4_grouped_mm dn",
+                        )?;
+                    } else {
+                        check_tki(
+                            (eng.tki.tki_q8_0_grouped_mm)(
+                                layer.exp_dn.buf.as_ptr(),
+                                layer.exp_dn.expert_bytes,
+                                eng.sc.pf_moe_offsets.as_ptr() as *const i32,
+                                eng.sc.pf_moe_idx.as_ptr() as *const i32,
+                                eng.sc.pf_moe_w.as_ptr() as *const f32,
+                                eng.sc.moe_act.as_ptr() as *const f32,
+                                eng.sc.moe_out.as_mut_ptr() as *mut f32,
+                                meta.n_experts as i32,
+                                meta.inter as i32,
+                                d as i32,
+                                0,
+                                s as *mut c_void,
+                            ),
+                            "q8_0_grouped_mm dn",
+                        )?;
+                    }
                 }
             } else {
                 let gu_scale_ptr = layer

@@ -2032,7 +2032,8 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
       set(_talus_inkling2_sources
         src/inkling2/inkling2_kernels.cu
         src/inkling2/inkling2_attn.cu
-        src/inkling2/dspark_kernels.cu)
+        src/inkling2/dspark_kernels.cu
+        src/inkling2/vit_kernels.cu)
       set_source_files_properties(${_talus_inkling2_sources} PROPERTIES LANGUAGE HIP)
       add_library(talus_kernels_inkling2 SHARED ${_talus_inkling2_sources})
       set_target_properties(talus_kernels_inkling2 PROPERTIES BUILD_RPATH "$ORIGIN" INSTALL_RPATH "$ORIGIN")
