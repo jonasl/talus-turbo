@@ -278,6 +278,14 @@ pub struct DevMatrix {
     pub expert_bytes: usize,
 }
 
+impl DevMatrix {
+    /// Extra device bytes owned by the optional packed decode copy.  The source
+    /// matrix remains in `buf` and is counted separately in `total_bytes`.
+    pub fn packed_bytes(&self) -> usize {
+        self.packed.as_ref().map_or(0, FfiPackedWeights::bytes)
+    }
+}
+
 pub struct LoopCtrlWeights {
     pub down: DevBuf,   // [rank, 2*D] f32
     pub gain: DevBuf,   // [D, rank] f32
@@ -371,6 +379,36 @@ impl Inkling2Weights {
             Inkling2VocabWeights::Fv51(g) => Some(g),
             Inkling2VocabWeights::Gguf { .. } => None,
         }
+    }
+
+    /// Bytes in optional Q8/Q6 packed decode copies, excluding the source
+    /// matrices already included in [`Self::total_bytes`].  FV51 keeps its
+    /// compressed tensors in its main slab and has no separate packed handles.
+    pub fn packed_bytes(&self) -> usize {
+        let mut total = match &self.vocab {
+            Inkling2VocabWeights::Gguf { token_embd, output } => {
+                token_embd.packed_bytes() + output.packed_bytes()
+            }
+            Inkling2VocabWeights::Fv51(_) => 0,
+        };
+        for layer in &self.layers {
+            let Inkling2LayerProj::Gguf(proj) = &layer.proj else {
+                continue;
+            };
+            for matrix in [
+                &proj.wq,
+                &proj.wk,
+                &proj.wv,
+                &proj.wr,
+                &proj.wgate,
+                &proj.wo,
+                &proj.exp_gu,
+                &proj.exp_dn,
+            ] {
+                total += matrix.packed_bytes();
+            }
+        }
+        total
     }
 }
 

@@ -387,7 +387,7 @@ function mapFootprint(v) {
     hcQ8: g("hc_q8_bytes"), prefill: g("prefill_bytes"),
     rocmKernels: g("rocm_kernels_bytes"), runtime: g("runtime_bytes"),
     ple: g("ple_bytes"), convCache: g("conv_cache_bytes"),
-    kv: g("kv_bytes"), mtp: g("mtp_bytes"),
+    kv: g("kv_bytes"), drafter: g("drafter_bytes"), mtp: g("mtp_bytes"),
     dflash: g("dflash_bytes"), tower: g("vision_tower_bytes"), rows: g("vision_rows_bytes"),
     video: g("server_video_bytes"), other: g("other_bytes"),
   };
@@ -433,6 +433,7 @@ function footprintBuckets(fp) {
   noteIn("rocm-kernels", fp.rocmKernels);
   noteIn("experts", fp.expertsHost);
   noteIn("expert-cache", fp.expert);
+  noteIn("drafters", fp.drafter);
   noteIn("MTP", fp.mtp);
   noteIn("DFlash", fp.dflash);
   const vision = (fp.tower || 0) + (fp.rows || 0) + (fp.video || 0);

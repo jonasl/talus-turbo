@@ -169,6 +169,18 @@ fn self_rss_anon() -> Option<u64> {
         .and_then(|t| parse_rss_anon(&t))
 }
 
+/// Select the KV bucket without counting the same allocation through both MEM
+/// and POOL. POOL is the live source in MiB; MEM `kv` and the already-converted
+/// INFO fallback are bytes. This keeps the same allocation from being counted twice.
+fn kv_bucket_bytes(live_kv_mib: Option<u64>, mem_kv_bytes: u64, info_kv_bytes: u64) -> u64 {
+    const MIB: u64 = 1024 * 1024;
+    match live_kv_mib {
+        Some(m) => m * MIB,
+        None if mem_kv_bytes > 0 => mem_kv_bytes,
+        None => info_kv_bytes,
+    }
+}
+
 /// Reconcile the measured process total with the live category buckets. The buckets are
 /// a breakdown, not an independent measurement of the process: memory that no bucket
 /// names (and the server's own RSS) belongs in `other_bytes`.
@@ -215,6 +227,10 @@ fn footprint_json(state: &ServiceState) -> JsonValue {
             ("expert_cache", "expert_cache_bytes"),
             ("mtp", "mtp_bytes"),
             ("dflash", "dflash_bytes"),
+            // Inkling2's DSpark/FEAG3 drafter is neither an MTP head nor a
+            // DFlash model; keep it in its own bucket rather than mislabeling
+            // it or leaving it in `other`.
+            ("drafter", "drafter_bytes"),
             ("conv_cache", "conv_cache_bytes"),
             ("scratch", "scratch_bytes"),
             // gemma4's packed copies (QKV/gate-up slabs, K-padded downs, f16
@@ -240,16 +256,20 @@ fn footprint_json(state: &ServiceState) -> JsonValue {
             .and_then(|v| v.parse::<u64>().ok())
             .map(|m| m * MIB)
     };
-    // The KV pool's resident bytes ride the POOL line (emitted whenever the pool
-    // changes), so the bucket tracks growth live; the startup INFO snapshot only
-    // covers a pool that never said POOL.
+    // The KV pool's resident bytes normally ride the POOL line (emitted whenever
+    // the pool changes), so the bucket tracks growth live.  Some Rust engines
+    // also put a byte count in MEM `kv`; use it only when no POOL report exists,
+    // otherwise the two representations could be counted twice.  The startup
+    // INFO snapshot is the final fallback for older engines.
     let live_kv_mib = state.engine.kv_pool().and_then(|p| p.resident_mib);
+    let mem_kv_bytes = mem.as_ref().map(|m| m.get("kv")).unwrap_or(0);
     note(
         "kv_bytes",
-        match live_kv_mib {
-            Some(m) => m * MIB,
-            None => info_mib("kv_pool_mib").unwrap_or(0),
-        },
+        kv_bucket_bytes(
+            live_kv_mib,
+            mem_kv_bytes,
+            info_mib("kv_pool_mib").unwrap_or(0),
+        ),
         &mut buckets,
         &mut sum,
     );
@@ -366,11 +386,12 @@ fn footprint_json(state: &ServiceState) -> JsonValue {
     //                  untracked hold (hipblaslt workspace, kernel scratch, ROCm device bores);
     //   runtime      = host RssAnon less the conversation cache - HIP's host context, stacks and
     //                  allocator arenas.  What remains in `other` is file-resident slack and the server.
-    const DEVICE_KEYS: [&str; 12] = [
+    const DEVICE_KEYS: [&str; 13] = [
         "weights_bytes",
         "scratch_bytes",
         "expert_cache_bytes",
         "mtp_bytes",
+        "drafter_bytes",
         "slot_session_bytes",
         "kv_bytes",
         "packed_bytes",
@@ -1425,6 +1446,18 @@ mod tests {
             (Some(buckets), Some(0))
         );
         assert_eq!(footprint_accounting(None, None, 0), (None, None));
+    }
+
+    #[test]
+    fn kv_bucket_prefers_live_pool_and_uses_byte_mem_fallback() {
+        const MIB: u64 = 1024 * 1024;
+        assert_eq!(kv_bucket_bytes(Some(7), 99 * MIB, 3 * MIB), 7 * MIB);
+        assert_eq!(kv_bucket_bytes(None, 99 * MIB, 3 * MIB), 99 * MIB);
+        assert_eq!(kv_bucket_bytes(None, 0, 3 * MIB), 3 * MIB);
+        assert_eq!(kv_bucket_bytes(None, 0, 0), 0);
+        // A present zero POOL reading is meaningful for lazy KV and must not
+        // resurrect a stale MEM/INFO value.
+        assert_eq!(kv_bucket_bytes(Some(0), 99 * MIB, 3 * MIB), 0);
     }
 
     #[test]

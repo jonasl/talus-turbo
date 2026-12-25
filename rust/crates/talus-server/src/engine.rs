@@ -8336,9 +8336,10 @@ mod vrow_tests {
     #[test]
     fn mem_line_parses_pairs_and_lands_without_queueing() {
         use super::MemReport;
-        let m =
-            MemReport::parse_mem_line("weights=34359738368 mtp=1073741824").expect("pairs parse");
+        let m = MemReport::parse_mem_line("weights=34359738368 drafter=123456789 mtp=1073741824")
+            .expect("pairs parse");
         assert_eq!(m.get("weights"), 34359738368);
+        assert_eq!(m.get("drafter"), 123456789);
         assert_eq!(m.get("mtp"), 1073741824);
         // Unparseable values are skipped; a line without a single pair is not a report.
         assert_eq!(

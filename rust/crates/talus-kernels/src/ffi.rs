@@ -291,6 +291,10 @@ pub struct FfiPackedWeights {
     lib: Arc<LibTalusKernels>,
     ctx: *mut tk_ctx,
     ptr: *mut tk_packed_weights,
+    /// Device bytes owned by the packed allocation.  The C API keeps this in the
+    /// opaque handle; the Rust wrapper records the size it requested so memory
+    /// accounting does not have to guess from the source matrix.
+    byte_size: usize,
 }
 
 // Safety: `tk_packed_weights` is an immutable device allocation handle once created.
@@ -302,6 +306,12 @@ impl FfiPackedWeights {
     #[inline]
     pub const fn as_ptr(&self) -> *const tk_packed_weights {
         self.ptr
+    }
+
+    /// Bytes allocated for this packed weight handle.
+    #[inline]
+    pub const fn bytes(&self) -> usize {
+        self.byte_size
     }
 }
 
@@ -554,6 +564,7 @@ impl FfiKernelBackend {
         n_in: usize,
         n_out: usize,
     ) -> Result<FfiPackedWeights> {
+        let byte_size = row_bytes(QuantType::Q8_0, n_in)? * n_out;
         let mut ptr: *mut tk_packed_weights = core::ptr::null_mut();
         let st = unsafe {
             (self.lib.tk_pack_q8)(
@@ -570,6 +581,7 @@ impl FfiKernelBackend {
             lib: Arc::clone(&self.lib),
             ctx: self.ctx,
             ptr,
+            byte_size,
         })
     }
 
@@ -599,6 +611,7 @@ impl FfiKernelBackend {
             lib: Arc::clone(&self.lib),
             ctx: self.ctx,
             ptr,
+            byte_size: expected,
         })
     }
 
@@ -628,6 +641,7 @@ impl FfiKernelBackend {
             lib: Arc::clone(&self.lib),
             ctx: self.ctx,
             ptr,
+            byte_size: expected,
         })
     }
 

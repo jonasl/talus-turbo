@@ -560,6 +560,23 @@ impl DSparkRuntime {
         })
     }
 
+    /// Total device memory owned by the drafter, including the optional lazy
+    /// INT4 screening plane.  `total_bytes` covers the allocations made at open;
+    /// the screening plane is allocated on first use and is added when present.
+    pub fn footprint_bytes(&self) -> usize {
+        let screen_bytes = self
+            .screen_i4
+            .lock()
+            .ok()
+            .and_then(|guard| {
+                guard
+                    .as_ref()
+                    .map(|(weights, scales)| weights.bytes() + scales.bytes())
+            })
+            .unwrap_or(0);
+        self.total_bytes.saturating_add(screen_bytes)
+    }
+
     pub fn reset_slot(&self, slot: usize, stream: hipStream_t) -> Result<()> {
         if let Some(st) = self.slots.get(slot) {
             st.reset(stream)?;

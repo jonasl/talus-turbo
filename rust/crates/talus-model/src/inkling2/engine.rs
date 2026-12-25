@@ -50,6 +50,16 @@ impl Inkling2Drafter {
         matches!(self, Self::Feag3(_))
     }
 
+    /// Device bytes owned by the selected speculative drafter.  DSpark and
+    /// FEAG3 keep their weights, per-slot state, and scratch in separate
+    /// runtimes from the target model.
+    pub fn footprint_bytes(&self) -> usize {
+        match self {
+            Self::DSpark(ds) => ds.footprint_bytes(),
+            Self::Feag3(fe) => fe.total_bytes,
+        }
+    }
+
     pub fn record_outcome(&self, slot: usize, accepted: usize, offered: usize) {
         if let Self::Feag3(fe) = self {
             fe.record_outcome(slot, accepted, offered);
@@ -160,9 +170,18 @@ impl Inkling2ParkedState {
 }
 
 pub struct Inkling2MemFigures {
+    /// Target-model source weights, including their native compressed slabs.
     pub weights: usize,
+    /// Optional packed decode copies, which are additional to `weights`.
+    pub packed: usize,
+    /// DSpark or FEAG3 weights, per-slot state, and scratch.
+    pub drafter: usize,
+    /// Target-model activation and verification scratch.
     pub scratch: usize,
+    /// Target-model KV and ShortConv session state.
     pub kv: usize,
+    /// Host-RAM parked conversation snapshots.
+    pub conv_cache: usize,
 }
 
 /// Per-session GPU state (lazily allocated on first prefill/decode; freed cleanly on eviction/SHRINK).
@@ -903,8 +922,15 @@ impl Inkling2Engine {
         let kv: usize = self.sessions.iter().map(|s| s.kv_bytes).sum();
         Inkling2MemFigures {
             weights: self.weights.total_bytes,
+            packed: self.weights.packed_bytes(),
+            drafter: self
+                .dspark
+                .as_ref()
+                .map(Inkling2Drafter::footprint_bytes)
+                .unwrap_or(0),
             scratch: self.sc.total_bytes,
             kv,
+            conv_cache: self.conv_cache.bytes(),
         }
     }
 

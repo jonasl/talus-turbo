@@ -1108,15 +1108,22 @@ impl BatchedEngineBackend for Inkling2Backend {
     fn emit_mem(&self, out: &mut dyn Write) -> io::Result<()> {
         let m = self.eng.mem_figures();
         let pf = probe_mem_figures();
-        let to_mib = |b: usize| (b as u64) / (1024 * 1024);
+        // MEM category fields are bytes.  The process figures use the same
+        // units as the other Rust engines: MiB for fp/gtt/anon and bytes for
+        // file-backed pages.  In particular, do not send MiB under `weights`,
+        // `kv`, `conv_cache`, or `scratch`: talus-server prices those fields as
+        // bytes and would otherwise show a multi-GiB model as a few KiB.
         let fields = [
-            ("weights", to_mib(m.weights)),
-            ("kv", to_mib(m.kv)),
-            ("conv_cache", to_mib(self.eng.conv_cache.bytes())),
-            ("scratch", to_mib(m.scratch)),
-            ("fp", pf.fp_mib),
-            ("rss_kib", pf.rss_kib),
-            ("gtt_kib", pf.gtt_kib),
+            ("weights", m.weights as u64),
+            ("packed", m.packed as u64),
+            ("drafter", m.drafter as u64),
+            ("kv", m.kv as u64),
+            ("conv_cache", m.conv_cache as u64),
+            ("scratch", m.scratch as u64),
+            ("fp_mib", pf.fp_mib),
+            ("file_bytes", pf.file_kib.saturating_mul(1024)),
+            ("gtt_mib", pf.gtt_kib >> 10),
+            ("anon_mib", pf.anon_kib >> 10),
         ];
         write_mem_line(out, &fields)
     }

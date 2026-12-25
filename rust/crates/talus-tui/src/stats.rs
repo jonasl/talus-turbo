@@ -266,6 +266,9 @@ pub struct FootprintInfo {
     pub ple_bytes: Option<u64>,
     pub conv_cache_bytes: Option<u64>,
     pub kv_bytes: Option<u64>,
+    /// Generic speculative drafter (for example Inkling2's DSpark/FEAG3),
+    /// separate from the MTP and DFlash families used by other engines.
+    pub drafter_bytes: Option<u64>,
     pub mtp_bytes: Option<u64>,
     pub dflash_bytes: Option<u64>,
     pub vision_tower_bytes: Option<u64>,
@@ -294,6 +297,7 @@ pub fn parse_footprint(v: &Value) -> Option<FootprintInfo> {
         ple_bytes: ou(v, "ple_bytes"),
         conv_cache_bytes: ou(v, "conv_cache_bytes"),
         kv_bytes: ou(v, "kv_bytes"),
+        drafter_bytes: ou(v, "drafter_bytes"),
         mtp_bytes: ou(v, "mtp_bytes"),
         dflash_bytes: ou(v, "dflash_bytes"),
         vision_tower_bytes: ou(v, "vision_tower_bytes"),
@@ -807,6 +811,7 @@ mod tests {
             "footprint": {
                 "total_bytes": 59055804211u64, "engine_bytes": 58919862195u64, "server_bytes": 135942016u64,
                 "weights_bytes": 34359738368u64, "expert_cache_bytes": 2147483648u64,
+                "drafter_bytes": 123456789u64,
                 "mtp_bytes": 1073741824u64, "dflash_bytes": 939524096u64,
                 "vision_tower_bytes": 1254861760u64, "vision_rows_bytes": 33554432u64,
                 "other_bytes": 18892102811u64
@@ -814,6 +819,7 @@ mod tests {
         });
         let fp = parse_footprint(&v["footprint"]).expect("footprint parses");
         assert_eq!(fp.total_bytes, Some(59055804211));
+        assert_eq!(fp.drafter_bytes, Some(123456789));
         assert_eq!(fp.dflash_bytes, Some(939524096));
         // the engine's and the server's shares add up to the total
         let sum = fp.engine_bytes.unwrap() + fp.server_bytes.unwrap();

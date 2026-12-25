@@ -350,6 +350,7 @@ fn footprint_buckets(fp: &FootprintInfo) -> Option<String> {
     push_part(&mut inner, "rocm-kernels", fp.rocm_kernels_bytes);
     push_part(&mut inner, "experts", fp.experts_host_bytes);
     push_part(&mut inner, "expert-cache", fp.expert_cache_bytes);
+    push_part(&mut inner, "drafters", fp.drafter_bytes);
     push_part(&mut inner, "MTP", fp.mtp_bytes);
     push_part(&mut inner, "DFlash", fp.dflash_bytes);
     let vision = fp
