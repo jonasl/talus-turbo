@@ -3720,8 +3720,12 @@ impl OutputParser {
                 self.state = ParserState::Content;
             }
             ParserState::Content | ParserState::Call => {
-                let close = self.think_close.clone();
-                out.extend(self.feed(&close));
+                // `<|end_message|>` (Inkling-2 / Neutrino-2) terminates content messages too and
+                // must never leak into user-visible content.
+                if self.think_close != "<|end_message|>" {
+                    let close = self.think_close.clone();
+                    out.extend(self.feed(&close));
+                }
             }
         }
         out

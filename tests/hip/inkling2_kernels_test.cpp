@@ -4,6 +4,7 @@
 
 #include "talus_inkling2_kernels.h"
 
+#include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
@@ -301,6 +302,837 @@ static void test_route_situ_nvfp4() {
     CHECK_HIP(hipFree(dgu)); CHECK_HIP(hipFree(dsi));
 }
 
+static void cpu_fwht(std::vector<float>& a) {
+    const size_t n = a.size();
+    for (size_t s = 1; s < n; s <<= 1) {
+        for (size_t i = 0; i < n; i += 2 * s) {
+            for (size_t j = 0; j < s; ++j) {
+                float u = a[i + j];
+                float v = a[i + j + s];
+                a[i + j] = u + v;
+                a[i + j + s] = u - v;
+            }
+        }
+    }
+    float inv = 1.0f / std::sqrt(float(n));
+    for (float& x : a) x *= inv;
+}
+
+static void cpu_trellis_hash(uint16_t s, uint16_t& idx_out, uint16_t& h_out) {
+    uint32_t h = ((uint32_t(s) ^ (uint32_t(s) >> 8)) * 34997u) & 0xFFFFu;
+    h = ((h ^ (h >> 7)) * 56109u) & 0xFFFFu;
+    h_out = uint16_t(h);
+    uint32_t u = h ^ (h >> 9);
+    idx_out = uint16_t((u & 0x0FFFu) | ((u >> 2) & 0x3000u));
+}
+
+static void cpu_trellis_walk_chunk(const uint8_t* chunk, uint32_t r, uint32_t lane,
+                                   uint16_t states_out[144]) {
+    auto fshl = [](uint32_t hi, uint32_t lo, uint32_t sh) { return (hi << sh) | (lo >> (32u - sh)); };
+    auto read_u32 = [](const uint8_t* p) { uint32_t v; std::memcpy(&v, p, 4); return v; };
+    auto read_u16 = [](const uint8_t* p) { uint16_t v; std::memcpy(&v, p, 2); return v; };
+    if (r == 4u) {
+        uint32_t prev = read_u32(chunk + (256u + lane) * 8u + 4u);
+        for (uint32_t g = 0; g < 9; ++g) {
+            const uint8_t* p = chunk + (g * 32u + lane) * 8u;
+            uint32_t a = read_u32(p), b = read_u32(p + 4);
+            uint16_t* o = states_out + g * 16;
+            o[0] = uint16_t(fshl(prev, a, 4)); o[1] = uint16_t(fshl(prev, a, 8));
+            o[2] = uint16_t(fshl(prev, a, 12)); o[3] = uint16_t(a >> 16);
+            o[4] = uint16_t(a >> 12); o[5] = uint16_t(a >> 8); o[6] = uint16_t(a >> 4); o[7] = uint16_t(a);
+            o[8] = uint16_t(fshl(a, b, 4)); o[9] = uint16_t(fshl(a, b, 8));
+            o[10] = uint16_t(fshl(a, b, 12)); o[11] = uint16_t(b >> 16);
+            o[12] = uint16_t(b >> 12); o[13] = uint16_t(b >> 8); o[14] = uint16_t(b >> 4); o[15] = uint16_t(b);
+            prev = b;
+        }
+    } else if (r == 5u) {
+        uint32_t prev = read_u16(chunk + 2816u + lane * 2u);
+        for (uint32_t g = 0; g < 9; ++g) {
+            const uint8_t* gp = chunk + g * 320u;
+            uint32_t a = read_u32(gp + lane * 8u), b = read_u32(gp + lane * 8u + 4u);
+            uint16_t w2 = read_u16(gp + 256u + lane * 2u);
+            uint32_t c = w2;
+            uint16_t* o = states_out + g * 16;
+            o[0] = uint16_t(fshl(prev, a, 5)); o[1] = uint16_t(fshl(prev, a, 10));
+            o[2] = uint16_t(fshl(prev, a, 15)); o[3] = uint16_t(a >> 12);
+            o[4] = uint16_t(a >> 7); o[5] = uint16_t(a >> 2);
+            o[6] = uint16_t(fshl(a, b, 3)); o[7] = uint16_t(fshl(a, b, 8));
+            o[8] = uint16_t(fshl(a, b, 13)); o[9] = uint16_t(b >> 14);
+            o[10] = uint16_t(b >> 9); o[11] = uint16_t(b >> 4);
+            o[12] = uint16_t((b << 1) | (c >> 15)); o[13] = uint16_t((b << 6) | (c >> 10));
+            o[14] = uint16_t((b << 11) | (c >> 5)); o[15] = w2;
+            prev = c;
+        }
+    } else if (r == 6u) {
+        uint32_t prev = read_u32(chunk + 3328u + lane * 4u);
+        for (uint32_t g = 0; g < 9; ++g) {
+            const uint8_t* gp = chunk + g * 384u;
+            uint32_t a = read_u32(gp + lane * 8u), b = read_u32(gp + lane * 8u + 4u);
+            uint32_t c = read_u32(gp + 256u + lane * 4u);
+            uint16_t* o = states_out + g * 16;
+            o[0] = uint16_t(fshl(prev, a, 6)); o[1] = uint16_t(fshl(prev, a, 12));
+            o[2] = uint16_t(a >> 14); o[3] = uint16_t(a >> 8); o[4] = uint16_t(a >> 2);
+            o[5] = uint16_t(fshl(a, b, 4)); o[6] = uint16_t(fshl(a, b, 10)); o[7] = uint16_t(b >> 16);
+            o[8] = uint16_t(b >> 10); o[9] = uint16_t(b >> 4);
+            o[10] = uint16_t(fshl(b, c, 2)); o[11] = uint16_t(fshl(b, c, 8));
+            o[12] = uint16_t(fshl(b, c, 14)); o[13] = uint16_t(c >> 12); o[14] = uint16_t(c >> 6); o[15] = uint16_t(c);
+            prev = c;
+        }
+    } else if (r == 7u) {
+        uint32_t prev = read_u16(chunk + 3968u + lane * 2u);
+        for (uint32_t g = 0; g < 9; ++g) {
+            const uint8_t* gp = chunk + g * 448u;
+            uint32_t a = read_u32(gp + lane * 8u), b = read_u32(gp + lane * 8u + 4u);
+            uint32_t c = read_u32(gp + 256u + lane * 4u);
+            uint16_t ds = read_u16(gp + 384u + lane * 2u);
+            uint32_t d = ds;
+            uint16_t* o = states_out + g * 16;
+            o[0] = uint16_t(fshl(prev, a, 7)); o[1] = uint16_t(fshl(prev, a, 14));
+            o[2] = uint16_t(a >> 11); o[3] = uint16_t(a >> 4);
+            o[4] = uint16_t(fshl(a, b, 3)); o[5] = uint16_t(fshl(a, b, 10));
+            o[6] = uint16_t(b >> 15); o[7] = uint16_t(b >> 8); o[8] = uint16_t(b >> 1);
+            o[9] = uint16_t(fshl(b, c, 6)); o[10] = uint16_t(fshl(b, c, 13)); o[11] = uint16_t(c >> 12);
+            o[12] = uint16_t(c >> 5); o[13] = uint16_t((c << 2) | (d >> 14));
+            o[14] = uint16_t((c << 9) | (d >> 7)); o[15] = ds;
+            prev = d;
+        }
+    } else {
+        uint32_t prev = read_u32(chunk + (256u + lane) * 16u + 12u);
+        for (uint32_t g = 0; g < 9; ++g) {
+            const uint8_t* p = chunk + (g * 32u + lane) * 16u;
+            uint32_t a = read_u32(p), b = read_u32(p + 4), c = read_u32(p + 8), d = read_u32(p + 12);
+            uint16_t* o = states_out + g * 16;
+            o[0] = uint16_t(fshl(prev, a, 8)); o[1] = uint16_t(a >> 16); o[2] = uint16_t(a >> 8); o[3] = uint16_t(a);
+            o[4] = uint16_t(fshl(a, b, 8)); o[5] = uint16_t(b >> 16); o[6] = uint16_t(b >> 8); o[7] = uint16_t(b);
+            o[8] = uint16_t(fshl(b, c, 8)); o[9] = uint16_t(c >> 16); o[10] = uint16_t(c >> 8); o[11] = uint16_t(c);
+            o[12] = uint16_t(fshl(c, d, 8)); o[13] = uint16_t(d >> 16); o[14] = uint16_t(d >> 8); o[15] = uint16_t(d);
+            prev = d;
+        }
+    }
+}
+
+static void test_fv51_kernels() {
+    auto to_half_vec = [](const std::vector<float>& v) {
+        std::vector<__half> h(v.size());
+        for (size_t i = 0; i < v.size(); ++i) h[i] = __float2half(v[i]);
+        return h;
+    };
+    auto make_bytes = [](size_t n, uint32_t seed) {
+        std::vector<uint8_t> b(n);
+        uint32_t s = seed;
+        for (size_t i = 0; i < n; ++i) {
+            s = s * 1664525u + 1013904223u;
+            b[i] = static_cast<uint8_t>(s >> 24);
+        }
+        return b;
+    };
+
+    // 1. R51-2304 + EoRA-B (orthogonal Q9 = identity/rotation, signs = +/-1)
+    {
+        const int rows = 5;
+        auto x = make_vec(rows * 2304, 101, 0.5f);
+        std::vector<float> sg(2304);
+        for (int i = 0; i < 2304; ++i) sg[i] = ((i * 7 + 3) & 1) ? 1.0f : -1.0f;
+        // Orthogonal 9x9 matrix (Householder reflection I - 2 u u^T)
+        std::vector<float> q9(81, 0.0f);
+        for (int i = 0; i < 9; ++i)
+            for (int j = 0; j < 9; ++j)
+                q9[i * 9 + j] = (i == j ? 1.0f : 0.0f) - 2.0f / 9.0f;
+        auto eb_f = make_vec(32 * 2304, 102, 0.2f);
+        auto eb_h = to_half_vec(eb_f);
+
+        std::vector<float> ref_rot(rows * 2304, 0.0f), ref_et(rows * 32, 0.0f);
+        for (int r = 0; r < rows; ++r) {
+            for (int blk = 0; blk < 9; ++blk) {
+                std::vector<float> tmp(256, 0.0f);
+                for (int t = 0; t < 256; ++t) {
+                    float acc = 0.0f;
+                    for (int j = 0; j < 9; ++j)
+                        acc += q9[blk * 9 + j] * sg[j * 256 + t] * x[r * 2304 + j * 256 + t];
+                    tmp[t] = acc;
+                }
+                cpu_fwht(tmp);
+                for (int t = 0; t < 256; ++t) ref_rot[r * 2304 + blk * 256 + t] = __half2float(__float2half(tmp[t]));
+            }
+            for (int k = 0; k < 32; ++k) {
+                float acc = 0.0f;
+                for (int c = 0; c < 2304; ++c) acc += __half2float(eb_h[k * 2304 + c]) * x[r * 2304 + c];
+                ref_et[r * 32 + k] = acc;
+            }
+        }
+
+        float *dx, *dsg, *dq9, *det; __half *drot, *deb;
+        CHECK_HIP(hipMalloc(&dx, x.size() * 4)); CHECK_HIP(hipMalloc(&dsg, sg.size() * 4));
+        CHECK_HIP(hipMalloc(&dq9, q9.size() * 4)); CHECK_HIP(hipMalloc(&drot, rows * 2304 * 2));
+        CHECK_HIP(hipMalloc(&deb, eb_h.size() * 2)); CHECK_HIP(hipMalloc(&det, rows * 32 * 4));
+        CHECK_HIP(hipMemcpy(dx, x.data(), x.size() * 4, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(dsg, sg.data(), sg.size() * 4, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(dq9, q9.data(), q9.size() * 4, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(deb, eb_h.data(), eb_h.size() * 2, hipMemcpyHostToDevice));
+
+        CHECK_HIP(hipError_t(tki_fv51_r51_2304(dx, dsg, dq9, drot, deb, det, rows, nullptr)));
+        CHECK_HIP(hipDeviceSynchronize());
+
+        std::vector<__half> got_rot_h(rows * 2304);
+        std::vector<float> got_rot(rows * 2304), got_et(rows * 32);
+        CHECK_HIP(hipMemcpy(got_rot_h.data(), drot, got_rot_h.size() * 2, hipMemcpyDeviceToHost));
+        CHECK_HIP(hipMemcpy(got_et.data(), det, got_et.size() * 4, hipMemcpyDeviceToHost));
+        for (size_t i = 0; i < got_rot.size(); ++i) got_rot[i] = __half2float(got_rot_h[i]);
+
+        float d_rot = max_abs_diff(ref_rot, got_rot);
+        float d_et = max_abs_diff(ref_et, got_et);
+        std::printf("fv51_r51_2304+eora:    rot_diff=%.3e eora_diff=%.3e\n", d_rot, d_et);
+        if (d_rot > 1e-3f || d_et > 1e-3f) std::exit(20);
+
+        CHECK_HIP(hipFree(dx)); CHECK_HIP(hipFree(dsg)); CHECK_HIP(hipFree(dq9));
+        CHECK_HIP(hipFree(drot)); CHECK_HIP(hipFree(deb)); CHECK_HIP(hipFree(det));
+    }
+
+    // 2. R51-3072 + EoRA-B
+    {
+        const int rows = 5;
+        auto x = make_vec(rows * 3072, 103, 0.5f);
+        std::vector<float> sg(3072);
+        for (int i = 0; i < 3072; ++i) sg[i] = ((i * 11 + 1) & 1) ? 1.0f : -1.0f;
+        std::vector<float> q3(9, 0.0f);
+        for (int i = 0; i < 3; ++i)
+            for (int j = 0; j < 3; ++j)
+                q3[i * 3 + j] = (i == j ? 1.0f : 0.0f) - 2.0f / 3.0f;
+        auto eb_h = to_half_vec(make_vec(32 * 3072, 104, 0.2f));
+
+        std::vector<float> ref_rot(rows * 3072, 0.0f), ref_et(rows * 32, 0.0f);
+        const float inv_s8 = 1.0f / std::sqrt(8.0f);
+        for (int r = 0; r < rows; ++r) {
+            for (int blk = 0; blk < 24; ++blk) {
+                int go = blk >> 3, ho = blk & 7;
+                std::vector<float> tmp(128, 0.0f);
+                for (int t = 0; t < 128; ++t) {
+                    float z[3] = {0, 0, 0};
+                    for (int h = 0; h < 8; ++h) {
+                        float sgn = (__builtin_popcount(ho & h) & 1) ? -inv_s8 : inv_s8;
+                        for (int g = 0; g < 3; ++g) {
+                            int idx = (g * 8 + h) * 128 + t;
+                            z[g] += sgn * x[r * 3072 + idx] * sg[idx];
+                        }
+                    }
+                    tmp[t] = q3[go * 3 + 0] * z[0] + q3[go * 3 + 1] * z[1] + q3[go * 3 + 2] * z[2];
+                }
+                cpu_fwht(tmp);
+                for (int t = 0; t < 128; ++t) ref_rot[r * 3072 + blk * 128 + t] = __half2float(__float2half(tmp[t]));
+            }
+            for (int k = 0; k < 32; ++k) {
+                float acc = 0.0f;
+                for (int c = 0; c < 3072; ++c) acc += __half2float(eb_h[k * 3072 + c]) * x[r * 3072 + c];
+                ref_et[r * 32 + k] = acc;
+            }
+        }
+
+        float *dx, *dsg, *dq3, *det; __half *drot, *deb;
+        CHECK_HIP(hipMalloc(&dx, x.size() * 4)); CHECK_HIP(hipMalloc(&dsg, sg.size() * 4));
+        CHECK_HIP(hipMalloc(&dq3, q3.size() * 4)); CHECK_HIP(hipMalloc(&drot, rows * 3072 * 2));
+        CHECK_HIP(hipMalloc(&deb, eb_h.size() * 2)); CHECK_HIP(hipMalloc(&det, rows * 32 * 4));
+        CHECK_HIP(hipMemcpy(dx, x.data(), x.size() * 4, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(dsg, sg.data(), sg.size() * 4, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(dq3, q3.data(), q3.size() * 4, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(deb, eb_h.data(), eb_h.size() * 2, hipMemcpyHostToDevice));
+
+        CHECK_HIP(hipError_t(tki_fv51_r51_3072(dx, dsg, dq3, drot, deb, det, rows, nullptr)));
+        CHECK_HIP(hipDeviceSynchronize());
+
+        std::vector<__half> got_rot_h(rows * 3072);
+        std::vector<float> got_rot(rows * 3072), got_et(rows * 32);
+        CHECK_HIP(hipMemcpy(got_rot_h.data(), drot, got_rot_h.size() * 2, hipMemcpyDeviceToHost));
+        CHECK_HIP(hipMemcpy(got_et.data(), det, got_et.size() * 4, hipMemcpyDeviceToHost));
+        for (size_t i = 0; i < got_rot.size(); ++i) got_rot[i] = __half2float(got_rot_h[i]);
+
+        float d_rot = max_abs_diff(ref_rot, got_rot);
+        float d_et = max_abs_diff(ref_et, got_et);
+        std::printf("fv51_r51_3072+eora:    rot_diff=%.3e eora_diff=%.3e\n", d_rot, d_et);
+        if (d_rot > 1e-3f || d_et > 1e-3f) std::exit(21);
+
+        CHECK_HIP(hipFree(dx)); CHECK_HIP(hipFree(dsg)); CHECK_HIP(hipFree(dq3));
+        CHECK_HIP(hipFree(drot)); CHECK_HIP(hipFree(deb)); CHECK_HIP(hipFree(det));
+    }
+
+    // 3. NF4-g128 (+ EoRA-A), NF5-g64, NF3-g128 (both 1-row and 5-row paths!)
+    {
+        static const float nf4[16] = {
+            -2.732421875f, -2.068359375f, -1.6181640625f, -1.255859375f,
+            -0.9423828125f, -0.65673828125f, -0.387939453125f, -0.12841796875f,
+             0.12841796875f,  0.387939453125f,  0.65673828125f,  0.9423828125f,
+             1.255859375f,  1.6181640625f,  2.068359375f,  2.732421875f};
+        static const float nf5[32] = {
+            -3.26171875f, -2.69140625f, -2.318359375f, -2.029296875f,
+            -1.7880859375f, -1.5771484375f, -1.3876953125f, -1.212890625f,
+            -1.0498046875f, -0.8955078125f, -0.748046875f, -0.60546875f,
+            -0.46728515625f, -0.331787109375f, -0.1983642578125f, -0.06597900390625f,
+             0.06597900390625f,  0.1983642578125f,  0.331787109375f,  0.46728515625f,
+             0.60546875f,  0.748046875f,  0.8955078125f,  1.0498046875f,
+             1.212890625f,  1.3876953125f,  1.5771484375f,  1.7880859375f,
+             2.029296875f,  2.318359375f,  2.69140625f,  3.26171875f};
+        static const float nf3[8] = {
+            -2.15234375f, -1.34375f, -0.755859375f, -0.2451171875f,
+             0.2451171875f,  0.755859375f,  1.34375f,  2.15234375f};
+
+        const int in_cols = 2304, out_cols = 64, n_blks = out_cols / 32;
+        const int g128 = in_cols / 128, g64 = in_cols / 64;
+        auto x_h = to_half_vec(make_vec(5 * in_cols, 201, 0.3f));
+        auto pay4 = make_bytes(size_t(n_blks) * g128 * 128 * 16, 202);
+        auto sc4 = to_half_vec(make_vec(size_t(n_blks) * g128 * 32, 203, 0.1f));
+        auto ea_h = to_half_vec(make_vec(size_t(n_blks) * 256 * 4, 204, 0.1f));
+        auto et = make_vec(5 * 32, 205, 0.2f);
+        auto pay5 = make_bytes(size_t(n_blks) * g64 * 1280, 206);
+        auto sc5 = to_half_vec(make_vec(size_t(n_blks) * g64 * 32, 207, 0.1f));
+        auto pay3 = make_bytes(size_t(n_blks) * g128 * 1536, 208);
+        auto sc3 = to_half_vec(make_vec(size_t(n_blks) * g128 * 32, 209, 0.1f));
+        std::vector<uint32_t> perm(out_cols);
+        for (int i = 0; i < out_cols; ++i) perm[i] = uint32_t(out_cols - 1 - i);
+
+        void *dx, *dp4, *ds4, *dea, *det, *dp5, *ds5, *dp3, *ds3, *dperm;
+        float *dout;
+        CHECK_HIP(hipMalloc(&dx, x_h.size() * 2));
+        CHECK_HIP(hipMalloc(&dp4, pay4.size())); CHECK_HIP(hipMalloc(&ds4, sc4.size() * 2));
+        CHECK_HIP(hipMalloc(&dea, ea_h.size() * 2)); CHECK_HIP(hipMalloc(&det, et.size() * 4));
+        CHECK_HIP(hipMalloc(&dp5, pay5.size())); CHECK_HIP(hipMalloc(&ds5, sc5.size() * 2));
+        CHECK_HIP(hipMalloc(&dp3, pay3.size())); CHECK_HIP(hipMalloc(&ds3, sc3.size() * 2));
+        CHECK_HIP(hipMalloc(&dperm, perm.size() * 4));
+        CHECK_HIP(hipMalloc(&dout, 5 * out_cols * 4));
+        CHECK_HIP(hipMemcpy(dx, x_h.data(), x_h.size() * 2, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(dp4, pay4.data(), pay4.size(), hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(ds4, sc4.data(), sc4.size() * 2, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(dea, ea_h.data(), ea_h.size() * 2, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(det, et.data(), et.size() * 4, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(dp5, pay5.data(), pay5.size(), hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(ds5, sc5.data(), sc5.size() * 2, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(dp3, pay3.data(), pay3.size(), hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(ds3, sc3.data(), sc3.size() * 2, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(dperm, perm.data(), perm.size() * 4, hipMemcpyHostToDevice));
+
+        for (int rows : {1, 5}) {
+            // NF4 + EoRA
+            std::vector<float> ref4(rows * out_cols, 0.0f);
+            for (int r = 0; r < rows; ++r) {
+                for (int rb = 0; rb < n_blks; ++rb) {
+                    for (int lane = 0; lane < 32; ++lane) {
+                        float acc = 0.0f;
+                        for (int g = 0; g < g128; ++g) {
+                            size_t idx_g = size_t(rb) * g128 + g;
+                            float sc = __half2float(sc4[idx_g * 32 + lane]);
+                            float gacc = 0.0f;
+                            for (int k = 0; k < 4; ++k) {
+                                const uint8_t* wp = pay4.data() + (idx_g * 128 + lane + k * 32) * 16;
+                                for (int wi = 0; wi < 4; ++wi) {
+                                    uint32_t word; std::memcpy(&word, wp + wi * 4, 4);
+                                    for (int j = 0; j < 8; ++j) {
+                                        float w = nf4[(word >> (4 * j)) & 15u];
+                                        float xv = __half2float(x_h[r * in_cols + g * 128 + k * 32 + wi * 8 + j]);
+                                        gacc += w * xv;
+                                    }
+                                }
+                            }
+                            acc += gacc * sc;
+                        }
+                        for (int k = 0; k < 8; ++k) {
+                            size_t ab = (size_t(rb) * 256 + lane + k * 32) * 4;
+                            for (int j = 0; j < 4; ++j)
+                                acc += __half2float(ea_h[ab + j]) * et[r * 32 + k * 4 + j];
+                        }
+                        ref4[r * out_cols + rb * 32 + lane] = acc;
+                    }
+                }
+            }
+            CHECK_HIP(hipError_t(tki_fv51_nf4_g128(dp4, ds4, dx, dout, dea, static_cast<float*>(det),
+                                                   nullptr, 0, rows, in_cols, out_cols, out_cols, nullptr)));
+            CHECK_HIP(hipDeviceSynchronize());
+            std::vector<float> got4(rows * out_cols);
+            CHECK_HIP(hipMemcpy(got4.data(), dout, got4.size() * 4, hipMemcpyDeviceToHost));
+            float d4 = max_abs_diff(ref4, got4);
+            std::printf("fv51_nf4_g128(r=%d):    max_diff=%.3e\n", rows, d4);
+            if (d4 > 1e-4f) std::exit(22);
+
+            // NF5
+            std::vector<float> ref5(rows * out_cols, 0.0f);
+            for (int r = 0; r < rows; ++r) {
+                for (int rb = 0; rb < n_blks; ++rb) {
+                    for (int lane = 0; lane < 32; ++lane) {
+                        float acc = 0.0f;
+                        for (int g = 0; g < g64; ++g) {
+                            size_t idx_g = size_t(rb) * g64 + g;
+                            float sc = __half2float(sc5[idx_g * 32 + lane]);
+                            const uint8_t* gp = pay5.data() + idx_g * 1280;
+                            uint32_t lo_w[8];
+                            std::memcpy(lo_w, gp + lane * 16, 16);
+                            std::memcpy(lo_w + 4, gp + 512 + lane * 16, 16);
+                            uint32_t hi[2]; std::memcpy(hi, gp + 1024 + lane * 8, 8);
+                            float gacc = 0.0f;
+                            for (int k = 0; k < 8; ++k) {
+                                uint32_t lw = lo_w[k];
+                                uint32_t hw = (k < 4 ? hi[0] : hi[1]) >> ((k & 3) * 8);
+                                for (int j = 0; j < 8; ++j) {
+                                    uint32_t q = ((lw >> (4 * j)) & 15u) | (((hw >> j) & 1u) << 4);
+                                    gacc += nf5[q] * __half2float(x_h[r * in_cols + g * 64 + k * 8 + j]);
+                                }
+                            }
+                            acc += gacc * sc;
+                        }
+                        ref5[r * out_cols + rb * 32 + lane] = acc;
+                    }
+                }
+            }
+            CHECK_HIP(hipError_t(tki_fv51_nf5_g64(dp5, ds5, dx, dout, rows, in_cols, out_cols, out_cols, nullptr)));
+            CHECK_HIP(hipDeviceSynchronize());
+            std::vector<float> got5(rows * out_cols);
+            CHECK_HIP(hipMemcpy(got5.data(), dout, got5.size() * 4, hipMemcpyDeviceToHost));
+            float d5 = max_abs_diff(ref5, got5);
+            std::printf("fv51_nf5_g64(r=%d):     max_diff=%.3e\n", rows, d5);
+            if (d5 > 1e-4f) std::exit(23);
+
+            if (rows == 5) {
+                // Direct RDNA 3.5 WMMA NF4 (+ EoRA) & NF5 parity!
+                CHECK_HIP(hipError_t(tki_fv51_nf4_gemm_f16(nullptr, dp4, ds4, dx, dout, dea,
+                                                           static_cast<float*>(det), nullptr,
+                                                           rows, in_cols, out_cols, nullptr)));
+                CHECK_HIP(hipDeviceSynchronize());
+                CHECK_HIP(hipMemcpy(got4.data(), dout, got4.size() * 4, hipMemcpyDeviceToHost));
+                float d4w = max_abs_diff(ref4, got4);
+                std::printf("fv51_nf4_wmma(r=5):    max_diff=%.3e\n", d4w);
+                if (d4w > 1e-3f) std::exit(30);
+
+                CHECK_HIP(hipError_t(tki_fv51_nf5_gemm_f16(nullptr, dp5, ds5, dx, dout, nullptr,
+                                                           rows, in_cols, out_cols, nullptr)));
+                CHECK_HIP(hipDeviceSynchronize());
+                CHECK_HIP(hipMemcpy(got5.data(), dout, got5.size() * 4, hipMemcpyDeviceToHost));
+                float d5w = max_abs_diff(ref5, got5);
+                std::printf("fv51_nf5_wmma(r=5):    max_diff=%.3e\n", d5w);
+                if (d5w > 1e-3f) std::exit(31);
+            }
+
+            // NF3 + perm scatter
+            std::vector<float> ref3(rows * out_cols, 0.0f);
+            for (int r = 0; r < rows; ++r) {
+                for (int rb = 0; rb < n_blks; ++rb) {
+                    for (int lane = 0; lane < 32; ++lane) {
+                        float acc = 0.0f;
+                        for (int g = 0; g < g128; ++g) {
+                            size_t idx_g = size_t(rb) * g128 + g;
+                            float sc = __half2float(sc3[idx_g * 32 + lane]);
+                            const uint8_t* gp = pay3.data() + idx_g * 1536;
+                            uint32_t lo_w[8], hi_w[4];
+                            std::memcpy(lo_w, gp + lane * 16, 16);
+                            std::memcpy(lo_w + 4, gp + 512 + lane * 16, 16);
+                            std::memcpy(hi_w, gp + 1024 + lane * 16, 16);
+                            float gacc = 0.0f;
+                            for (int k = 0; k < 8; ++k) {
+                                uint32_t lw = lo_w[k];
+                                uint32_t hw = hi_w[k >> 1] >> ((k & 1) * 16);
+                                for (int j = 0; j < 16; ++j) {
+                                    uint32_t q = ((lw >> (2 * j)) & 3u) | (((hw >> j) & 1u) << 2);
+                                    gacc += nf3[q] * __half2float(x_h[r * in_cols + g * 128 + k * 16 + j]);
+                                }
+                            }
+                            acc += gacc * sc;
+                        }
+                        ref3[r * out_cols + perm[rb * 32 + lane]] = acc;
+                    }
+                }
+            }
+            CHECK_HIP(hipError_t(tki_fv51_nf3_g128(dp3, ds3, dx, static_cast<uint32_t*>(dperm), 0,
+                                                   dout, rows, in_cols, out_cols, out_cols, nullptr)));
+            CHECK_HIP(hipDeviceSynchronize());
+            std::vector<float> got3(rows * out_cols);
+            CHECK_HIP(hipMemcpy(got3.data(), dout, got3.size() * 4, hipMemcpyDeviceToHost));
+            float d3 = max_abs_diff(ref3, got3);
+            std::printf("fv51_nf3_g128(r=%d):    max_diff=%.3e\n", rows, d3);
+            if (d3 > 1e-4f) std::exit(24);
+        }
+
+        CHECK_HIP(hipFree(dx)); CHECK_HIP(hipFree(dp4)); CHECK_HIP(hipFree(ds4));
+        CHECK_HIP(hipFree(dea)); CHECK_HIP(hipFree(det)); CHECK_HIP(hipFree(dp5));
+        CHECK_HIP(hipFree(ds5)); CHECK_HIP(hipFree(dp3)); CHECK_HIP(hipFree(ds3));
+        CHECK_HIP(hipFree(dperm)); CHECK_HIP(hipFree(dout));
+    }
+
+    // 4. Trellis MoE (all bit-rates r = 4, 5, 6, 7, 8!) + SITU-R51 + LM head T3 (r=8)
+    {
+        auto lut_h = to_half_vec(make_vec(1024 * 4, 301, 0.25f));
+        std::vector<__half> cb_h(16384 * 4);
+        for (uint32_t u = 0; u < 16384; ++u) {
+            uint32_t idx = u & 0x3FFu;
+            uint32_t s01 = (u >> 10) & 3u;
+            uint32_t rot = (u >> 12) & 3u;
+            for (uint32_t l4 = 0; l4 < 4; ++l4) {
+                float v = __half2float(lut_h[idx * 4 + ((l4 + rot) & 3u)]);
+                if (l4 < 2 && (s01 & (1u << l4))) v = -v;
+                cb_h[u * 4 + l4] = __float2half(v);
+            }
+        }
+        const int n_exp = 5;
+        uint32_t rates[5] = {4, 5, 6, 7, 8};
+        std::vector<uint32_t> meta(n_exp * 4, 0);
+        size_t gu_total = 0, dn_total = 0;
+        for (int e = 0; e < n_exp; ++e) {
+            meta[e * 4 + 0] = rates[e];
+            meta[e * 4 + 1] = rates[e];
+            meta[e * 4 + 2] = uint32_t(gu_total);
+            meta[e * 4 + 3] = uint32_t(dn_total);
+            gu_total += size_t(72) * 4 * rates[e] * 576;
+            dn_total += size_t(72) * 2 * rates[e] * 576;
+        }
+        auto gu_pay = make_bytes(gu_total, 302);
+        auto dn_pay = make_bytes(dn_total, 303);
+        auto gu_al = to_half_vec(make_vec(n_exp * 2304, 304, 0.1f));
+        auto dn_al = to_half_vec(make_vec(n_exp * 2304, 305, 0.1f));
+        auto x_rot = to_half_vec(make_vec(1 * 2304, 306, 0.3f));
+        std::vector<int32_t> rids = {0, 1, 2, 3, 4};
+
+        // Reference MoE GU (top_k = 5, n_tok = 1 -> tests all 5 bit-rates!)
+        std::vector<float> ref_gu(5 * 2304, 0.0f);
+        for (int rt = 0; rt < 5; ++rt) {
+            uint32_t r = rates[rt];
+            size_t off = meta[rt * 4 + 2];
+            for (int rb = 0; rb < 72; ++rb) {
+                for (int lane = 0; lane < 32; ++lane) {
+                    float sum = 0.0f;
+                    for (int ch = 0; ch < 4; ++ch) {
+                        const uint8_t* chunk = gu_pay.data() + off + (size_t(rb) * 4 + ch) * r * 576;
+                        uint16_t states[144];
+                        cpu_trellis_walk_chunk(chunk, r, lane, states);
+                        for (int j = 0; j < 144; ++j) {
+                            uint16_t idx, h;
+                            cpu_trellis_hash(states[j], idx, h);
+                            float w0 = __half2float(cb_h[idx * 4 + 0]);
+                            float w1 = __half2float(cb_h[idx * 4 + 1]);
+                            float w2 = __half2float(cb_h[idx * 4 + 2]);
+                            float w3 = __half2float(cb_h[idx * 4 + 3]);
+                            if (h & 0x1000u) w2 = -w2;
+                            if (h & 0x2000u) w3 = -w3;
+                            int xb = ch * 576 + j * 4;
+                            sum += w0 * __half2float(x_rot[xb + 0]) + w1 * __half2float(x_rot[xb + 1]) +
+                                   w2 * __half2float(x_rot[xb + 2]) + w3 * __half2float(x_rot[xb + 3]);
+                        }
+                    }
+                    int col = rb * 32 + lane;
+                    ref_gu[rt * 2304 + col] = sum * __half2float(gu_al[rt * 2304 + col]) * (8.0f / 9.0f);
+                }
+            }
+        }
+
+        void *dcb, *dmeta, *dgup, *dgual, *ddnp, *ddnal, *dxr, *drids, *ddnrot;
+        float *dguout, *ddnout;
+        CHECK_HIP(hipMalloc(&dcb, cb_h.size() * 2));
+        CHECK_HIP(hipMalloc(&dmeta, meta.size() * 4));
+        CHECK_HIP(hipMalloc(&dgup, gu_pay.size())); CHECK_HIP(hipMalloc(&dgual, gu_al.size() * 2));
+        CHECK_HIP(hipMalloc(&ddnp, dn_pay.size())); CHECK_HIP(hipMalloc(&ddnal, dn_al.size() * 2));
+        CHECK_HIP(hipMalloc(&dxr, x_rot.size() * 2)); CHECK_HIP(hipMalloc(&drids, rids.size() * 4));
+        CHECK_HIP(hipMalloc(&dguout, 5 * 2304 * 4));
+        CHECK_HIP(hipMalloc(&ddnrot, 5 * 1152 * 2));
+        CHECK_HIP(hipMalloc(&ddnout, 5 * 2304 * 4));
+        CHECK_HIP(hipMemcpy(dcb, cb_h.data(), cb_h.size() * 2, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(dmeta, meta.data(), meta.size() * 4, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(dgup, gu_pay.data(), gu_pay.size(), hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(dgual, gu_al.data(), gu_al.size() * 2, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(ddnp, dn_pay.data(), dn_pay.size(), hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(ddnal, dn_al.data(), dn_al.size() * 2, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(dxr, x_rot.data(), x_rot.size() * 2, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(drids, rids.data(), rids.size() * 4, hipMemcpyHostToDevice));
+
+        CHECK_HIP(hipError_t(tki_fv51_moe_gu(dgup, dgual, dmeta, static_cast<int32_t*>(drids),
+                                             dxr, dcb, dguout, 1, 5, nullptr)));
+        CHECK_HIP(hipDeviceSynchronize());
+        std::vector<float> got_gu(5 * 2304);
+        CHECK_HIP(hipMemcpy(got_gu.data(), dguout, got_gu.size() * 4, hipMemcpyDeviceToHost));
+        float dgu = max_abs_diff(ref_gu, got_gu);
+        std::printf("fv51_moe_gu(r=4..8):   max_diff=%.3e\n", dgu);
+        if (dgu > 1e-4f) std::exit(25);
+
+        // MoE SITU + R51-1152 + MoE Down (r=4..8)
+        std::vector<float> dn_sg(1152);
+        for (int i = 0; i < 1152; ++i) dn_sg[i] = ((i * 5 + 1) & 1) ? 1.0f : -1.0f;
+        std::vector<float> dn_q9(81, 0.0f);
+        for (int i = 0; i < 9; ++i)
+            for (int j = 0; j < 9; ++j)
+                dn_q9[i * 9 + j] = (i == j ? 1.0f : 0.0f) - 2.0f / 9.0f;
+        float *ddnsg, *ddnq9;
+        CHECK_HIP(hipMalloc(&ddnsg, dn_sg.size() * 4)); CHECK_HIP(hipMalloc(&ddnq9, dn_q9.size() * 4));
+        CHECK_HIP(hipMemcpy(ddnsg, dn_sg.data(), dn_sg.size() * 4, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(ddnq9, dn_q9.data(), dn_q9.size() * 4, hipMemcpyHostToDevice));
+
+        CHECK_HIP(hipError_t(tki_fv51_moe_situ_r51(dguout, ddnsg, ddnq9, ddnrot, 5, 4.0f, 25.0f, nullptr)));
+        CHECK_HIP(hipError_t(tki_fv51_moe_dn(ddnp, ddnal, dmeta, static_cast<int32_t*>(drids),
+                                             ddnrot, dcb, ddnout, 5, nullptr)));
+        CHECK_HIP(hipDeviceSynchronize());
+
+        std::vector<__half> got_dnrot(5 * 1152);
+        CHECK_HIP(hipMemcpy(got_dnrot.data(), ddnrot, got_dnrot.size() * 2, hipMemcpyDeviceToHost));
+        std::vector<float> ref_dn(5 * 2304, 0.0f);
+        for (int rt = 0; rt < 5; ++rt) {
+            uint32_t r = rates[rt];
+            size_t off = meta[rt * 4 + 3];
+            for (int rb = 0; rb < 72; ++rb) {
+                for (int lane = 0; lane < 32; ++lane) {
+                    float sum = 0.0f;
+                    for (int ch = 0; ch < 2; ++ch) {
+                        const uint8_t* chunk = dn_pay.data() + off + (size_t(rb) * 2 + ch) * r * 576;
+                        uint16_t states[144];
+                        cpu_trellis_walk_chunk(chunk, r, lane, states);
+                        for (int j = 0; j < 144; ++j) {
+                            uint16_t idx, h;
+                            cpu_trellis_hash(states[j], idx, h);
+                            float w0 = __half2float(cb_h[idx * 4 + 0]);
+                            float w1 = __half2float(cb_h[idx * 4 + 1]);
+                            float w2 = __half2float(cb_h[idx * 4 + 2]);
+                            float w3 = __half2float(cb_h[idx * 4 + 3]);
+                            if (h & 0x1000u) w2 = -w2;
+                            if (h & 0x2000u) w3 = -w3;
+                            int xb = rt * 1152 + ch * 576 + j * 4;
+                            sum += w0 * __half2float(got_dnrot[xb + 0]) + w1 * __half2float(got_dnrot[xb + 1]) +
+                                   w2 * __half2float(got_dnrot[xb + 2]) + w3 * __half2float(got_dnrot[xb + 3]);
+                        }
+                    }
+                    int col = rb * 32 + lane;
+                    ref_dn[rt * 2304 + col] = sum * __half2float(dn_al[rt * 2304 + col]) * (8.0f / 9.0f);
+                }
+            }
+        }
+        std::vector<float> got_dn(5 * 2304);
+        CHECK_HIP(hipMemcpy(got_dn.data(), ddnout, got_dn.size() * 4, hipMemcpyDeviceToHost));
+        float ddn = max_abs_diff(ref_dn, got_dn);
+        std::printf("fv51_moe_dn(r=4..8):   max_diff=%.3e\n", ddn);
+        if (ddn > 1e-4f) std::exit(26);
+
+        // Expert-grouped multi-token Trellis MoE (12 tokens, top_k=3 across 5 experts -> tests M=1,2,4,8!)
+        {
+            const int n_tok = 12, top_k = 3, n_ids = n_tok * top_k;
+            auto x12 = to_half_vec(make_vec(n_tok * 2304, 310, 0.25f));
+            std::vector<int32_t> rids12(n_ids);
+            std::vector<float> rw12(n_ids);
+            // Expert 0 gets 10 tokens (>8 -> 2 passes: 8+2), Expert 1 gets 9, Expert 2 gets 8, Expert 3 gets 6, Expert 4 gets 3!
+            for (int t = 0; t < n_tok; ++t) {
+                rids12[t * 3 + 0] = (t < 10) ? 0 : 1;
+                rids12[t * 3 + 1] = (t < 7) ? 1 : (t < 10 ? 2 : 3);
+                rids12[t * 3 + 2] = (t < 5) ? 2 : (t < 9 ? 3 : 4);
+                rw12[t * 3 + 0] = 0.5f; rw12[t * 3 + 1] = 0.3f; rw12[t * 3 + 2] = 0.2f;
+            }
+            void *dx12, *drids12, *drw12, *doff, *didx, *dew;
+            float *dgu_u, *dgu_g, *ddn_u, *dmout_g;
+            void *ddnr_u, *ddnr_g;
+            CHECK_HIP(hipMalloc(&dx12, x12.size() * 2));
+            CHECK_HIP(hipMalloc(&drids12, n_ids * 4));
+            CHECK_HIP(hipMalloc(&drw12, n_ids * 4));
+            CHECK_HIP(hipMalloc(&doff, (n_exp + 1) * 4));
+            CHECK_HIP(hipMalloc(&didx, n_ids * 4));
+            CHECK_HIP(hipMalloc(&dew, n_ids * 4));
+            CHECK_HIP(hipMalloc(&dgu_u, n_ids * 2304 * 4));
+            CHECK_HIP(hipMalloc(&dgu_g, n_ids * 2304 * 4));
+            CHECK_HIP(hipMalloc(&ddnr_u, n_ids * 1152 * 2));
+            CHECK_HIP(hipMalloc(&ddnr_g, n_ids * 1152 * 2));
+            CHECK_HIP(hipMalloc(&ddn_u, n_ids * 2304 * 4));
+            CHECK_HIP(hipMalloc(&dmout_g, n_tok * 2304 * 4));
+            CHECK_HIP(hipMemcpy(dx12, x12.data(), x12.size() * 2, hipMemcpyHostToDevice));
+            CHECK_HIP(hipMemcpy(drids12, rids12.data(), n_ids * 4, hipMemcpyHostToDevice));
+            CHECK_HIP(hipMemcpy(drw12, rw12.data(), n_ids * 4, hipMemcpyHostToDevice));
+
+            // Ungrouped path -> combine on CPU
+            CHECK_HIP(hipError_t(tki_fv51_moe_gu(dgup, dgual, dmeta, static_cast<int32_t*>(drids12),
+                                                 dx12, dcb, dgu_u, n_tok, top_k, nullptr)));
+            CHECK_HIP(hipError_t(tki_fv51_moe_situ_r51(dgu_u, ddnsg, ddnq9, ddnr_u, n_ids, 4.0f, 25.0f, nullptr)));
+            CHECK_HIP(hipError_t(tki_fv51_moe_dn(ddnp, ddnal, dmeta, static_cast<int32_t*>(drids12),
+                                                 ddnr_u, dcb, ddn_u, n_ids, nullptr)));
+
+            // Grouped path -> fused atomicAdd combine on GPU
+            CHECK_HIP(hipError_t(tki_moe_group_tokens(static_cast<int32_t*>(drids12), static_cast<float*>(drw12),
+                                                      static_cast<int32_t*>(doff), static_cast<int32_t*>(didx),
+                                                      static_cast<float*>(dew), n_tok, top_k, n_exp, nullptr)));
+            CHECK_HIP(hipError_t(tki_fv51_moe_gu_grouped(dgup, dgual, dmeta,
+                                                         static_cast<int32_t*>(doff), static_cast<int32_t*>(didx),
+                                                         dx12, dcb, dgu_g, n_exp, nullptr)));
+            CHECK_HIP(hipError_t(tki_fv51_moe_situ_r51(dgu_g, ddnsg, ddnq9, ddnr_g, n_ids, 4.0f, 25.0f, nullptr)));
+            CHECK_HIP(hipMemset(dmout_g, 0, n_tok * 2304 * 4));
+            CHECK_HIP(hipError_t(tki_fv51_moe_dn_grouped(ddnp, ddnal, dmeta,
+                                                         static_cast<int32_t*>(doff), static_cast<int32_t*>(didx),
+                                                         static_cast<float*>(dew), ddnr_g, dcb, dmout_g, n_exp, nullptr)));
+            CHECK_HIP(hipDeviceSynchronize());
+
+            std::vector<float> dn_u_h(n_ids * 2304), mout_ref(n_tok * 2304, 0.0f), mout_g(n_tok * 2304);
+            CHECK_HIP(hipMemcpy(dn_u_h.data(), ddn_u, dn_u_h.size() * 4, hipMemcpyDeviceToHost));
+            CHECK_HIP(hipMemcpy(mout_g.data(), dmout_g, mout_g.size() * 4, hipMemcpyDeviceToHost));
+            for (int t = 0; t < n_tok; ++t)
+                for (int k = 0; k < top_k; ++k)
+                    for (int c = 0; c < 2304; ++c)
+                        mout_ref[t * 2304 + c] += rw12[t * top_k + k] * dn_u_h[(t * top_k + k) * 2304 + c];
+
+            float dgrp = max_abs_diff(mout_ref, mout_g);
+            std::printf("fv51_moe_grouped(12t): max_diff=%.3e\n", dgrp);
+            if (dgrp > 1e-4f) std::exit(28);
+
+            // Streaming BK=64 LDS Trellis->WMMA MoE parity vs ungrouped reference!
+            CHECK_HIP(hipError_t(tki_fv51_moe_gu_wmma(dgup, dgual, dmeta,
+                                                      static_cast<int32_t*>(doff), static_cast<int32_t*>(didx),
+                                                      dx12, dcb, dgu_g, n_exp, nullptr)));
+            CHECK_HIP(hipError_t(tki_fv51_moe_situ_r51(dgu_g, ddnsg, ddnq9, ddnr_g, n_ids, 4.0f, 25.0f, nullptr)));
+            CHECK_HIP(hipMemset(dmout_g, 0, n_tok * 2304 * 4));
+            CHECK_HIP(hipError_t(tki_fv51_moe_dn_wmma(ddnp, ddnal, dmeta,
+                                                      static_cast<int32_t*>(doff), static_cast<int32_t*>(didx),
+                                                      static_cast<float*>(dew), ddnr_g, dcb, dmout_g, n_exp, nullptr)));
+            CHECK_HIP(hipDeviceSynchronize());
+            CHECK_HIP(hipMemcpy(mout_g.data(), dmout_g, mout_g.size() * 4, hipMemcpyDeviceToHost));
+            float dwmma = max_abs_diff(mout_ref, mout_g);
+            std::printf("fv51_moe_wmma(12t):    max_diff=%.3e\n", dwmma);
+            if (dwmma > 1e-3f) std::exit(29);
+
+            CHECK_HIP(hipFree(dx12)); CHECK_HIP(hipFree(drids12)); CHECK_HIP(hipFree(drw12));
+            CHECK_HIP(hipFree(doff)); CHECK_HIP(hipFree(didx)); CHECK_HIP(hipFree(dew));
+            CHECK_HIP(hipFree(dgu_u)); CHECK_HIP(hipFree(dgu_g));
+            CHECK_HIP(hipFree(ddnr_u)); CHECK_HIP(hipFree(ddnr_g));
+            CHECK_HIP(hipFree(ddn_u)); CHECK_HIP(hipFree(dmout_g));
+        }
+
+        CHECK_HIP(hipFree(dcb)); CHECK_HIP(hipFree(dmeta));
+        CHECK_HIP(hipFree(dgup)); CHECK_HIP(hipFree(dgual));
+        CHECK_HIP(hipFree(ddnp)); CHECK_HIP(hipFree(ddnal));
+        CHECK_HIP(hipFree(dxr)); CHECK_HIP(hipFree(drids));
+        CHECK_HIP(hipFree(dguout)); CHECK_HIP(hipFree(ddnrot));
+        CHECK_HIP(hipFree(ddnout)); CHECK_HIP(hipFree(ddnsg)); CHECK_HIP(hipFree(ddnq9));
+    }
+
+    // 5. Embed (all 4 tiers: 0=NF4, 1=NF3, 2=Trellis r=7, 3=FP32) + inverse R51-2304 roundtrip!
+    {
+        std::vector<uint8_t> tier = {0, 1, 2, 3};
+        std::vector<uint32_t> row_of = {0, 0, 0, 0};
+        auto q4q = make_bytes(1152, 401);
+        auto q4sc = to_half_vec(make_vec(18, 402, 0.2f));
+        auto q3q = make_bytes(864, 403);
+        auto q3sc = to_half_vec(make_vec(18, 404, 0.2f));
+        auto tailp = make_bytes(4 * 126, 405);
+        auto tailal = to_half_vec({0.35f});
+        auto t0w = make_vec(2304, 406, 0.4f);
+        std::vector<float> esg(2304);
+        for (int i = 0; i < 2304; ++i) esg[i] = ((i * 3 + 1) & 1) ? 1.0f : -1.0f;
+        std::vector<float> eq9(81, 0.0f);
+        for (int i = 0; i < 9; ++i)
+            for (int j = 0; j < 9; ++j)
+                eq9[i * 9 + j] = (i == j ? 1.0f : 0.0f) - 2.0f / 9.0f;
+        std::vector<int8_t> lut(1024 * 4);
+        for (size_t i = 0; i < lut.size(); ++i) lut[i] = int8_t((int(i * 37) % 73) - 36);
+        std::vector<int32_t> toks = {0, 1, 2, 3};
+
+        // CPU reference for all 4 tiers
+        static const float emb_nf4[16] = {
+            -2.7325895f, -2.0690172f, -1.6180464f, -1.2562312f,
+            -0.9423405f, -0.6567591f, -0.3880483f, -0.1283950f,
+             0.1283950f,  0.3880483f,  0.6567591f,  0.9423405f,
+             1.2562312f,  1.6180464f,  2.0690172f,  2.7325895f};
+        static const float emb_nf3[8] = {
+            -2.1519456f, -1.3439093f, -0.7560053f, -0.2450942f,
+             0.2450942f,  0.7560053f,  1.3439093f,  2.1519456f};
+        std::vector<float> ref_emb(4 * 2304, 0.0f);
+        for (int ti = 0; ti < 4; ++ti) {
+            if (ti == 3) {
+                std::memcpy(ref_emb.data() + ti * 2304, t0w.data(), 2304 * 4);
+                continue;
+            }
+            std::vector<float> qv(2304, 0.0f);
+            if (ti == 0) {
+                for (int idx = 0; idx < 2304; ++idx) {
+                    uint8_t byte = q4q[idx >> 1];
+                    uint32_t q = (idx & 1) ? (byte >> 4) : (byte & 0xF);
+                    qv[idx] = emb_nf4[q] * __half2float(q4sc[idx >> 7]);
+                }
+            } else if (ti == 1) {
+                for (int idx = 0; idx < 2304; ++idx) {
+                    uint32_t grp = idx >> 7, oct = (idx >> 3) & 15u, bo = grp * 48 + oct * 3;
+                    uint32_t w = q3q[bo] | (uint32_t(q3q[bo + 1]) << 8) | (uint32_t(q3q[bo + 2]) << 16);
+                    uint32_t q = (w >> ((idx & 7) * 3)) & 7u;
+                    qv[idx] = emb_nf3[q] * __half2float(q3sc[grp]);
+                }
+            } else {
+                const uint32_t r = 7, pad = (r + 15) / r;
+                uint16_t bits[4][152] = {};
+                for (uint32_t ch = 0; ch < 4; ++ch) {
+                    for (uint32_t g18 = 0; g18 < 18; ++g18) {
+                        const uint8_t* src = tailp.data() + (ch * 18 + g18) * r;
+                        uint64_t acc = 0;
+                        for (uint32_t k = 0; k < r; ++k) acc = (acc << 8) | src[k];
+                        for (uint32_t k = 0; k < 8; ++k)
+                            bits[ch][pad + g18 * 8 + k] = uint16_t((acc >> ((7 - k) * r)) & ((1u << r) - 1));
+                    }
+                    for (uint32_t k = 0; k < pad; ++k) bits[ch][k] = bits[ch][144 + k];
+                    float al = __half2float(tailal[0]);
+                    for (uint32_t j = 0; j < 144; ++j) {
+                        uint32_t st = 0;
+                        for (uint32_t k = 0; k < pad; ++k) st = (st << r) | bits[ch][j + k + 1];
+                        uint32_t h = (st ^ ((st >> 8) & 0xFFu)) * 34997u;
+                        h = (h ^ ((h >> 7) & 0x1FFu)) * 56109u;
+                        uint32_t idx = ((h >> 9) & 0x7Fu) ^ (h & 0x3FFu);
+                        uint32_t signs = (h >> 10) & 0xFu;
+                        uint32_t rot = (h >> 14) & 3u;
+                        for (uint32_t l4 = 0; l4 < 4; ++l4) {
+                            float fv = float(lut[idx * 4 + ((l4 + rot) & 3u)]) / 36.0f;
+                            if (signs & (1u << l4)) fv = -fv;
+                            qv[ch * 576 + j * 4 + l4] = fv * al;
+                        }
+                    }
+                }
+            }
+            for (int b = 0; b < 9; ++b) {
+                std::vector<float> tmp(256, 0.0f);
+                for (int t = 0; t < 256; ++t) {
+                    float acc = 0.0f;
+                    for (int j = 0; j < 9; ++j) acc += eq9[j * 9 + b] * qv[j * 256 + t];
+                    tmp[t] = acc;
+                }
+                cpu_fwht(tmp);
+                for (int t = 0; t < 256; ++t)
+                    ref_emb[ti * 2304 + b * 256 + t] = tmp[t] * esg[b * 256 + t];
+            }
+        }
+
+        void *dtier, *drow, *dq4q, *dq4sc, *dq3q, *dq3sc, *dtp, *dtal, *dt0, *desg, *deq9, *dlut, *dtoks;
+        float *dout;
+        CHECK_HIP(hipMalloc(&dtier, 4)); CHECK_HIP(hipMalloc(&drow, 16));
+        CHECK_HIP(hipMalloc(&dq4q, q4q.size())); CHECK_HIP(hipMalloc(&dq4sc, q4sc.size() * 2));
+        CHECK_HIP(hipMalloc(&dq3q, q3q.size())); CHECK_HIP(hipMalloc(&dq3sc, q3sc.size() * 2));
+        CHECK_HIP(hipMalloc(&dtp, tailp.size())); CHECK_HIP(hipMalloc(&dtal, tailal.size() * 2));
+        CHECK_HIP(hipMalloc(&dt0, t0w.size() * 4)); CHECK_HIP(hipMalloc(&desg, esg.size() * 4));
+        CHECK_HIP(hipMalloc(&deq9, eq9.size() * 4)); CHECK_HIP(hipMalloc(&dlut, lut.size()));
+        CHECK_HIP(hipMalloc(&dtoks, toks.size() * 4)); CHECK_HIP(hipMalloc(&dout, 4 * 2304 * 4));
+        CHECK_HIP(hipMemcpy(dtier, tier.data(), 4, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(drow, row_of.data(), 16, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(dq4q, q4q.data(), q4q.size(), hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(dq4sc, q4sc.data(), q4sc.size() * 2, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(dq3q, q3q.data(), q3q.size(), hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(dq3sc, q3sc.data(), q3sc.size() * 2, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(dtp, tailp.data(), tailp.size(), hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(dtal, tailal.data(), tailal.size() * 2, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(dt0, t0w.data(), t0w.size() * 4, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(desg, esg.data(), esg.size() * 4, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(deq9, eq9.data(), eq9.size() * 4, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(dlut, lut.data(), lut.size(), hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(dtoks, toks.data(), toks.size() * 4, hipMemcpyHostToDevice));
+
+        CHECK_HIP(hipError_t(tki_fv51_embed(
+            static_cast<uint8_t*>(dtier), static_cast<uint32_t*>(drow),
+            static_cast<uint8_t*>(dq4q), dq4sc, static_cast<uint8_t*>(dq3q), dq3sc,
+            static_cast<uint8_t*>(dtp), dtal, static_cast<float*>(dt0),
+            static_cast<float*>(desg), static_cast<float*>(deq9), static_cast<int8_t*>(dlut),
+            static_cast<int32_t*>(dtoks), dout, 4, 4, 7, nullptr)));
+        CHECK_HIP(hipDeviceSynchronize());
+        std::vector<float> got_emb(4 * 2304);
+        CHECK_HIP(hipMemcpy(got_emb.data(), dout, got_emb.size() * 4, hipMemcpyDeviceToHost));
+        float demb = max_abs_diff(ref_emb, got_emb);
+        std::printf("fv51_embed(tiers 0..3):max_diff=%.3e\n", demb);
+        if (demb > 1e-5f) std::exit(27);
+
+        CHECK_HIP(hipFree(dtier)); CHECK_HIP(hipFree(drow));
+        CHECK_HIP(hipFree(dq4q)); CHECK_HIP(hipFree(dq4sc));
+        CHECK_HIP(hipFree(dq3q)); CHECK_HIP(hipFree(dq3sc));
+        CHECK_HIP(hipFree(dtp)); CHECK_HIP(hipFree(dtal));
+        CHECK_HIP(hipFree(dt0)); CHECK_HIP(hipFree(desg));
+        CHECK_HIP(hipFree(deq9)); CHECK_HIP(hipFree(dlut));
+        CHECK_HIP(hipFree(dtoks)); CHECK_HIP(hipFree(dout));
+    }
+}
+
 int main() {
     if (tki_abi_version() != TKI_ABI_VERSION) {
         std::fprintf(stderr, "ABI mismatch\n");
@@ -309,6 +1141,7 @@ int main() {
     test_attn_res_and_loop_ctrl();
     test_shortconv_and_attn();
     test_route_situ_nvfp4();
+    test_fv51_kernels();
     std::printf("inkling2_kernels_test: ALL PASS\n");
     return 0;
 }

@@ -4954,6 +4954,7 @@ where
                         let should_swap_reasoning = matches!(parser.state, ParserState::Reasoning)
                             && (parser.in_line_code() || (in_fence && !swapped_in_fence));
                         if think_repair
+                            && think_close != "<|end_message|>"
                             && guard_swaps < MAX_LITERAL_SWAPS
                             && (matches!(parser.state, ParserState::Content)
                                 || should_swap_reasoning)

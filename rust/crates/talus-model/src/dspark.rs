@@ -31,6 +31,21 @@ use talus_kernels::FfiKernelBackend;
 use talus_kernels_sys::{tk_qtype, tk_stream, TK_OK};
 
 use crate::inkling2::ffi::{check_tki, Tki};
+use crate::inkling2::fv51::Fv51GlobalWeights;
+
+/// Target model embedding + LM head binding borrowed by [`DSparkRuntime::draft_block`].
+pub enum DSparkTargetVocab<'a> {
+    Gguf {
+        embed_ptr: *const c_void,
+        embed_qtype: QuantType,
+        lm_head_ptr: *const c_void,
+        lm_head_qtype: QuantType,
+    },
+    Fv51 {
+        fv: &'a Fv51GlobalWeights,
+        x_rot_scratch: *mut c_void,
+    },
+}
 
 fn invalid(reason: impl Into<String>) -> CoreError {
     CoreError::InvalidArgument {
@@ -750,10 +765,7 @@ impl DSparkRuntime {
         slot: usize,
         anchor_tok: i32,
         apos: usize,
-        embed_ptr: *const c_void,
-        embed_qtype: QuantType,
-        lm_head_ptr: *const c_void,
-        lm_head_qtype: QuantType,
+        target_vocab: DSparkTargetVocab<'_>,
         tki: &Tki,
         backend: &FfiKernelBackend,
         stream: hipStream_t,
@@ -769,7 +781,6 @@ impl DSparkRuntime {
         let st = &self.slots[slot];
         let tk = backend.lib();
         let ctx = backend.raw_ctx();
-        let _ = embed_qtype;
 
         let rms_copy = |src: *const f32, dst: *mut f32, w: *const f32, rows: usize| -> Result<()> {
             unsafe {
@@ -844,12 +855,15 @@ impl DSparkRuntime {
             Ok(())
         };
 
-        // Opt-in compact 220 MiB INT4 screening plane (TALUS_DSPARK_SCREEN_I4=1); default stays
-        // exact Q8_0 lm_head which achieves higher acceptance (92.9% vs 80.6%) and faster decode.
+        // Opt-in compact 220 MiB INT4 screening plane (TALUS_DSPARK_SCREEN_I4=1) for Q8_0 GGUF.
         let use_screen_i4 = std::env::var_os("TALUS_DSPARK_SCREEN_I4")
             .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-        let screen_ptrs: Option<(*const u8, *const f32)> =
-            if use_screen_i4 && lm_head_qtype == QuantType::Q8_0 && d <= 2304 && n_dr <= 7 {
+        let screen_ptrs: Option<(*const u8, *const f32)> = match target_vocab {
+            DSparkTargetVocab::Gguf {
+                lm_head_ptr,
+                lm_head_qtype,
+                ..
+            } if use_screen_i4 && lm_head_qtype == QuantType::Q8_0 && d <= 2304 && n_dr <= 7 => {
                 let mut guard = self.screen_i4.lock().ok();
                 if let Some(ref mut opt) = guard {
                     if opt.is_none() {
@@ -878,9 +892,11 @@ impl DSparkRuntime {
                 } else {
                     None
                 }
-            } else {
-                None
-            };
+            }
+            _ => None,
+        };
+        let fv51_include_tail = std::env::var_os("TALUS_FV51_DSPARK_TAIL")
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
 
         // 0. Upload anchor token (4 B) + draft positions [apos..apos+B] (32 B) outside graph.
         let pos_host: Vec<i32> = (0..b).map(|i| (apos + i) as i32).collect();
@@ -910,17 +926,46 @@ impl DSparkRuntime {
         let emit_body = || -> Result<()> {
             // 1. Embed anchor into cur[0] + token_embd_norm, fill cur[1..B-1] with mask_embd.
             unsafe {
-                let rc = (tk.tk_embed_q8_0)(
-                    ctx,
-                    embed_ptr,
-                    self.anchor_dev.as_ptr() as *const i32,
-                    self.cur.as_mut_ptr() as *mut f32,
-                    d as i32,
-                    1,
-                    stream as tk_stream,
-                );
-                if rc != TK_OK {
-                    return Err(invalid(format!("dspark tk_embed_q8_0 failed: {rc}")));
+                match target_vocab {
+                    DSparkTargetVocab::Gguf { embed_ptr, .. } => {
+                        let rc = (tk.tk_embed_q8_0)(
+                            ctx,
+                            embed_ptr,
+                            self.anchor_dev.as_ptr() as *const i32,
+                            self.cur.as_mut_ptr() as *mut f32,
+                            d as i32,
+                            1,
+                            stream as tk_stream,
+                        );
+                        if rc != TK_OK {
+                            return Err(invalid(format!("dspark tk_embed_q8_0 failed: {rc}")));
+                        }
+                    }
+                    DSparkTargetVocab::Fv51 { fv, .. } => {
+                        check_tki(
+                            (tki.tki_fv51_embed)(
+                                fv.ptr(fv.embed_tier_of_tok) as *const u8,
+                                fv.ptr(fv.embed_row_of_tok) as *const u32,
+                                fv.ptr(fv.embed_q4_q) as *const u8,
+                                fv.ptr(fv.embed_q4_sc),
+                                fv.ptr(fv.embed_q3_q) as *const u8,
+                                fv.ptr(fv.embed_q3_sc),
+                                fv.ptr(fv.embed_tail_p) as *const u8,
+                                fv.ptr(fv.embed_tail_al),
+                                fv.ptr(fv.embed_t0_w) as *const f32,
+                                fv.ptr(fv.embed_sg) as *const f32,
+                                fv.ptr(fv.embed_q9) as *const f32,
+                                fv.vocab_lut_i8.as_ptr() as *const i8,
+                                self.anchor_dev.as_ptr() as *const i32,
+                                self.cur.as_mut_ptr() as *mut f32,
+                                1,
+                                meta.vocab_size as i32,
+                                fv.embed_tail_r as i32,
+                                stream as *mut c_void,
+                            ),
+                            "dspark fv51_embed",
+                        )?;
+                    }
                 }
                 rms_copy(
                     self.cur.as_ptr() as *const f32,
@@ -1113,34 +1158,145 @@ impl DSparkRuntime {
                 b,
             )?;
             let hs1 = unsafe { (self.cur.as_ptr() as *const f32).add(d) };
-            let screen_ld = if let Some((wi4_ptr, wsc_ptr)) = screen_ptrs {
-                unsafe {
-                    check_tki(
-                        (tki.tki_dspark_screen_i4)(
-                            wi4_ptr,
-                            wsc_ptr,
-                            hs1,
-                            self.base_logits.as_mut_ptr() as *mut f32,
-                            meta.vocab_size as c_int,
-                            d as c_int,
-                            n_dr as c_int,
-                            stream as *mut c_void,
-                        ),
-                        "tki_dspark_screen_i4",
-                    )?;
-                }
-                meta.vocab_size
-            } else {
-                quant_b(hs1, d, n_dr)?;
-                mmvq_b(
-                    lm_head_qtype,
+            let screen_ld = match target_vocab {
+                DSparkTargetVocab::Gguf {
                     lm_head_ptr,
-                    self.base_logits.as_mut_ptr() as *mut f32,
-                    d,
-                    self.lm_head_vocab_ld,
-                    n_dr,
-                )?;
-                self.lm_head_vocab_ld
+                    lm_head_qtype,
+                    ..
+                } => {
+                    if let Some((wi4_ptr, wsc_ptr)) = screen_ptrs {
+                        unsafe {
+                            check_tki(
+                                (tki.tki_dspark_screen_i4)(
+                                    wi4_ptr,
+                                    wsc_ptr,
+                                    hs1,
+                                    self.base_logits.as_mut_ptr() as *mut f32,
+                                    meta.vocab_size as c_int,
+                                    d as c_int,
+                                    n_dr as c_int,
+                                    stream as *mut c_void,
+                                ),
+                                "tki_dspark_screen_i4",
+                            )?;
+                        }
+                        meta.vocab_size
+                    } else {
+                        quant_b(hs1, d, n_dr)?;
+                        mmvq_b(
+                            lm_head_qtype,
+                            lm_head_ptr,
+                            self.base_logits.as_mut_ptr() as *mut f32,
+                            d,
+                            self.lm_head_vocab_ld,
+                            n_dr,
+                        )?;
+                        self.lm_head_vocab_ld
+                    }
+                }
+                DSparkTargetVocab::Fv51 { fv, x_rot_scratch } => {
+                    let perm = fv.head_perm.as_ptr() as *const u32;
+                    let logits = self.base_logits.as_mut_ptr() as *mut f32;
+                    let v_u = meta.vocab_size as i32;
+                    let v_p = self.lm_head_vocab_ld as i32;
+                    let nr = n_dr as i32;
+                    unsafe {
+                        check_tki(
+                            (tki.tki_fv51_r51_2304)(
+                                hs1,
+                                fv.ptr(fv.head_sg) as *const f32,
+                                fv.ptr(fv.head_q9) as *const f32,
+                                x_rot_scratch,
+                                std::ptr::null(),
+                                std::ptr::null_mut(),
+                                nr,
+                                stream as *mut c_void,
+                            ),
+                            "dspark fv51_r51_2304 head",
+                        )?;
+                        check_tki(
+                            (tki.tki_fv51_lmhead_t0)(
+                                fv.ptr(fv.head_t0_w),
+                                hs1,
+                                perm,
+                                (fv.head_n4 + fv.head_n3 + fv.head_nt) as i32,
+                                logits,
+                                nr,
+                                fv.head_n0 as i32,
+                                v_u,
+                                v_p,
+                                stream as *mut c_void,
+                            ),
+                            "dspark fv51_lmhead_t0",
+                        )?;
+                        check_tki(
+                            (tki.tki_fv51_nf4_g128)(
+                                fv.ptr(fv.head_t1_pay),
+                                fv.ptr(fv.head_t1_sc),
+                                x_rot_scratch as *const c_void,
+                                logits,
+                                std::ptr::null(),
+                                std::ptr::null(),
+                                perm,
+                                0,
+                                nr,
+                                d as i32,
+                                fv.head_n4 as i32,
+                                v_p,
+                                stream as *mut c_void,
+                            ),
+                            "dspark fv51_lmhead_t1",
+                        )?;
+                        check_tki(
+                            (tki.tki_fv51_nf3_g128)(
+                                fv.ptr(fv.head_t2_pay),
+                                fv.ptr(fv.head_t2_sc),
+                                x_rot_scratch as *const c_void,
+                                perm,
+                                fv.head_n4 as i32,
+                                logits,
+                                nr,
+                                d as i32,
+                                fv.head_n3 as i32,
+                                v_p,
+                                stream as *mut c_void,
+                            ),
+                            "dspark fv51_lmhead_t2",
+                        )?;
+                        if fv51_include_tail {
+                            check_tki(
+                                (tki.tki_fv51_lmhead_t3_trellis)(
+                                    fv.ptr(fv.head_t3_pay),
+                                    fv.ptr(fv.head_t3_al),
+                                    x_rot_scratch as *const c_void,
+                                    fv.vocab_cb128k.as_ptr(),
+                                    perm,
+                                    (fv.head_n4 + fv.head_n3) as i32,
+                                    logits,
+                                    nr,
+                                    fv.head_nt as i32,
+                                    v_p,
+                                    stream as *mut c_void,
+                                ),
+                                "dspark fv51_lmhead_t3",
+                            )?;
+                        } else {
+                            check_tki(
+                                (tki.tki_fv51_lmhead_t3_mask)(
+                                    perm,
+                                    (fv.head_n4 + fv.head_n3) as i32,
+                                    logits,
+                                    nr,
+                                    fv.head_nt as i32,
+                                    v_p,
+                                    stream as *mut c_void,
+                                ),
+                                "dspark fv51_lmhead_t3_mask",
+                            )?;
+                        }
+                    }
+                    self.lm_head_vocab_ld
+                }
             };
             unsafe {
                 check_tki(

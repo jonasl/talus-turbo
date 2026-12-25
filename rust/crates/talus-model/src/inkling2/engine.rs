@@ -27,14 +27,52 @@ use talus_mem::kv_pool::SessionPoolController;
 use talus_mem::probe::conversation_mem_available;
 use talus_state::{AdmitOutcome, ConvCacheConfig, ConversationCache, ParkedEntry};
 
-use crate::dspark::DSparkRuntime;
+use crate::dspark::{DSparkRuntime, DSparkTargetVocab};
+use crate::inkling2::feag3::{is_feag3_weights, Feag3Runtime};
 use crate::inkling2::ffi::{
     check_tki, Tki, TkiAttnSlotDesc, TkiBlockPtrs12, TkiFPtr3, TkiMutFPtr3, TkiPtr3, TKI_KV_F16,
     TKI_KV_INT8,
 };
-use crate::inkling2::weights::{DevMatrix, Inkling2Meta, Inkling2Weights};
+use crate::inkling2::weights::{
+    DevMatrix, Inkling2LayerProj, Inkling2Meta, Inkling2VocabWeights, Inkling2Weights,
+};
+
+/// Speculative drafter backend for Inkling-2-Mini / Neutrino-2 (`DSpark` GGUF or native `FEAG3M01`).
+pub enum Inkling2Drafter {
+    DSpark(Box<DSparkRuntime>),
+    Feag3(Box<Feag3Runtime>),
+}
+
+impl Inkling2Drafter {
+    #[inline]
+    pub fn is_feag3(&self) -> bool {
+        matches!(self, Self::Feag3(_))
+    }
+
+    pub fn record_outcome(&self, slot: usize, accepted: usize, offered: usize) {
+        if let Self::Feag3(fe) = self {
+            fe.record_outcome(slot, accepted, offered);
+        }
+    }
+
+    pub fn ingest_taps(
+        &self,
+        slot: usize,
+        taps: [*const f32; 4],
+        positions: &[i32],
+        tki: &Tki,
+        backend: &FfiKernelBackend,
+        stream: hipStream_t,
+    ) -> Result<()> {
+        match self {
+            Self::DSpark(ds) => ds.ingest_taps(slot, taps, positions, tki, backend, stream),
+            Self::Feag3(fe) => fe.ingest_taps(slot, taps, positions, tki, stream),
+        }
+    }
+}
 
 pub const MAX_BATCH_SLOTS: usize = 8;
+pub const MAX_VERIFY_TOKENS: usize = 16;
 pub const INITIAL_KV_ROWS: usize = 2048;
 
 fn invalid(reason: impl Into<String>) -> CoreError {
@@ -432,11 +470,15 @@ struct Inkling2Scratch {
     sc_v_trace: DevBuf, // [n_visits * MAX_BATCH_SLOTS * 3 * kv_dim] f32
     sc_a_trace: DevBuf, // [n_visits * MAX_BATCH_SLOTS * 3 * D] f32
     sc_m_trace: DevBuf, // [n_visits * MAX_BATCH_SLOTS * 3 * D] f32
+    // Optional Neutrino-2 (FV51MAC1) scratch buffers (allocated only for FV51 models)
+    fv51_x_rot: Option<DevBuf>,      // [max_T * 3 * max(D, q_dim)] f16
+    fv51_eora_t: Option<DevBuf>,     // [max_T * 32] f32
+    fv51_moe_dn_rot: Option<DevBuf>, // [max_T * top_k * inter] f16
     total_bytes: usize,
 }
 
 impl Inkling2Scratch {
-    fn alloc(meta: &Inkling2Meta, max_t: usize) -> Result<Self> {
+    fn alloc(meta: &Inkling2Meta, max_t: usize, is_fv51: bool) -> Result<Self> {
         let d = meta.hidden;
         let q_dim = meta.q_dim();
         let kv_dim = meta.kv_dim();
@@ -490,7 +532,7 @@ impl Inkling2Scratch {
             moe_act: mk(max_t * meta.top_k * meta.inter * 4)?,
             moe_dn: mk(max_t * meta.top_k * d * 4)?,
             moe_out: mk(max_t * d * 4)?,
-            logits: mk(MAX_BATCH_SLOTS * meta.vocab_padded * 4)?,
+            logits: mk(MAX_VERIFY_TOKENS * meta.vocab_padded * 4)?,
             swa_descs_all: mk(meta.n_swa_visits
                 * MAX_BATCH_SLOTS
                 * std::mem::size_of::<TkiAttnSlotDesc>())?,
@@ -513,10 +555,25 @@ impl Inkling2Scratch {
                 mk(max_t * d * 4)?,
                 mk(max_t * d * 4)?,
             ],
-            sc_k_trace: mk(meta.n_visits * MAX_BATCH_SLOTS * 3 * kv_dim * 4)?,
-            sc_v_trace: mk(meta.n_visits * MAX_BATCH_SLOTS * 3 * kv_dim * 4)?,
-            sc_a_trace: mk(meta.n_visits * MAX_BATCH_SLOTS * 3 * d * 4)?,
-            sc_m_trace: mk(meta.n_visits * MAX_BATCH_SLOTS * 3 * d * 4)?,
+            sc_k_trace: mk(meta.n_visits * MAX_VERIFY_TOKENS * 3 * kv_dim * 4)?,
+            sc_v_trace: mk(meta.n_visits * MAX_VERIFY_TOKENS * 3 * kv_dim * 4)?,
+            sc_a_trace: mk(meta.n_visits * MAX_VERIFY_TOKENS * 3 * d * 4)?,
+            sc_m_trace: mk(meta.n_visits * MAX_VERIFY_TOKENS * 3 * d * 4)?,
+            fv51_x_rot: if is_fv51 {
+                Some(mk(max_t * 3 * q_dim.max(d) * 2)?)
+            } else {
+                None
+            },
+            fv51_eora_t: if is_fv51 {
+                Some(mk(max_t * 32 * 4)?)
+            } else {
+                None
+            },
+            fv51_moe_dn_rot: if is_fv51 {
+                Some(mk(max_t * meta.top_k * meta.inter * 2)?)
+            } else {
+                None
+            },
             total_bytes: tot,
         })
     }
@@ -535,7 +592,7 @@ pub struct Inkling2Engine {
     pub sessions: Vec<Inkling2Session>,
     pub pool_ctrl: SessionPoolController,
     pub conv_cache: ConversationCache<Inkling2ParkedState>,
-    pub dspark: Option<DSparkRuntime>,
+    pub dspark: Option<Inkling2Drafter>,
     sc: Inkling2Scratch,
 }
 
@@ -581,8 +638,8 @@ impl Inkling2Engine {
             },
         )?;
         let weights = Inkling2Weights::load(&opts.model_path, &backend)?;
-        let max_t = opts.max_chunk.max(MAX_BATCH_SLOTS);
-        let sc = Inkling2Scratch::alloc(&weights.meta, max_t)?;
+        let max_t = opts.max_chunk.max(MAX_VERIFY_TOKENS);
+        let sc = Inkling2Scratch::alloc(&weights.meta, max_t, weights.is_fv51())?;
         let n_slots = opts.batch_slots.clamp(1, MAX_BATCH_SLOTS);
         let n_sess = n_slots;
         let swa_ring = weights.meta.swa_win.max(1024);
@@ -609,13 +666,24 @@ impl Inkling2Engine {
         let use_graphs = !std::env::var_os("TALUS_INKLING2_GRAPH")
             .is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off"));
         let dspark = if let Some(ref dp) = opts.dspark_path {
-            Some(DSparkRuntime::open(
-                dp,
-                n_sess,
-                opts.max_ctx,
-                max_t,
-                weights.meta.vocab_padded,
-            )?)
+            if is_feag3_weights(dp) {
+                if !weights.is_fv51() {
+                    return Err(invalid(
+                        "FEAG3M01 drafter requires FV51MAC1 Neutrino-2 target weights",
+                    ));
+                }
+                Some(Inkling2Drafter::Feag3(Box::new(Feag3Runtime::open(
+                    dp, n_sess, max_t,
+                )?)))
+            } else {
+                Some(Inkling2Drafter::DSpark(Box::new(DSparkRuntime::open(
+                    dp,
+                    n_sess,
+                    opts.max_ctx,
+                    max_t,
+                    weights.meta.vocab_padded,
+                )?)))
+            }
         } else {
             None
         };
@@ -1730,8 +1798,8 @@ impl Inkling2Engine {
             let t_idx = n_commit - 1;
             let sess = &mut self.sessions[slot];
             for v in 0..meta.n_visits {
-                let kv_off = (v * MAX_BATCH_SLOTS + t_idx) * 3 * kv_dim;
-                let d_off = (v * MAX_BATCH_SLOTS + t_idx) * 3 * d;
+                let kv_off = (v * MAX_VERIFY_TOKENS + t_idx) * 3 * kv_dim;
+                let d_off = (v * MAX_VERIFY_TOKENS + t_idx) * 3 * d;
                 unsafe {
                     hip_ok(
                         hipMemcpyAsync(
@@ -1813,28 +1881,57 @@ impl Inkling2Engine {
         )
     }
 
-    /// Draft up to `block_size - 1` speculative tokens using the loaded DSpark Block-8 drafter.
+    /// Draft speculative tokens using the loaded DSpark Block-8 or native FEAG3M01 drafter.
     pub fn draft_dspark(
         &self,
         slot: usize,
         anchor_tok: i32,
         apos: usize,
     ) -> Result<Option<(Vec<i32>, Vec<f32>)>> {
-        let Some(ref ds) = self.dspark else {
+        let Some(ref drafter) = self.dspark else {
             return Ok(None);
         };
-        let res = ds.draft_block(
-            slot,
-            anchor_tok,
-            apos,
-            self.weights.token_embd.buf.as_ptr(),
-            self.weights.token_embd.qtype,
-            self.weights.output.buf.as_ptr(),
-            self.weights.output.qtype,
-            &self.tki,
-            &self.backend,
-            self.stream,
-        )?;
+        let res = match drafter {
+            Inkling2Drafter::DSpark(ds) => {
+                let target_vocab = match &self.weights.vocab {
+                    Inkling2VocabWeights::Gguf { token_embd, output } => DSparkTargetVocab::Gguf {
+                        embed_ptr: token_embd.buf.as_ptr(),
+                        embed_qtype: token_embd.qtype,
+                        lm_head_ptr: output.buf.as_ptr(),
+                        lm_head_qtype: output.qtype,
+                    },
+                    Inkling2VocabWeights::Fv51(fv) => DSparkTargetVocab::Fv51 {
+                        fv,
+                        x_rot_scratch: self.sc.fv51_x_rot.as_ref().unwrap().as_ptr() as *mut c_void,
+                    },
+                };
+                ds.draft_block(
+                    slot,
+                    anchor_tok,
+                    apos,
+                    target_vocab,
+                    &self.tki,
+                    &self.backend,
+                    self.stream,
+                )?
+            }
+            Inkling2Drafter::Feag3(fe) => {
+                let fv = self
+                    .weights
+                    .fv51()
+                    .ok_or_else(|| invalid("FEAG3M01 drafter requires FV51MAC1 weights"))?;
+                fe.draft_chain(
+                    slot,
+                    anchor_tok,
+                    apos,
+                    fv,
+                    &self.weights.token_embd_norm,
+                    &self.tki,
+                    &self.backend,
+                    self.stream,
+                )?
+            }
+        };
         Ok(Some(res))
     }
 
@@ -1919,7 +2016,7 @@ impl Inkling2Engine {
     /// number of accepted tokens (1..=tokens.len()).
     pub fn verify_window(&mut self, slot: usize, tokens: &[i32]) -> Result<Vec<Vec<f32>>> {
         let m = tokens.len();
-        if m == 0 || m > MAX_BATCH_SLOTS {
+        if m == 0 || m > MAX_VERIFY_TOKENS {
             return Err(invalid(format!("verify_window invalid len {m}")));
         }
         let meta = self.weights.meta.clone();
@@ -2079,18 +2176,49 @@ impl Inkling2Engine {
 
         // 1. Token embedding + embed_norm
         unsafe {
-            let rc = (tk.tk_embed_q8_0)(
-                ctx,
-                self.weights.token_embd.buf.as_ptr(),
-                self.sc.tok_ids.as_ptr() as *const i32,
-                self.sc.cur.as_mut_ptr() as *mut f32,
-                d as i32,
-                n_tok as i32,
-                s as tk_stream,
-            );
-            if rc != TK_OK {
-                return Err(invalid(format!("tk_embed_q8_0 failed: {rc}")));
+            match &self.weights.vocab {
+                Inkling2VocabWeights::Gguf { token_embd, .. } => {
+                    let rc = (tk.tk_embed_q8_0)(
+                        ctx,
+                        token_embd.buf.as_ptr(),
+                        self.sc.tok_ids.as_ptr() as *const i32,
+                        self.sc.cur.as_mut_ptr() as *mut f32,
+                        d as i32,
+                        n_tok as i32,
+                        s as tk_stream,
+                    );
+                    if rc != TK_OK {
+                        return Err(invalid(format!("tk_embed_q8_0 failed: {rc}")));
+                    }
+                }
+                Inkling2VocabWeights::Fv51(fv) => {
+                    check_tki(
+                        (self.tki.tki_fv51_embed)(
+                            fv.ptr(fv.embed_tier_of_tok) as *const u8,
+                            fv.ptr(fv.embed_row_of_tok) as *const u32,
+                            fv.ptr(fv.embed_q4_q) as *const u8,
+                            fv.ptr(fv.embed_q4_sc),
+                            fv.ptr(fv.embed_q3_q) as *const u8,
+                            fv.ptr(fv.embed_q3_sc),
+                            fv.ptr(fv.embed_tail_p) as *const u8,
+                            fv.ptr(fv.embed_tail_al),
+                            fv.ptr(fv.embed_t0_w) as *const f32,
+                            fv.ptr(fv.embed_sg) as *const f32,
+                            fv.ptr(fv.embed_q9) as *const f32,
+                            fv.vocab_lut_i8.as_ptr() as *const i8,
+                            self.sc.tok_ids.as_ptr() as *const i32,
+                            self.sc.cur.as_mut_ptr() as *mut f32,
+                            n_tok as i32,
+                            meta.vocab_unpadded as i32,
+                            fv.embed_tail_r as i32,
+                            s as *mut c_void,
+                        ),
+                        "fv51_embed",
+                    )?;
+                }
             }
+        }
+        unsafe {
             let rc = (tk.tk_rms_norm)(
                 ctx,
                 self.sc.cur.as_mut_ptr() as *mut f32,
@@ -2168,7 +2296,7 @@ impl Inkling2Engine {
             let bytes_td = n_tok * d * 4;
 
             // Capture DSpark target taps [5, 23, 41] before visit 5, 23, 41 (HIP-graph safe).
-            if eng.dspark.is_some() {
+            if eng.dspark.as_ref().is_some_and(|dr| !dr.is_feag3()) {
                 let tap_idx = match v_idx {
                     5 => Some(0usize),
                     23 => Some(1usize),
@@ -2213,47 +2341,67 @@ impl Inkling2Engine {
                 )?;
             }
 
-            // k1: AttnRes depth mix -> in0, in1, in2
+            // k1: AttnRes depth mix -> in0, in1, in2 (fused with attn_norm on SWA non-msg visits!)
+            let swa_fused_norm = is_swa && !has_msgs && ip > 0;
             if ip > 0 {
                 let bp = make_bp(active_blocks, &eng.sc);
                 let q_res = layer.attn_res_query.as_ref().unwrap().as_ptr() as *const f32;
                 if is_swa {
                     unsafe {
-                        check_tki(
-                            (eng.tki.tki_attn_res_mix)(
-                                bp,
-                                active_blocks.len() as i32,
-                                eng.sc.cur.as_ptr() as *const f32,
-                                q_res,
-                                eng.sc.in0.as_mut_ptr() as *mut f32,
-                                n_tok as i32,
-                                1,
-                                d as i32,
-                                meta.rms_eps,
-                                s as *mut c_void,
-                            ),
-                            "attn_res_mix(1)",
-                        )?;
-                        hip_ok(
-                            hipMemcpyAsync(
-                                eng.sc.in1.as_mut_ptr(),
-                                eng.sc.in0.as_ptr(),
-                                bytes_td,
-                                hipMemcpyDeviceToDevice,
-                                s,
-                            ),
-                            "dup in1",
-                        )?;
-                        hip_ok(
-                            hipMemcpyAsync(
-                                eng.sc.in2.as_mut_ptr(),
-                                eng.sc.in0.as_ptr(),
-                                bytes_td,
-                                hipMemcpyDeviceToDevice,
-                                s,
-                            ),
-                            "dup in2",
-                        )?;
+                        if swa_fused_norm {
+                            let an = layer.attn_norm.as_ref().unwrap().as_ptr() as *const f32;
+                            check_tki(
+                                (eng.tki.tki_attn_res_mix_norm)(
+                                    bp,
+                                    active_blocks.len() as i32,
+                                    eng.sc.cur.as_ptr() as *const f32,
+                                    q_res,
+                                    an,
+                                    eng.sc.in0.as_mut_ptr() as *mut f32,
+                                    n_tok as i32,
+                                    d as i32,
+                                    meta.rms_eps,
+                                    s as *mut c_void,
+                                ),
+                                "attn_res_mix_norm swa",
+                            )?;
+                        } else {
+                            check_tki(
+                                (eng.tki.tki_attn_res_mix)(
+                                    bp,
+                                    active_blocks.len() as i32,
+                                    eng.sc.cur.as_ptr() as *const f32,
+                                    q_res,
+                                    eng.sc.in0.as_mut_ptr() as *mut f32,
+                                    n_tok as i32,
+                                    1,
+                                    d as i32,
+                                    meta.rms_eps,
+                                    s as *mut c_void,
+                                ),
+                                "attn_res_mix(1)",
+                            )?;
+                            hip_ok(
+                                hipMemcpyAsync(
+                                    eng.sc.in1.as_mut_ptr(),
+                                    eng.sc.in0.as_ptr(),
+                                    bytes_td,
+                                    hipMemcpyDeviceToDevice,
+                                    s,
+                                ),
+                                "dup in1",
+                            )?;
+                            hip_ok(
+                                hipMemcpyAsync(
+                                    eng.sc.in2.as_mut_ptr(),
+                                    eng.sc.in0.as_ptr(),
+                                    bytes_td,
+                                    hipMemcpyDeviceToDevice,
+                                    s,
+                                ),
+                                "dup in2",
+                            )?;
+                        }
                     }
                 } else {
                     unsafe {
@@ -2298,26 +2446,28 @@ impl Inkling2Engine {
                         ),
                         "l0 in0",
                     )?;
-                    hip_ok(
-                        hipMemcpyAsync(
-                            eng.sc.in1.as_mut_ptr(),
-                            eng.sc.cur.as_ptr(),
-                            bytes_td,
-                            hipMemcpyDeviceToDevice,
-                            s,
-                        ),
-                        "l0 in1",
-                    )?;
-                    hip_ok(
-                        hipMemcpyAsync(
-                            eng.sc.in2.as_mut_ptr(),
-                            eng.sc.cur.as_ptr(),
-                            bytes_td,
-                            hipMemcpyDeviceToDevice,
-                            s,
-                        ),
-                        "l0 in2",
-                    )?;
+                    if !is_swa || has_msgs {
+                        hip_ok(
+                            hipMemcpyAsync(
+                                eng.sc.in1.as_mut_ptr(),
+                                eng.sc.cur.as_ptr(),
+                                bytes_td,
+                                hipMemcpyDeviceToDevice,
+                                s,
+                            ),
+                            "l0 in1",
+                        )?;
+                        hip_ok(
+                            hipMemcpyAsync(
+                                eng.sc.in2.as_mut_ptr(),
+                                eng.sc.cur.as_ptr(),
+                                bytes_td,
+                                hipMemcpyDeviceToDevice,
+                                s,
+                            ),
+                            "l0 in2",
+                        )?;
+                    }
                 }
             }
 
@@ -2386,59 +2536,40 @@ impl Inkling2Engine {
             // Input RMSNorm(s)
             unsafe {
                 if is_swa {
-                    let an = layer.attn_norm.as_ref().unwrap().as_ptr() as *const f32;
-                    let rc = (tk.tk_rms_norm)(
-                        ctx,
-                        eng.sc.in0.as_mut_ptr() as *mut f32,
-                        an,
-                        n_tok as i64,
-                        d as i64,
-                        meta.rms_eps,
-                        s as tk_stream,
-                    );
-                    if rc != TK_OK {
-                        return Err(invalid(format!("tk_rms_norm in0 failed: {rc}")));
-                    }
-                    if has_msgs {
-                        (tk.tk_rms_norm)(
+                    if !swa_fused_norm {
+                        let an = layer.attn_norm.as_ref().unwrap().as_ptr() as *const f32;
+                        let rc = (tk.tk_rms_norm)(
                             ctx,
-                            eng.sc.in1.as_mut_ptr() as *mut f32,
+                            eng.sc.in0.as_mut_ptr() as *mut f32,
                             an,
                             n_tok as i64,
                             d as i64,
                             meta.rms_eps,
                             s as tk_stream,
                         );
-                        (tk.tk_rms_norm)(
-                            ctx,
-                            eng.sc.in2.as_mut_ptr() as *mut f32,
-                            an,
-                            n_tok as i64,
-                            d as i64,
-                            meta.rms_eps,
-                            s as tk_stream,
-                        );
-                    } else {
-                        hip_ok(
-                            hipMemcpyAsync(
-                                eng.sc.in1.as_mut_ptr(),
-                                eng.sc.in0.as_ptr(),
-                                bytes_td,
-                                hipMemcpyDeviceToDevice,
-                                s,
-                            ),
-                            "norm in1",
-                        )?;
-                        hip_ok(
-                            hipMemcpyAsync(
-                                eng.sc.in2.as_mut_ptr(),
-                                eng.sc.in0.as_ptr(),
-                                bytes_td,
-                                hipMemcpyDeviceToDevice,
-                                s,
-                            ),
-                            "norm in2",
-                        )?;
+                        if rc != TK_OK {
+                            return Err(invalid(format!("tk_rms_norm in0 failed: {rc}")));
+                        }
+                        if has_msgs {
+                            (tk.tk_rms_norm)(
+                                ctx,
+                                eng.sc.in1.as_mut_ptr() as *mut f32,
+                                an,
+                                n_tok as i64,
+                                d as i64,
+                                meta.rms_eps,
+                                s as tk_stream,
+                            );
+                            (tk.tk_rms_norm)(
+                                ctx,
+                                eng.sc.in2.as_mut_ptr() as *mut f32,
+                                an,
+                                n_tok as i64,
+                                d as i64,
+                                meta.rms_eps,
+                                s as tk_stream,
+                            );
+                        }
                     }
                 } else {
                     (tk.tk_rms_norm)(
@@ -2475,57 +2606,277 @@ impl Inkling2Engine {
                 t_attn_res += sync_ms(s, tp0);
             }
             let tp_qkv = Instant::now();
-            // Q, K, V, R, Sink, Gate projections (share Q8_1 quantization across identical inputs!)
-            if is_swa && !has_msgs {
-                eng.project_q_shared_x(
-                    eng.sc.in0.as_ptr() as *const f32,
-                    d,
-                    &[
-                        (&layer.wq, eng.sc.q.as_mut_ptr() as *mut f32),
-                        (&layer.wk, eng.sc.k_raw.as_mut_ptr() as *mut f32),
-                        (&layer.wv, eng.sc.v_raw.as_mut_ptr() as *mut f32),
-                        (&layer.wr, eng.sc.r_raw.as_mut_ptr() as *mut f32),
-                        (&layer.wgate, eng.sc.gate_a.as_mut_ptr() as *mut f32),
-                    ],
-                    n_tok,
-                )?;
-            } else {
-                eng.project_q_shared_x(
-                    eng.sc.in0.as_ptr() as *const f32,
-                    d,
-                    &[
-                        (&layer.wq, eng.sc.q.as_mut_ptr() as *mut f32),
-                        (&layer.wr, eng.sc.r_raw.as_mut_ptr() as *mut f32),
-                        (&layer.wgate, eng.sc.gate_a.as_mut_ptr() as *mut f32),
-                    ],
-                    n_tok,
-                )?;
-                eng.project_q(
-                    &layer.wk,
-                    eng.sc.in1.as_ptr() as *const f32,
-                    eng.sc.k_raw.as_mut_ptr() as *mut f32,
-                    n_tok,
-                )?;
-                eng.project_q(
-                    &layer.wv,
-                    eng.sc.in2.as_ptr() as *const f32,
-                    eng.sc.v_raw.as_mut_ptr() as *mut f32,
-                    n_tok,
-                )?;
+            // Q, K, V, R, Sink, Gate projections
+            match &layer.proj {
+                Inkling2LayerProj::Gguf(gp) => {
+                    if is_swa && !has_msgs {
+                        eng.project_q_shared_x(
+                            eng.sc.in0.as_ptr() as *const f32,
+                            d,
+                            &[
+                                (&gp.wq, eng.sc.q.as_mut_ptr() as *mut f32),
+                                (&gp.wk, eng.sc.k_raw.as_mut_ptr() as *mut f32),
+                                (&gp.wv, eng.sc.v_raw.as_mut_ptr() as *mut f32),
+                                (&gp.wr, eng.sc.r_raw.as_mut_ptr() as *mut f32),
+                                (&gp.wgate, eng.sc.gate_a.as_mut_ptr() as *mut f32),
+                            ],
+                            n_tok,
+                        )?;
+                    } else {
+                        eng.project_q_shared_x(
+                            eng.sc.in0.as_ptr() as *const f32,
+                            d,
+                            &[
+                                (&gp.wq, eng.sc.q.as_mut_ptr() as *mut f32),
+                                (&gp.wr, eng.sc.r_raw.as_mut_ptr() as *mut f32),
+                                (&gp.wgate, eng.sc.gate_a.as_mut_ptr() as *mut f32),
+                            ],
+                            n_tok,
+                        )?;
+                        eng.project_q(
+                            &gp.wk,
+                            eng.sc.in1.as_ptr() as *const f32,
+                            eng.sc.k_raw.as_mut_ptr() as *mut f32,
+                            n_tok,
+                        )?;
+                        eng.project_q(
+                            &gp.wv,
+                            eng.sc.in2.as_ptr() as *const f32,
+                            eng.sc.v_raw.as_mut_ptr() as *mut f32,
+                            n_tok,
+                        )?;
+                    }
+                }
+                Inkling2LayerProj::Fv51(fl) => {
+                    let fv = eng.weights.fv51().unwrap();
+                    let x_rot0 = eng.sc.fv51_x_rot.as_ref().unwrap().as_ptr() as *mut c_void;
+                    let eora_t = eng.sc.fv51_eora_t.as_ref().unwrap().as_ptr() as *mut f32;
+                    let q_eb = fl.q_eora_b.map_or(std::ptr::null(), |o| fv.ptr(o));
+                    let q_ea = fl.q_eora_a.map_or(std::ptr::null(), |o| fv.ptr(o));
+                    let same_inputs = is_swa && !has_msgs;
+                    let rot_mask = if same_inputs { 0 } else { 3 };
+                    let k_slot = if same_inputs { 0 } else { 1 };
+                    let v_slot = if same_inputs { 0 } else { 2 };
+                    let k_nf4 = fl.k_bits == 4;
+                    let v_nf4 = fl.v_bits == 4;
+                    let include_kv = i32::from(k_nf4) | (i32::from(v_nf4) << 1);
+                    unsafe {
+                        // 1. Fused R51-2304 (1 or 3 inputs) + optional Q EoRA-B + 24-row BF16 sink_proj!
+                        check_tki(
+                            (eng.tki.tki_fv51_r51_qkv_2304)(
+                                eng.sc.in0.as_ptr() as *const f32,
+                                eng.sc.in1.as_ptr() as *const f32,
+                                eng.sc.in2.as_ptr() as *const f32,
+                                fv.ptr(fl.sg_attn_in) as *const f32,
+                                fv.ptr(fl.q_attn_in) as *const f32,
+                                x_rot0,
+                                q_eb,
+                                eora_t,
+                                layer.sink_proj.as_ptr() as *const u16,
+                                eng.sc.sinks.as_mut_ptr() as *mut f32,
+                                n_tok as i32,
+                                rot_mask,
+                                s as *mut c_void,
+                            ),
+                            "fv51_r51_qkv_2304",
+                        )?;
+                        // 2. Attention projections: direct RDNA 3.5 FP16 WMMA for prefill (n_tok >= 32),
+                        //    or fused NF4/NF5 kernels for decode & verify!
+                        if n_tok >= 32 {
+                            let xr_k = (x_rot0 as *const u8).add(k_slot as usize * n_tok * d * 2)
+                                as *const c_void;
+                            let xr_v = (x_rot0 as *const u8).add(v_slot as usize * n_tok * d * 2)
+                                as *const c_void;
+                            let sw = eng.sc.pf_w_f16.as_ptr() as *mut c_void;
+                            check_tki(
+                                (eng.tki.tki_fv51_nf4_gemm_f16)(
+                                    eng.blas_handle,
+                                    fv.ptr(fl.q_pay),
+                                    fv.ptr(fl.q_sc),
+                                    x_rot0 as *const c_void,
+                                    eng.sc.q.as_mut_ptr() as *mut f32,
+                                    q_ea,
+                                    eora_t as *const f32,
+                                    sw,
+                                    n_tok as i32,
+                                    d as i32,
+                                    meta.q_dim() as i32,
+                                    s as *mut c_void,
+                                ),
+                                "fv51 q wmma",
+                            )?;
+                            check_tki(
+                                (eng.tki.tki_fv51_nf4_gemm_f16)(
+                                    eng.blas_handle,
+                                    fv.ptr(fl.og_pay),
+                                    fv.ptr(fl.og_sc),
+                                    x_rot0 as *const c_void,
+                                    eng.sc.gate_a.as_mut_ptr() as *mut f32,
+                                    std::ptr::null(),
+                                    std::ptr::null(),
+                                    sw,
+                                    n_tok as i32,
+                                    d as i32,
+                                    meta.q_dim() as i32,
+                                    s as *mut c_void,
+                                ),
+                                "fv51 og wmma",
+                            )?;
+                            check_tki(
+                                (eng.tki.tki_fv51_nf4_gemm_f16)(
+                                    eng.blas_handle,
+                                    fv.ptr(fl.rel_pay),
+                                    fv.ptr(fl.rel_sc),
+                                    x_rot0 as *const c_void,
+                                    eng.sc.r_raw.as_mut_ptr() as *mut f32,
+                                    std::ptr::null(),
+                                    std::ptr::null(),
+                                    sw,
+                                    n_tok as i32,
+                                    d as i32,
+                                    (meta.n_head * meta.d_rel) as i32,
+                                    s as *mut c_void,
+                                ),
+                                "fv51 rel wmma",
+                            )?;
+                            if k_nf4 {
+                                check_tki(
+                                    (eng.tki.tki_fv51_nf4_gemm_f16)(
+                                        eng.blas_handle,
+                                        fv.ptr(fl.k_pay),
+                                        fv.ptr(fl.k_sc),
+                                        xr_k,
+                                        eng.sc.k_raw.as_mut_ptr() as *mut f32,
+                                        std::ptr::null(),
+                                        std::ptr::null(),
+                                        sw,
+                                        n_tok as i32,
+                                        d as i32,
+                                        kv_dim as i32,
+                                        s as *mut c_void,
+                                    ),
+                                    "fv51 k nf4 wmma",
+                                )?;
+                            } else {
+                                check_tki(
+                                    (eng.tki.tki_fv51_nf5_gemm_f16)(
+                                        eng.blas_handle,
+                                        fv.ptr(fl.k_pay),
+                                        fv.ptr(fl.k_sc),
+                                        xr_k,
+                                        eng.sc.k_raw.as_mut_ptr() as *mut f32,
+                                        sw,
+                                        n_tok as i32,
+                                        d as i32,
+                                        kv_dim as i32,
+                                        s as *mut c_void,
+                                    ),
+                                    "fv51 k nf5 wmma",
+                                )?;
+                            }
+                            if v_nf4 {
+                                check_tki(
+                                    (eng.tki.tki_fv51_nf4_gemm_f16)(
+                                        eng.blas_handle,
+                                        fv.ptr(fl.v_pay),
+                                        fv.ptr(fl.v_sc),
+                                        xr_v,
+                                        eng.sc.v_raw.as_mut_ptr() as *mut f32,
+                                        std::ptr::null(),
+                                        std::ptr::null(),
+                                        sw,
+                                        n_tok as i32,
+                                        d as i32,
+                                        kv_dim as i32,
+                                        s as *mut c_void,
+                                    ),
+                                    "fv51 v nf4 wmma",
+                                )?;
+                            } else {
+                                check_tki(
+                                    (eng.tki.tki_fv51_nf5_gemm_f16)(
+                                        eng.blas_handle,
+                                        fv.ptr(fl.v_pay),
+                                        fv.ptr(fl.v_sc),
+                                        xr_v,
+                                        eng.sc.v_raw.as_mut_ptr() as *mut f32,
+                                        sw,
+                                        n_tok as i32,
+                                        d as i32,
+                                        kv_dim as i32,
+                                        s as *mut c_void,
+                                    ),
+                                    "fv51 v nf5 wmma",
+                                )?;
+                            }
+                        } else {
+                            check_tki(
+                                (eng.tki.tki_fv51_attn_qkv_nf4)(
+                                    fv.ptr(fl.q_pay),
+                                    fv.ptr(fl.q_sc),
+                                    fv.ptr(fl.og_pay),
+                                    fv.ptr(fl.og_sc),
+                                    fv.ptr(fl.rel_pay),
+                                    fv.ptr(fl.rel_sc),
+                                    fv.ptr(fl.k_pay),
+                                    fv.ptr(fl.k_sc),
+                                    fv.ptr(fl.v_pay),
+                                    fv.ptr(fl.v_sc),
+                                    q_ea,
+                                    eora_t as *const f32,
+                                    x_rot0 as *const c_void,
+                                    eng.sc.q.as_mut_ptr() as *mut f32,
+                                    eng.sc.gate_a.as_mut_ptr() as *mut f32,
+                                    eng.sc.r_raw.as_mut_ptr() as *mut f32,
+                                    eng.sc.k_raw.as_mut_ptr() as *mut f32,
+                                    eng.sc.v_raw.as_mut_ptr() as *mut f32,
+                                    n_tok as i32,
+                                    include_kv,
+                                    k_slot,
+                                    v_slot,
+                                    s as *mut c_void,
+                                ),
+                                "fv51_attn_qkv_nf4",
+                            )?;
+                            if !k_nf4 || !v_nf4 {
+                                check_tki(
+                                    (eng.tki.tki_fv51_attn_kv_nf5)(
+                                        fv.ptr(fl.k_pay),
+                                        fv.ptr(fl.k_sc),
+                                        fv.ptr(fl.v_pay),
+                                        fv.ptr(fl.v_sc),
+                                        x_rot0 as *const c_void,
+                                        eng.sc.k_raw.as_mut_ptr() as *mut f32,
+                                        eng.sc.v_raw.as_mut_ptr() as *mut f32,
+                                        n_tok as i32,
+                                        i32::from(!k_nf4),
+                                        i32::from(!v_nf4),
+                                        k_slot,
+                                        v_slot,
+                                        s as *mut c_void,
+                                    ),
+                                    "fv51_attn_kv_nf5",
+                                )?;
+                            }
+                        }
+                    }
+                }
             }
-            unsafe {
-                check_tki(
-                    (eng.tki.tki_bf16_matmul)(
-                        eng.sc.in0.as_ptr() as *const f32,
-                        layer.sink_proj.as_ptr() as *const u16,
-                        eng.sc.sinks.as_mut_ptr() as *mut f32,
-                        n_tok as i32,
-                        meta.n_head as i32,
-                        d as i32,
-                        s as *mut c_void,
-                    ),
-                    "sink_proj",
-                )?;
+            if matches!(layer.proj, Inkling2LayerProj::Gguf(_)) {
+                unsafe {
+                    check_tki(
+                        (eng.tki.tki_bf16_matmul)(
+                            eng.sc.in0.as_ptr() as *const f32,
+                            layer.sink_proj.as_ptr() as *const u16,
+                            eng.sc.sinks.as_mut_ptr() as *mut f32,
+                            n_tok as i32,
+                            meta.n_head as i32,
+                            d as i32,
+                            s as *mut c_void,
+                        ),
+                        "sink_proj",
+                    )?;
+                }
             }
 
             let (k_dyn_ptr, v_dyn_ptr) = if !is_swa {
@@ -2573,7 +2924,7 @@ impl Inkling2Engine {
                 let k_tr = if all_logits {
                     unsafe {
                         (eng.sc.sc_k_trace.as_mut_ptr() as *mut f32)
-                            .add(v_idx * MAX_BATCH_SLOTS * 3 * kv_dim)
+                            .add(v_idx * MAX_VERIFY_TOKENS * 3 * kv_dim)
                     }
                 } else {
                     std::ptr::null_mut()
@@ -2581,7 +2932,7 @@ impl Inkling2Engine {
                 let v_tr = if all_logits {
                     unsafe {
                         (eng.sc.sc_v_trace.as_mut_ptr() as *mut f32)
-                            .add(v_idx * MAX_BATCH_SLOTS * 3 * kv_dim)
+                            .add(v_idx * MAX_VERIFY_TOKENS * 3 * kv_dim)
                     }
                 } else {
                     std::ptr::null_mut()
@@ -2853,64 +3204,129 @@ impl Inkling2Engine {
             }
             let tp_wo = Instant::now();
             // O-proj (optional XDNA2 NPU K=3072 prefill offload when TALUS_NPU_DIR is set) + post-attn ShortConv
-            let mut npu_done = false;
-            if prefill_seq.is_some() && n_tok >= 256 && layer.wo.n_in == 3072 {
-                if let Some(npu) = crate::npu_prefill::NpuPrefill::global() {
-                    if npu.eligible(n_tok, 3072) {
-                        let ggml_t = quant_type_to_tk(layer.wo.qtype) as i32;
-                        let n_slices = layer.wo.n_out.div_ceil(crate::npu_prefill::NPU_N as usize);
-                        unsafe {
-                            if let Some(op) = npu.start_proj(
-                                s as *mut c_void,
-                                layer.wo.buf.as_ptr(),
-                                ggml_t,
-                                layer.wo.n_in,
-                                layer.wo.n_out,
-                                0,
-                                n_slices,
-                                eng.sc.attn_out.as_ptr() as *const f32,
-                                std::ptr::null(),
-                                n_tok,
-                                true,
-                                false,
-                            ) {
-                                let covered = op.npu_rows;
-                                npu.finish_proj(
-                                    s as *mut c_void,
-                                    &op,
-                                    eng.sc.o_proj.as_mut_ptr() as *mut f32,
-                                    layer.wo.n_out,
-                                );
-                                if covered < n_tok {
-                                    let tail = n_tok - covered;
-                                    eng.project_q(
-                                        &layer.wo,
-                                        (eng.sc.attn_out.as_ptr() as *const f32)
-                                            .add(covered * layer.wo.n_in),
-                                        (eng.sc.o_proj.as_mut_ptr() as *mut f32)
-                                            .add(covered * layer.wo.n_out),
-                                        tail,
-                                    )?;
+            match &layer.proj {
+                Inkling2LayerProj::Gguf(gp) => {
+                    let mut npu_done = false;
+                    if prefill_seq.is_some() && n_tok >= 256 && gp.wo.n_in == 3072 {
+                        if let Some(npu) = crate::npu_prefill::NpuPrefill::global() {
+                            if npu.eligible(n_tok, 3072) {
+                                let ggml_t = quant_type_to_tk(gp.wo.qtype) as i32;
+                                let n_slices =
+                                    gp.wo.n_out.div_ceil(crate::npu_prefill::NPU_N as usize);
+                                unsafe {
+                                    if let Some(op) = npu.start_proj(
+                                        s as *mut c_void,
+                                        gp.wo.buf.as_ptr(),
+                                        ggml_t,
+                                        gp.wo.n_in,
+                                        gp.wo.n_out,
+                                        0,
+                                        n_slices,
+                                        eng.sc.attn_out.as_ptr() as *const f32,
+                                        std::ptr::null(),
+                                        n_tok,
+                                        true,
+                                        false,
+                                    ) {
+                                        let covered = op.npu_rows;
+                                        npu.finish_proj(
+                                            s as *mut c_void,
+                                            &op,
+                                            eng.sc.o_proj.as_mut_ptr() as *mut f32,
+                                            gp.wo.n_out,
+                                        );
+                                        if covered < n_tok {
+                                            let tail = n_tok - covered;
+                                            eng.project_q(
+                                                &gp.wo,
+                                                (eng.sc.attn_out.as_ptr() as *const f32)
+                                                    .add(covered * gp.wo.n_in),
+                                                (eng.sc.o_proj.as_mut_ptr() as *mut f32)
+                                                    .add(covered * gp.wo.n_out),
+                                                tail,
+                                            )?;
+                                        }
+                                        npu_done = true;
+                                    }
                                 }
-                                npu_done = true;
                             }
                         }
                     }
+                    if !npu_done {
+                        eng.project_q(
+                            &gp.wo,
+                            eng.sc.attn_out.as_ptr() as *const f32,
+                            eng.sc.o_proj.as_mut_ptr() as *mut f32,
+                            n_tok,
+                        )?;
+                    }
                 }
-            }
-            if !npu_done {
-                eng.project_q(
-                    &layer.wo,
-                    eng.sc.attn_out.as_ptr() as *const f32,
-                    eng.sc.o_proj.as_mut_ptr() as *mut f32,
-                    n_tok,
-                )?;
+                Inkling2LayerProj::Fv51(fl) => {
+                    let fv = eng.weights.fv51().unwrap();
+                    let x_rot0 = eng.sc.fv51_x_rot.as_ref().unwrap().as_ptr() as *mut c_void;
+                    let eora_t = eng.sc.fv51_eora_t.as_ref().unwrap().as_ptr() as *mut f32;
+                    let o_eb = fl.o_eora_b.map_or(std::ptr::null(), |o| fv.ptr(o));
+                    let o_ea = fl.o_eora_a.map_or(std::ptr::null(), |o| fv.ptr(o));
+                    unsafe {
+                        check_tki(
+                            (eng.tki.tki_fv51_r51_3072)(
+                                eng.sc.attn_out.as_ptr() as *const f32,
+                                fv.ptr(fl.sg_o_in) as *const f32,
+                                fv.ptr(fl.q_o_in) as *const f32,
+                                x_rot0,
+                                o_eb,
+                                eora_t,
+                                n_tok as i32,
+                                s as *mut c_void,
+                            ),
+                            "fv51_r51_3072",
+                        )?;
+                        if n_tok >= 32 {
+                            check_tki(
+                                (eng.tki.tki_fv51_nf4_gemm_f16)(
+                                    eng.blas_handle,
+                                    fv.ptr(fl.o_pay),
+                                    fv.ptr(fl.o_sc),
+                                    x_rot0 as *const c_void,
+                                    eng.sc.o_proj.as_mut_ptr() as *mut f32,
+                                    o_ea,
+                                    eora_t as *const f32,
+                                    eng.sc.pf_w_f16.as_ptr() as *mut c_void,
+                                    n_tok as i32,
+                                    meta.q_dim() as i32,
+                                    d as i32,
+                                    s as *mut c_void,
+                                ),
+                                "fv51 o wmma",
+                            )?;
+                        } else {
+                            check_tki(
+                                (eng.tki.tki_fv51_nf4_g128)(
+                                    fv.ptr(fl.o_pay),
+                                    fv.ptr(fl.o_sc),
+                                    x_rot0 as *const c_void,
+                                    eng.sc.o_proj.as_mut_ptr() as *mut f32,
+                                    o_ea,
+                                    eora_t as *const f32,
+                                    std::ptr::null(),
+                                    0,
+                                    n_tok as i32,
+                                    meta.q_dim() as i32,
+                                    d as i32,
+                                    d as i32,
+                                    s as *mut c_void,
+                                ),
+                                "fv51 o",
+                            )?;
+                        }
+                    }
+                }
             }
             if let Some((pslot, _)) = prefill_seq {
                 let a_tr = if all_logits {
                     unsafe {
                         (eng.sc.sc_a_trace.as_mut_ptr() as *mut f32)
-                            .add(v_idx * MAX_BATCH_SLOTS * 3 * d)
+                            .add(v_idx * MAX_VERIFY_TOKENS * 3 * d)
                     }
                 } else {
                     std::ptr::null_mut()
@@ -3082,32 +3498,54 @@ impl Inkling2Engine {
             }
 
             // Router logits [n_tok, n_experts] (F32) + Sigmoid+Bias Top-8 Routing
+            // For FV51, fuse R51-2304 rotation + FP16 router matvec in ONE launch!
             unsafe {
-                let rc = if n_tok <= 8 {
-                    (tk.tk_f32_matvec_rows_n)(
-                        ctx,
-                        layer.router_w.as_ptr() as *const f32,
-                        eng.sc.mlp_in.as_ptr() as *const f32,
-                        eng.sc.router_logits.as_mut_ptr() as *mut f32,
-                        d as i32,
-                        meta.n_experts as i32,
-                        n_tok as i32,
-                        s as tk_stream,
-                    )
-                } else {
-                    (tk.tk_f32_matmul)(
-                        ctx,
-                        layer.router_w.as_ptr() as *const f32,
-                        eng.sc.mlp_in.as_ptr() as *const f32,
-                        eng.sc.router_logits.as_mut_ptr() as *mut f32,
-                        d as i32,
-                        meta.n_experts as i32,
-                        n_tok as i32,
-                        s as tk_stream,
-                    )
-                };
-                if rc != TK_OK {
-                    return Err(invalid(format!("router matmul failed: {rc}")));
+                match &layer.proj {
+                    Inkling2LayerProj::Fv51(fl) => {
+                        let fv = eng.weights.fv51().unwrap();
+                        let x_rot0 = eng.sc.fv51_x_rot.as_ref().unwrap().as_ptr() as *mut c_void;
+                        check_tki(
+                            (eng.tki.tki_fv51_moe_r51_router)(
+                                eng.sc.mlp_in.as_ptr() as *const f32,
+                                fv.ptr(fl.sg_gu) as *const f32,
+                                fv.ptr(fl.q_gu) as *const f32,
+                                x_rot0,
+                                fl.router_w_f16.as_ptr(),
+                                eng.sc.router_logits.as_mut_ptr() as *mut f32,
+                                n_tok as i32,
+                                s as *mut c_void,
+                            ),
+                            "fv51_moe_r51_router",
+                        )?;
+                    }
+                    Inkling2LayerProj::Gguf(_) => {
+                        let rc = if n_tok <= 8 {
+                            (tk.tk_f32_matvec_rows_n)(
+                                ctx,
+                                layer.router_w.as_ptr() as *const f32,
+                                eng.sc.mlp_in.as_ptr() as *const f32,
+                                eng.sc.router_logits.as_mut_ptr() as *mut f32,
+                                d as i32,
+                                meta.n_experts as i32,
+                                n_tok as i32,
+                                s as tk_stream,
+                            )
+                        } else {
+                            (tk.tk_f32_matmul)(
+                                ctx,
+                                layer.router_w.as_ptr() as *const f32,
+                                eng.sc.mlp_in.as_ptr() as *const f32,
+                                eng.sc.router_logits.as_mut_ptr() as *mut f32,
+                                d as i32,
+                                meta.n_experts as i32,
+                                n_tok as i32,
+                                s as tk_stream,
+                            )
+                        };
+                        if rc != TK_OK {
+                            return Err(invalid(format!("router matmul failed: {rc}")));
+                        }
+                    }
                 }
                 check_tki(
                     (eng.tki.tki_route_sigmoid_bias_topk)(
@@ -3129,299 +3567,481 @@ impl Inkling2Engine {
                 t_mlp_prep += sync_ms(s, tp_mp);
             }
             let tp_moe = Instant::now();
-            // MoE Experts: 100% on-GPU grouped NVFP4 / Q8_0 kernels (zero host sync, HIP-graph safe!)
-            // for all multi-token prefill/verify (n_tok >= 2), or indirect MMVQ for solo decode.
+            // MoE Experts: GGUF (NVFP4 / Q8_0) or Neutrino-2 FV51MAC1 Trellis
             let n_ids = n_tok * meta.top_k;
-            let use_grouped_gpu = n_tok >= 2
-                && (layer.exp_gu.qtype == QuantType::NVFP4
-                    || (layer.exp_gu.qtype == QuantType::Q8_0
-                        && layer.exp_dn.qtype == QuantType::Q8_0));
-
-            if use_grouped_gpu {
-                let is_nvfp4 = layer.exp_gu.qtype == QuantType::NVFP4;
-                let wmma_bit: i32 = if n_tok >= 32 { 2 } else { 0 };
-                let gu_scale_ptr = layer
-                    .exp_gu_scale
-                    .as_ref()
-                    .map_or(std::ptr::null(), |b| b.as_ptr() as *const f32);
-                let dn_scale_ptr = layer
-                    .exp_dn_scale
-                    .as_ref()
-                    .map_or(std::ptr::null(), |b| b.as_ptr() as *const f32);
-                unsafe {
-                    check_tki(
-                        (eng.tki.tki_moe_group_tokens)(
-                            eng.sc.route_ids.as_ptr() as *const i32,
-                            eng.sc.route_w.as_ptr() as *const f32,
-                            eng.sc.pf_moe_offsets.as_mut_ptr() as *mut i32,
-                            eng.sc.pf_moe_idx.as_mut_ptr() as *mut i32,
-                            eng.sc.pf_moe_w.as_mut_ptr() as *mut f32,
-                            n_tok as i32,
-                            meta.top_k as i32,
-                            meta.n_experts as i32,
-                            s as *mut c_void,
-                        ),
-                        "moe_group_tokens",
-                    )?;
-                    if is_nvfp4 {
-                        check_tki(
-                            (eng.tki.tki_nvfp4_grouped_mm)(
-                                layer.exp_gu.buf.as_ptr(),
-                                layer.exp_gu.expert_bytes,
-                                gu_scale_ptr,
-                                eng.sc.pf_moe_offsets.as_ptr() as *const i32,
-                                eng.sc.pf_moe_idx.as_ptr() as *const i32,
-                                std::ptr::null(),
-                                eng.sc.mlp_in.as_ptr() as *const f32,
-                                eng.sc.moe_gu.as_mut_ptr() as *mut f32,
-                                meta.n_experts as i32,
-                                d as i32,
-                                (2 * meta.inter) as i32,
-                                1 | wmma_bit,
-                                s as *mut c_void,
-                            ),
-                            "nvfp4_grouped_mm gu",
-                        )?;
-                    } else {
-                        check_tki(
-                            (eng.tki.tki_q8_0_grouped_mm)(
-                                layer.exp_gu.buf.as_ptr(),
-                                layer.exp_gu.expert_bytes,
-                                eng.sc.pf_moe_offsets.as_ptr() as *const i32,
-                                eng.sc.pf_moe_idx.as_ptr() as *const i32,
-                                std::ptr::null(),
-                                eng.sc.mlp_in.as_ptr() as *const f32,
-                                eng.sc.moe_gu.as_mut_ptr() as *mut f32,
-                                meta.n_experts as i32,
-                                d as i32,
-                                (2 * meta.inter) as i32,
-                                1 | wmma_bit,
-                                s as *mut c_void,
-                            ),
-                            "q8_0_grouped_mm gu",
-                        )?;
-                    }
-                    check_tki(
-                        (eng.tki.tki_situ_concat)(
-                            eng.sc.moe_gu.as_ptr() as *const f32,
-                            eng.sc.moe_act.as_mut_ptr() as *mut f32,
-                            n_ids as i32,
-                            meta.inter as i32,
-                            meta.situ_beta,
-                            meta.situ_lb,
-                            s as *mut c_void,
-                        ),
-                        "situ_concat grouped",
-                    )?;
-                    hip_ok(
-                        hipMemsetAsync(eng.sc.moe_out.as_mut_ptr(), 0, bytes_td, s),
-                        "zero moe_out grouped",
-                    )?;
-                    if is_nvfp4 {
-                        check_tki(
-                            (eng.tki.tki_nvfp4_grouped_mm)(
-                                layer.exp_dn.buf.as_ptr(),
-                                layer.exp_dn.expert_bytes,
-                                dn_scale_ptr,
-                                eng.sc.pf_moe_offsets.as_ptr() as *const i32,
-                                eng.sc.pf_moe_idx.as_ptr() as *const i32,
-                                eng.sc.pf_moe_w.as_ptr() as *const f32,
-                                eng.sc.moe_act.as_ptr() as *const f32,
-                                eng.sc.moe_out.as_mut_ptr() as *mut f32,
-                                meta.n_experts as i32,
-                                meta.inter as i32,
-                                d as i32,
-                                wmma_bit,
-                                s as *mut c_void,
-                            ),
-                            "nvfp4_grouped_mm dn",
-                        )?;
-                    } else {
-                        check_tki(
-                            (eng.tki.tki_q8_0_grouped_mm)(
-                                layer.exp_dn.buf.as_ptr(),
-                                layer.exp_dn.expert_bytes,
-                                eng.sc.pf_moe_offsets.as_ptr() as *const i32,
-                                eng.sc.pf_moe_idx.as_ptr() as *const i32,
-                                eng.sc.pf_moe_w.as_ptr() as *const f32,
-                                eng.sc.moe_act.as_ptr() as *const f32,
-                                eng.sc.moe_out.as_mut_ptr() as *mut f32,
-                                meta.n_experts as i32,
-                                meta.inter as i32,
-                                d as i32,
-                                wmma_bit,
-                                s as *mut c_void,
-                            ),
-                            "q8_0_grouped_mm dn",
-                        )?;
-                    }
-                }
-            } else {
-                let gu_scale_ptr = layer
-                    .exp_gu_scale
-                    .as_ref()
-                    .map_or(std::ptr::null(), |b| b.as_ptr() as *const f32);
-                let dn_scale_ptr = layer
-                    .exp_dn_scale
-                    .as_ref()
-                    .map_or(std::ptr::null(), |b| b.as_ptr() as *const f32);
-
-                if layer.exp_gu.qtype == QuantType::NVFP4 {
+            match &layer.proj {
+                Inkling2LayerProj::Fv51(fl) => {
+                    let fv = eng.weights.fv51().unwrap();
+                    let x_rot0 = eng.sc.fv51_x_rot.as_ref().unwrap().as_ptr() as *const c_void;
+                    let dn_rot = eng.sc.fv51_moe_dn_rot.as_ref().unwrap().as_ptr() as *mut c_void;
                     unsafe {
-                        check_tki(
-                            (eng.tki.tki_nvfp4_mmvq_ids)(
-                                layer.exp_gu.buf.as_ptr(),
-                                layer.exp_gu.expert_bytes,
-                                gu_scale_ptr,
-                                eng.sc.route_ids.as_ptr() as *const i32,
-                                n_ids as i32,
-                                meta.top_k as i32,
-                                eng.sc.mlp_in.as_ptr() as *const f32,
-                                0,
-                                eng.sc.moe_gu.as_mut_ptr() as *mut f32,
-                                d as i32,
-                                (2 * meta.inter) as i32,
-                                s as *mut c_void,
-                            ),
-                            "nvfp4_mmvq_ids gu",
-                        )?;
-                    }
-                } else {
-                    let qt = quant_type_to_tk(layer.exp_gu.qtype);
-                    let q8_row_bytes = (d / 32) * 36;
-                    unsafe {
-                        (tk.tk_quantize_q8_1)(
-                            ctx,
-                            eng.sc.mlp_in.as_ptr() as *const f32,
-                            eng.sc.xq.as_mut_ptr(),
-                            d as i32,
-                            n_tok as i32,
-                            s as tk_stream,
-                        );
-                        // tk_mmvq_ids with x_per_id=false broadcasts x[0] across all n_ids;
-                        // dispatch per token so each token's top_k experts read its own x[t].
-                        for t in 0..n_tok {
-                            let rc = (tk.tk_mmvq_ids)(
+                        if n_tok >= 2 {
+                            // Expert-grouped Trellis MoE: streaming BK=64 LDS->WMMA for prefill (n_tok >= 32),
+                            // 4-token grouped VALU for small verify windows (n_tok = 2..31).
+                            check_tki(
+                                (eng.tki.tki_moe_group_tokens)(
+                                    eng.sc.route_ids.as_ptr() as *const i32,
+                                    eng.sc.route_w.as_ptr() as *const f32,
+                                    eng.sc.pf_moe_offsets.as_mut_ptr() as *mut i32,
+                                    eng.sc.pf_moe_idx.as_mut_ptr() as *mut i32,
+                                    eng.sc.pf_moe_w.as_mut_ptr() as *mut f32,
+                                    n_tok as i32,
+                                    meta.top_k as i32,
+                                    meta.n_experts as i32,
+                                    s as *mut c_void,
+                                ),
+                                "moe_group_tokens fv51",
+                            )?;
+                            if n_tok >= 192 {
+                                check_tki(
+                                    (eng.tki.tki_fv51_moe_gu_wmma)(
+                                        fv.ptr(fl.moe_gu_pay),
+                                        fv.ptr(fl.moe_gu_al),
+                                        fv.ptr(fl.moe_meta),
+                                        eng.sc.pf_moe_offsets.as_ptr() as *const i32,
+                                        eng.sc.pf_moe_idx.as_ptr() as *const i32,
+                                        x_rot0,
+                                        fv.exp_cb128k.as_ptr(),
+                                        eng.sc.moe_gu.as_mut_ptr() as *mut f32,
+                                        meta.n_experts as i32,
+                                        s as *mut c_void,
+                                    ),
+                                    "fv51_moe_gu_wmma",
+                                )?;
+                            } else {
+                                check_tki(
+                                    (eng.tki.tki_fv51_moe_gu_grouped)(
+                                        fv.ptr(fl.moe_gu_pay),
+                                        fv.ptr(fl.moe_gu_al),
+                                        fv.ptr(fl.moe_meta),
+                                        eng.sc.pf_moe_offsets.as_ptr() as *const i32,
+                                        eng.sc.pf_moe_idx.as_ptr() as *const i32,
+                                        x_rot0,
+                                        fv.exp_cb128k.as_ptr(),
+                                        eng.sc.moe_gu.as_mut_ptr() as *mut f32,
+                                        meta.n_experts as i32,
+                                        s as *mut c_void,
+                                    ),
+                                    "fv51_moe_gu_grouped",
+                                )?;
+                            }
+                            check_tki(
+                                (eng.tki.tki_fv51_moe_situ_r51)(
+                                    eng.sc.moe_gu.as_ptr() as *const f32,
+                                    fv.ptr(fl.sg_dn) as *const f32,
+                                    fv.ptr(fl.q_dn) as *const f32,
+                                    dn_rot,
+                                    n_ids as i32,
+                                    meta.situ_beta,
+                                    meta.situ_lb,
+                                    s as *mut c_void,
+                                ),
+                                "fv51_moe_situ_r51 grouped",
+                            )?;
+                            hip_ok(
+                                hipMemsetAsync(eng.sc.moe_out.as_mut_ptr(), 0, bytes_td, s),
+                                "zero moe_out fv51 grouped",
+                            )?;
+                            if n_tok >= 192 {
+                                check_tki(
+                                    (eng.tki.tki_fv51_moe_dn_wmma)(
+                                        fv.ptr(fl.moe_dn_pay),
+                                        fv.ptr(fl.moe_dn_al),
+                                        fv.ptr(fl.moe_meta),
+                                        eng.sc.pf_moe_offsets.as_ptr() as *const i32,
+                                        eng.sc.pf_moe_idx.as_ptr() as *const i32,
+                                        eng.sc.pf_moe_w.as_ptr() as *const f32,
+                                        dn_rot as *const c_void,
+                                        fv.exp_cb128k.as_ptr(),
+                                        eng.sc.moe_out.as_mut_ptr() as *mut f32,
+                                        meta.n_experts as i32,
+                                        s as *mut c_void,
+                                    ),
+                                    "fv51_moe_dn_wmma",
+                                )?;
+                            } else {
+                                check_tki(
+                                    (eng.tki.tki_fv51_moe_dn_grouped)(
+                                        fv.ptr(fl.moe_dn_pay),
+                                        fv.ptr(fl.moe_dn_al),
+                                        fv.ptr(fl.moe_meta),
+                                        eng.sc.pf_moe_offsets.as_ptr() as *const i32,
+                                        eng.sc.pf_moe_idx.as_ptr() as *const i32,
+                                        eng.sc.pf_moe_w.as_ptr() as *const f32,
+                                        dn_rot as *const c_void,
+                                        fv.exp_cb128k.as_ptr(),
+                                        eng.sc.moe_out.as_mut_ptr() as *mut f32,
+                                        meta.n_experts as i32,
+                                        s as *mut c_void,
+                                    ),
+                                    "fv51_moe_dn_grouped",
+                                )?;
+                            }
+                        } else {
+                            check_tki(
+                                (eng.tki.tki_fv51_moe_gu)(
+                                    fv.ptr(fl.moe_gu_pay),
+                                    fv.ptr(fl.moe_gu_al),
+                                    fv.ptr(fl.moe_meta),
+                                    eng.sc.route_ids.as_ptr() as *const i32,
+                                    x_rot0,
+                                    fv.exp_cb128k.as_ptr(),
+                                    eng.sc.moe_gu.as_mut_ptr() as *mut f32,
+                                    n_tok as i32,
+                                    meta.top_k as i32,
+                                    s as *mut c_void,
+                                ),
+                                "fv51_moe_gu",
+                            )?;
+                            check_tki(
+                                (eng.tki.tki_fv51_moe_situ_r51)(
+                                    eng.sc.moe_gu.as_ptr() as *const f32,
+                                    fv.ptr(fl.sg_dn) as *const f32,
+                                    fv.ptr(fl.q_dn) as *const f32,
+                                    dn_rot,
+                                    n_ids as i32,
+                                    meta.situ_beta,
+                                    meta.situ_lb,
+                                    s as *mut c_void,
+                                ),
+                                "fv51_moe_situ_r51",
+                            )?;
+                            check_tki(
+                                (eng.tki.tki_fv51_moe_dn)(
+                                    fv.ptr(fl.moe_dn_pay),
+                                    fv.ptr(fl.moe_dn_al),
+                                    fv.ptr(fl.moe_meta),
+                                    eng.sc.route_ids.as_ptr() as *const i32,
+                                    dn_rot as *const c_void,
+                                    fv.exp_cb128k.as_ptr(),
+                                    eng.sc.moe_dn.as_mut_ptr() as *mut f32,
+                                    n_ids as i32,
+                                    s as *mut c_void,
+                                ),
+                                "fv51_moe_dn",
+                            )?;
+                            hip_ok(
+                                hipMemsetAsync(eng.sc.moe_out.as_mut_ptr(), 0, bytes_td, s),
+                                "zero moe_out fv51",
+                            )?;
+                            let rc = (tk.tk_moe_combine_multi)(
                                 ctx,
-                                qt,
-                                layer.exp_gu.buf.as_ptr(),
-                                layer.exp_gu.expert_bytes,
-                                (eng.sc.route_ids.as_ptr() as *const i32).add(t * meta.top_k),
-                                meta.top_k as i32,
-                                (eng.sc.xq.as_ptr() as *const u8).add(t * q8_row_bytes)
-                                    as *const c_void,
-                                false,
-                                (eng.sc.moe_gu.as_mut_ptr() as *mut f32)
-                                    .add(t * meta.top_k * 2 * meta.inter),
-                                d as i32,
-                                (2 * meta.inter) as i32,
+                                eng.sc.moe_dn.as_ptr() as *const f32,
+                                eng.sc.route_w.as_ptr() as *const f32,
                                 std::ptr::null(),
-                                std::ptr::null_mut(),
+                                eng.sc.moe_out.as_mut_ptr() as *mut f32,
+                                d as i64,
+                                meta.top_k as i32,
+                                n_tok as i32,
                                 s as tk_stream,
                             );
                             if rc != TK_OK {
-                                return Err(invalid(format!("tk_mmvq_ids gu failed: {rc}")));
+                                return Err(invalid(format!(
+                                    "tk_moe_combine_multi fv51 failed: {rc}"
+                                )));
                             }
                         }
                     }
-                }
-
-                unsafe {
-                    check_tki(
-                        (eng.tki.tki_situ_concat)(
-                            eng.sc.moe_gu.as_ptr() as *const f32,
-                            eng.sc.moe_act.as_mut_ptr() as *mut f32,
-                            n_ids as i32,
-                            meta.inter as i32,
-                            meta.situ_beta,
-                            meta.situ_lb,
-                            s as *mut c_void,
-                        ),
-                        "situ_concat",
-                    )?;
-                }
-
-                if layer.exp_dn.qtype == QuantType::NVFP4 {
-                    unsafe {
-                        check_tki(
-                            (eng.tki.tki_nvfp4_mmvq_ids)(
-                                layer.exp_dn.buf.as_ptr(),
-                                layer.exp_dn.expert_bytes,
-                                dn_scale_ptr,
-                                eng.sc.route_ids.as_ptr() as *const i32,
-                                n_ids as i32,
-                                1,
-                                eng.sc.moe_act.as_ptr() as *const f32,
-                                1,
-                                eng.sc.moe_dn.as_mut_ptr() as *mut f32,
-                                meta.inter as i32,
-                                d as i32,
-                                s as *mut c_void,
-                            ),
-                            "nvfp4_mmvq_ids dn",
-                        )?;
+                    if prof {
+                        t_moe_nvfp4 += sync_ms(s, tp_moe);
                     }
-                } else {
-                    let qt = quant_type_to_tk(layer.exp_dn.qtype);
-                    unsafe {
-                        (tk.tk_quantize_q8_1)(
-                            ctx,
-                            eng.sc.moe_act.as_ptr() as *const f32,
-                            eng.sc.xq.as_mut_ptr(),
-                            meta.inter as i32,
-                            n_ids as i32,
-                            s as tk_stream,
-                        );
-                        let rc = (tk.tk_mmvq_ids)(
-                            ctx,
-                            qt,
-                            layer.exp_dn.buf.as_ptr(),
-                            layer.exp_dn.expert_bytes,
-                            eng.sc.route_ids.as_ptr() as *const i32,
-                            n_ids as i32,
-                            eng.sc.xq.as_ptr(),
-                            true,
-                            eng.sc.moe_dn.as_mut_ptr() as *mut f32,
-                            meta.inter as i32,
-                            d as i32,
-                            std::ptr::null(),
-                            std::ptr::null_mut(),
-                            s as tk_stream,
-                        );
-                        if rc != TK_OK {
-                            return Err(invalid(format!("tk_mmvq_ids dn failed: {rc}")));
+                }
+                Inkling2LayerProj::Gguf(gp) => {
+                    let use_grouped_gpu = n_tok >= 2
+                        && (gp.exp_gu.qtype == QuantType::NVFP4
+                            || (gp.exp_gu.qtype == QuantType::Q8_0
+                                && gp.exp_dn.qtype == QuantType::Q8_0));
+
+                    if use_grouped_gpu {
+                        let is_nvfp4 = gp.exp_gu.qtype == QuantType::NVFP4;
+                        let wmma_bit: i32 = if n_tok >= 32 { 2 } else { 0 };
+                        let gu_scale_ptr = gp
+                            .exp_gu_scale
+                            .as_ref()
+                            .map_or(std::ptr::null(), |b| b.as_ptr() as *const f32);
+                        let dn_scale_ptr = gp
+                            .exp_dn_scale
+                            .as_ref()
+                            .map_or(std::ptr::null(), |b| b.as_ptr() as *const f32);
+                        unsafe {
+                            check_tki(
+                                (eng.tki.tki_moe_group_tokens)(
+                                    eng.sc.route_ids.as_ptr() as *const i32,
+                                    eng.sc.route_w.as_ptr() as *const f32,
+                                    eng.sc.pf_moe_offsets.as_mut_ptr() as *mut i32,
+                                    eng.sc.pf_moe_idx.as_mut_ptr() as *mut i32,
+                                    eng.sc.pf_moe_w.as_mut_ptr() as *mut f32,
+                                    n_tok as i32,
+                                    meta.top_k as i32,
+                                    meta.n_experts as i32,
+                                    s as *mut c_void,
+                                ),
+                                "moe_group_tokens",
+                            )?;
+                            if is_nvfp4 {
+                                check_tki(
+                                    (eng.tki.tki_nvfp4_grouped_mm)(
+                                        gp.exp_gu.buf.as_ptr(),
+                                        gp.exp_gu.expert_bytes,
+                                        gu_scale_ptr,
+                                        eng.sc.pf_moe_offsets.as_ptr() as *const i32,
+                                        eng.sc.pf_moe_idx.as_ptr() as *const i32,
+                                        std::ptr::null(),
+                                        eng.sc.mlp_in.as_ptr() as *const f32,
+                                        eng.sc.moe_gu.as_mut_ptr() as *mut f32,
+                                        meta.n_experts as i32,
+                                        d as i32,
+                                        (2 * meta.inter) as i32,
+                                        1 | wmma_bit,
+                                        s as *mut c_void,
+                                    ),
+                                    "nvfp4_grouped_mm gu",
+                                )?;
+                            } else {
+                                check_tki(
+                                    (eng.tki.tki_q8_0_grouped_mm)(
+                                        gp.exp_gu.buf.as_ptr(),
+                                        gp.exp_gu.expert_bytes,
+                                        eng.sc.pf_moe_offsets.as_ptr() as *const i32,
+                                        eng.sc.pf_moe_idx.as_ptr() as *const i32,
+                                        std::ptr::null(),
+                                        eng.sc.mlp_in.as_ptr() as *const f32,
+                                        eng.sc.moe_gu.as_mut_ptr() as *mut f32,
+                                        meta.n_experts as i32,
+                                        d as i32,
+                                        (2 * meta.inter) as i32,
+                                        1 | wmma_bit,
+                                        s as *mut c_void,
+                                    ),
+                                    "q8_0_grouped_mm gu",
+                                )?;
+                            }
+                            check_tki(
+                                (eng.tki.tki_situ_concat)(
+                                    eng.sc.moe_gu.as_ptr() as *const f32,
+                                    eng.sc.moe_act.as_mut_ptr() as *mut f32,
+                                    n_ids as i32,
+                                    meta.inter as i32,
+                                    meta.situ_beta,
+                                    meta.situ_lb,
+                                    s as *mut c_void,
+                                ),
+                                "situ_concat grouped",
+                            )?;
+                            hip_ok(
+                                hipMemsetAsync(eng.sc.moe_out.as_mut_ptr(), 0, bytes_td, s),
+                                "zero moe_out grouped",
+                            )?;
+                            if is_nvfp4 {
+                                check_tki(
+                                    (eng.tki.tki_nvfp4_grouped_mm)(
+                                        gp.exp_dn.buf.as_ptr(),
+                                        gp.exp_dn.expert_bytes,
+                                        dn_scale_ptr,
+                                        eng.sc.pf_moe_offsets.as_ptr() as *const i32,
+                                        eng.sc.pf_moe_idx.as_ptr() as *const i32,
+                                        eng.sc.pf_moe_w.as_ptr() as *const f32,
+                                        eng.sc.moe_act.as_ptr() as *const f32,
+                                        eng.sc.moe_out.as_mut_ptr() as *mut f32,
+                                        meta.n_experts as i32,
+                                        meta.inter as i32,
+                                        d as i32,
+                                        wmma_bit,
+                                        s as *mut c_void,
+                                    ),
+                                    "nvfp4_grouped_mm dn",
+                                )?;
+                            } else {
+                                check_tki(
+                                    (eng.tki.tki_q8_0_grouped_mm)(
+                                        gp.exp_dn.buf.as_ptr(),
+                                        gp.exp_dn.expert_bytes,
+                                        eng.sc.pf_moe_offsets.as_ptr() as *const i32,
+                                        eng.sc.pf_moe_idx.as_ptr() as *const i32,
+                                        eng.sc.pf_moe_w.as_ptr() as *const f32,
+                                        eng.sc.moe_act.as_ptr() as *const f32,
+                                        eng.sc.moe_out.as_mut_ptr() as *mut f32,
+                                        meta.n_experts as i32,
+                                        meta.inter as i32,
+                                        d as i32,
+                                        wmma_bit,
+                                        s as *mut c_void,
+                                    ),
+                                    "q8_0_grouped_mm dn",
+                                )?;
+                            }
+                        }
+                    } else {
+                        let gu_scale_ptr = gp
+                            .exp_gu_scale
+                            .as_ref()
+                            .map_or(std::ptr::null(), |b| b.as_ptr() as *const f32);
+                        let dn_scale_ptr = gp
+                            .exp_dn_scale
+                            .as_ref()
+                            .map_or(std::ptr::null(), |b| b.as_ptr() as *const f32);
+
+                        if gp.exp_gu.qtype == QuantType::NVFP4 {
+                            unsafe {
+                                check_tki(
+                                    (eng.tki.tki_nvfp4_mmvq_ids)(
+                                        gp.exp_gu.buf.as_ptr(),
+                                        gp.exp_gu.expert_bytes,
+                                        gu_scale_ptr,
+                                        eng.sc.route_ids.as_ptr() as *const i32,
+                                        n_ids as i32,
+                                        meta.top_k as i32,
+                                        eng.sc.mlp_in.as_ptr() as *const f32,
+                                        0,
+                                        eng.sc.moe_gu.as_mut_ptr() as *mut f32,
+                                        d as i32,
+                                        (2 * meta.inter) as i32,
+                                        s as *mut c_void,
+                                    ),
+                                    "nvfp4_mmvq_ids gu",
+                                )?;
+                            }
+                        } else {
+                            let qt = quant_type_to_tk(gp.exp_gu.qtype);
+                            let q8_row_bytes = (d / 32) * 36;
+                            unsafe {
+                                (tk.tk_quantize_q8_1)(
+                                    ctx,
+                                    eng.sc.mlp_in.as_ptr() as *const f32,
+                                    eng.sc.xq.as_mut_ptr(),
+                                    d as i32,
+                                    n_tok as i32,
+                                    s as tk_stream,
+                                );
+                                // tk_mmvq_ids with x_per_id=false broadcasts x[0] across all n_ids;
+                                // dispatch per token so each token's top_k experts read its own x[t].
+                                for t in 0..n_tok {
+                                    let rc = (tk.tk_mmvq_ids)(
+                                        ctx,
+                                        qt,
+                                        gp.exp_gu.buf.as_ptr(),
+                                        gp.exp_gu.expert_bytes,
+                                        (eng.sc.route_ids.as_ptr() as *const i32)
+                                            .add(t * meta.top_k),
+                                        meta.top_k as i32,
+                                        (eng.sc.xq.as_ptr() as *const u8).add(t * q8_row_bytes)
+                                            as *const c_void,
+                                        false,
+                                        (eng.sc.moe_gu.as_mut_ptr() as *mut f32)
+                                            .add(t * meta.top_k * 2 * meta.inter),
+                                        d as i32,
+                                        (2 * meta.inter) as i32,
+                                        std::ptr::null(),
+                                        std::ptr::null_mut(),
+                                        s as tk_stream,
+                                    );
+                                    if rc != TK_OK {
+                                        return Err(invalid(format!(
+                                            "tk_mmvq_ids gu failed: {rc}"
+                                        )));
+                                    }
+                                }
+                            }
+                        }
+
+                        unsafe {
+                            check_tki(
+                                (eng.tki.tki_situ_concat)(
+                                    eng.sc.moe_gu.as_ptr() as *const f32,
+                                    eng.sc.moe_act.as_mut_ptr() as *mut f32,
+                                    n_ids as i32,
+                                    meta.inter as i32,
+                                    meta.situ_beta,
+                                    meta.situ_lb,
+                                    s as *mut c_void,
+                                ),
+                                "situ_concat",
+                            )?;
+                        }
+
+                        if gp.exp_dn.qtype == QuantType::NVFP4 {
+                            unsafe {
+                                check_tki(
+                                    (eng.tki.tki_nvfp4_mmvq_ids)(
+                                        gp.exp_dn.buf.as_ptr(),
+                                        gp.exp_dn.expert_bytes,
+                                        dn_scale_ptr,
+                                        eng.sc.route_ids.as_ptr() as *const i32,
+                                        n_ids as i32,
+                                        1,
+                                        eng.sc.moe_act.as_ptr() as *const f32,
+                                        1,
+                                        eng.sc.moe_dn.as_mut_ptr() as *mut f32,
+                                        meta.inter as i32,
+                                        d as i32,
+                                        s as *mut c_void,
+                                    ),
+                                    "nvfp4_mmvq_ids dn",
+                                )?;
+                            }
+                        } else {
+                            let qt = quant_type_to_tk(gp.exp_dn.qtype);
+                            unsafe {
+                                (tk.tk_quantize_q8_1)(
+                                    ctx,
+                                    eng.sc.moe_act.as_ptr() as *const f32,
+                                    eng.sc.xq.as_mut_ptr(),
+                                    meta.inter as i32,
+                                    n_ids as i32,
+                                    s as tk_stream,
+                                );
+                                let rc = (tk.tk_mmvq_ids)(
+                                    ctx,
+                                    qt,
+                                    gp.exp_dn.buf.as_ptr(),
+                                    gp.exp_dn.expert_bytes,
+                                    eng.sc.route_ids.as_ptr() as *const i32,
+                                    n_ids as i32,
+                                    eng.sc.xq.as_ptr(),
+                                    true,
+                                    eng.sc.moe_dn.as_mut_ptr() as *mut f32,
+                                    meta.inter as i32,
+                                    d as i32,
+                                    std::ptr::null(),
+                                    std::ptr::null_mut(),
+                                    s as tk_stream,
+                                );
+                                if rc != TK_OK {
+                                    return Err(invalid(format!("tk_mmvq_ids dn failed: {rc}")));
+                                }
+                            }
+                        }
+
+                        // Weighted combine: moe_out[t] = sum_k route_w[t, k] * moe_dn[t*top_k + k]
+                        unsafe {
+                            hip_ok(
+                                hipMemsetAsync(eng.sc.moe_out.as_mut_ptr(), 0, bytes_td, s),
+                                "zero moe_out",
+                            )?;
+                            let rc = (tk.tk_moe_combine_multi)(
+                                ctx,
+                                eng.sc.moe_dn.as_ptr() as *const f32,
+                                eng.sc.route_w.as_ptr() as *const f32,
+                                std::ptr::null(),
+                                eng.sc.moe_out.as_mut_ptr() as *mut f32,
+                                d as i64,
+                                meta.top_k as i32,
+                                n_tok as i32,
+                                s as tk_stream,
+                            );
+                            if rc != TK_OK {
+                                return Err(invalid(format!("tk_moe_combine_multi failed: {rc}")));
+                            }
                         }
                     }
-                }
 
-                // Weighted combine: moe_out[t] = sum_k route_w[t, k] * moe_dn[t*top_k + k]
-                unsafe {
-                    hip_ok(
-                        hipMemsetAsync(eng.sc.moe_out.as_mut_ptr(), 0, bytes_td, s),
-                        "zero moe_out",
-                    )?;
-                    let rc = (tk.tk_moe_combine_multi)(
-                        ctx,
-                        eng.sc.moe_dn.as_ptr() as *const f32,
-                        eng.sc.route_w.as_ptr() as *const f32,
-                        std::ptr::null(),
-                        eng.sc.moe_out.as_mut_ptr() as *mut f32,
-                        d as i64,
-                        meta.top_k as i32,
-                        n_tok as i32,
-                        s as tk_stream,
-                    );
-                    if rc != TK_OK {
-                        return Err(invalid(format!("tk_moe_combine_multi failed: {rc}")));
+                    if prof {
+                        if gp.exp_gu.qtype == QuantType::NVFP4 {
+                            t_moe_nvfp4 += sync_ms(s, tp_moe);
+                        } else {
+                            t_moe_q8 += sync_ms(s, tp_moe);
+                        }
                     }
-                }
-            }
-
-            if prof {
-                if layer.exp_gu.qtype == QuantType::NVFP4 {
-                    t_moe_nvfp4 += sync_ms(s, tp_moe);
-                } else {
-                    t_moe_q8 += sync_ms(s, tp_moe);
                 }
             }
             let tp_msc = Instant::now();
@@ -3430,7 +4050,7 @@ impl Inkling2Engine {
                 let m_tr = if all_logits {
                     unsafe {
                         (eng.sc.sc_m_trace.as_mut_ptr() as *mut f32)
-                            .add(v_idx * MAX_BATCH_SLOTS * 3 * d)
+                            .add(v_idx * MAX_VERIFY_TOKENS * 3 * d)
                     }
                 } else {
                     std::ptr::null_mut()
@@ -3586,6 +4206,21 @@ impl Inkling2Engine {
                 }
                 visit += 1;
             }
+            // Capture FEAG3M01 core_exit_post_l17 taps [17, 29, 41] after each core pass (HIP-graph safe).
+            if self.dspark.as_ref().is_some_and(Inkling2Drafter::is_feag3) && p_idx < 3 {
+                unsafe {
+                    hip_ok(
+                        hipMemcpyAsync(
+                            self.sc.taps[p_idx].as_mut_ptr(),
+                            self.sc.cur.as_ptr(),
+                            bytes_td,
+                            hipMemcpyDeviceToDevice,
+                            s,
+                        ),
+                        "capture feag3 tap",
+                    )?;
+                }
+            }
         }
 
         // 2c. Coda: physical layers core_end..n_phys
@@ -3638,12 +4273,104 @@ impl Inkling2Engine {
                 } else {
                     (self.sc.mlp_in.as_ptr() as *const f32, n_tok)
                 };
-                self.project_q(
-                    &self.weights.output,
-                    h_ptr,
-                    self.sc.logits.as_mut_ptr() as *mut f32,
-                    n_logit_rows,
-                )?;
+                match &self.weights.vocab {
+                    Inkling2VocabWeights::Gguf { output, .. } => {
+                        self.project_q(
+                            output,
+                            h_ptr,
+                            self.sc.logits.as_mut_ptr() as *mut f32,
+                            n_logit_rows,
+                        )?;
+                    }
+                    Inkling2VocabWeights::Fv51(fv) => {
+                        let x_rot0 = self.sc.fv51_x_rot.as_ref().unwrap().as_ptr() as *mut c_void;
+                        let perm = fv.head_perm.as_ptr() as *const u32;
+                        let logits = self.sc.logits.as_mut_ptr() as *mut f32;
+                        let v_u = meta.vocab_unpadded as i32;
+                        let v_p = meta.vocab_padded as i32;
+                        let nr = n_logit_rows as i32;
+                        unsafe {
+                            check_tki(
+                                (self.tki.tki_fv51_r51_2304)(
+                                    h_ptr,
+                                    fv.ptr(fv.head_sg) as *const f32,
+                                    fv.ptr(fv.head_q9) as *const f32,
+                                    x_rot0,
+                                    std::ptr::null(),
+                                    std::ptr::null_mut(),
+                                    nr,
+                                    s as *mut c_void,
+                                ),
+                                "fv51_r51_2304 head",
+                            )?;
+                            check_tki(
+                                (self.tki.tki_fv51_lmhead_t0)(
+                                    fv.ptr(fv.head_t0_w),
+                                    h_ptr,
+                                    perm,
+                                    (fv.head_n4 + fv.head_n3 + fv.head_nt) as i32,
+                                    logits,
+                                    nr,
+                                    fv.head_n0 as i32,
+                                    v_u,
+                                    v_p,
+                                    s as *mut c_void,
+                                ),
+                                "fv51_lmhead_t0",
+                            )?;
+                            check_tki(
+                                (self.tki.tki_fv51_nf4_g128)(
+                                    fv.ptr(fv.head_t1_pay),
+                                    fv.ptr(fv.head_t1_sc),
+                                    x_rot0 as *const c_void,
+                                    logits,
+                                    std::ptr::null(),
+                                    std::ptr::null(),
+                                    perm,
+                                    0,
+                                    nr,
+                                    d as i32,
+                                    fv.head_n4 as i32,
+                                    v_p,
+                                    s as *mut c_void,
+                                ),
+                                "fv51_lmhead_t1",
+                            )?;
+                            check_tki(
+                                (self.tki.tki_fv51_nf3_g128)(
+                                    fv.ptr(fv.head_t2_pay),
+                                    fv.ptr(fv.head_t2_sc),
+                                    x_rot0 as *const c_void,
+                                    perm,
+                                    fv.head_n4 as i32,
+                                    logits,
+                                    nr,
+                                    d as i32,
+                                    fv.head_n3 as i32,
+                                    v_p,
+                                    s as *mut c_void,
+                                ),
+                                "fv51_lmhead_t2",
+                            )?;
+                            check_tki(
+                                (self.tki.tki_fv51_lmhead_t3_trellis)(
+                                    fv.ptr(fv.head_t3_pay),
+                                    fv.ptr(fv.head_t3_al),
+                                    x_rot0 as *const c_void,
+                                    fv.vocab_cb128k.as_ptr(),
+                                    perm,
+                                    (fv.head_n4 + fv.head_n3) as i32,
+                                    logits,
+                                    nr,
+                                    fv.head_nt as i32,
+                                    v_p,
+                                    s as *mut c_void,
+                                ),
+                                "fv51_lmhead_t3",
+                            )?;
+                        }
+                    }
+                }
                 if meta.logit_softcap > 0.0 {
                     unsafe {
                         check_tki(

@@ -11,6 +11,8 @@ use talus_gguf::{GgufFile, GgufModel, GgufValue};
 use talus_hip::DevBuf;
 use talus_kernels::{FfiKernelBackend, FfiPackedWeights};
 
+use crate::inkling2::fv51::{Fv51GlobalWeights, Fv51LayerWeights};
+
 pub const ARCH_NAMES: &[&str] = &["inkling2_loop", "inkling2"];
 
 fn invalid(reason: impl Into<String>) -> CoreError {
@@ -283,6 +285,34 @@ pub struct LoopCtrlWeights {
     pub bf16: bool,
 }
 
+pub struct Inkling2GgufLayerProj {
+    pub wq: DevMatrix,
+    pub wk: DevMatrix,
+    pub wv: DevMatrix,
+    pub wr: DevMatrix,
+    pub wgate: DevMatrix,
+    pub wo: DevMatrix,
+    pub exp_gu: DevMatrix,
+    pub exp_gu_scale: Option<DevBuf>, // [n_experts] f32 (NVFP4)
+    pub exp_gu_scale_host: Vec<f32>,  // [n_experts] host copy for grouped FP16 prefill
+    pub exp_dn: DevMatrix,
+    pub exp_dn_scale: Option<DevBuf>, // [n_experts] f32 (NVFP4)
+    pub exp_dn_scale_host: Vec<f32>,  // [n_experts] host copy for grouped FP16 prefill
+}
+
+pub enum Inkling2LayerProj {
+    Gguf(Box<Inkling2GgufLayerProj>),
+    Fv51(Box<Fv51LayerWeights>),
+}
+
+pub enum Inkling2VocabWeights {
+    Gguf {
+        token_embd: DevMatrix,
+        output: DevMatrix,
+    },
+    Fv51(Fv51GlobalWeights),
+}
+
 pub struct Inkling2Layer {
     pub is_swa: bool,
     // Input norms (local uses attn_norm; global uses q/k/v_inp_norm)
@@ -294,14 +324,7 @@ pub struct Inkling2Layer {
     // Attn-Res queries
     pub attn_res_query: Option<DevBuf>, // None for layer 0; [D] (SWA) or [3, D] (global)
     pub ffn_res_query: DevBuf,          // [D]
-    // Attention projections (Q8_0 / quantized)
-    pub wq: DevMatrix,
-    pub wk: DevMatrix,
-    pub wv: DevMatrix,
-    pub wr: DevMatrix,
-    pub wgate: DevMatrix,
-    pub wo: DevMatrix,
-    pub sink_proj: DevBuf, // [n_head, D] bf16
+    pub sink_proj: DevBuf,              // [n_head, D] bf16
     // QK/Rel clip scales & RelPos bias table [rel_extent, d_rel] f32
     pub q_clip_scale: DevBuf,
     pub q_clip_per_head: bool,
@@ -319,29 +342,39 @@ pub struct Inkling2Layer {
     // Core loop controllers (layers core_start..core_end only): [attn, k, v, mlp]
     pub loop_msg_query: Option<DevBuf>, // [4, D] f32
     pub controllers: Option<[LoopCtrlWeights; 4]>,
-    // MoE router + experts
+    // MoE router
     pub router_w: DevBuf, // [n_experts, D] f32
     pub router_b: DevBuf, // [n_experts] f32
-    pub exp_gu: DevMatrix,
-    pub exp_gu_scale: Option<DevBuf>, // [n_experts] f32 (NVFP4)
-    pub exp_gu_scale_host: Vec<f32>,  // [n_experts] host copy for grouped FP16 prefill
-    pub exp_dn: DevMatrix,
-    pub exp_dn_scale: Option<DevBuf>, // [n_experts] f32 (NVFP4)
-    pub exp_dn_scale_host: Vec<f32>,  // [n_experts] host copy for grouped FP16 prefill
+    // Quantized linear & MoE expert weights (GGUF or FV51MAC1)
+    pub proj: Inkling2LayerProj,
 }
 
 pub struct Inkling2Weights {
     pub meta: Inkling2Meta,
-    pub token_embd: DevMatrix,
+    pub vocab: Inkling2VocabWeights,
     pub token_embd_norm: DevBuf,
     pub output_norm: DevBuf,
     pub output_res_query: DevBuf,
-    pub output: DevMatrix,
     pub layers: Vec<Inkling2Layer>,
     pub total_bytes: usize,
 }
 
-fn upload_bytes(bytes: &[u8]) -> Result<DevBuf> {
+impl Inkling2Weights {
+    #[inline]
+    pub fn is_fv51(&self) -> bool {
+        matches!(self.vocab, Inkling2VocabWeights::Fv51(_))
+    }
+
+    #[inline]
+    pub fn fv51(&self) -> Option<&Fv51GlobalWeights> {
+        match &self.vocab {
+            Inkling2VocabWeights::Fv51(g) => Some(g),
+            Inkling2VocabWeights::Gguf { .. } => None,
+        }
+    }
+}
+
+pub(crate) fn upload_bytes(bytes: &[u8]) -> Result<DevBuf> {
     let buf = DevBuf::alloc(bytes.len())?;
     let err = unsafe {
         hip_sys::hipMemcpy(
@@ -487,6 +520,9 @@ fn upload_bf16(gm: &GgufModel, name: &str) -> Result<DevBuf> {
 
 impl Inkling2Weights {
     pub fn load(path: &Path, backend: &FfiKernelBackend) -> Result<Self> {
+        if crate::inkling2::fv51::is_fv51_weights(path) {
+            return crate::inkling2::fv51::load_fv51_weights(path);
+        }
         let gm = GgufModel::open(path)?;
         let meta = Inkling2Meta::from_gguf(gm.meta_shard())?;
         let pack_b = q8_packed_enabled().then_some(backend);
@@ -644,12 +680,6 @@ impl Inkling2Weights {
                 ffn_norm,
                 attn_res_query,
                 ffn_res_query,
-                wq,
-                wk,
-                wv,
-                wr,
-                wgate,
-                wo,
                 sink_proj,
                 q_clip_scale,
                 q_clip_per_head,
@@ -666,12 +696,20 @@ impl Inkling2Weights {
                 controllers,
                 router_w,
                 router_b,
-                exp_gu,
-                exp_gu_scale,
-                exp_gu_scale_host,
-                exp_dn,
-                exp_dn_scale,
-                exp_dn_scale_host,
+                proj: Inkling2LayerProj::Gguf(Box::new(Inkling2GgufLayerProj {
+                    wq,
+                    wk,
+                    wv,
+                    wr,
+                    wgate,
+                    wo,
+                    exp_gu,
+                    exp_gu_scale,
+                    exp_gu_scale_host,
+                    exp_dn,
+                    exp_dn_scale,
+                    exp_dn_scale_host,
+                })),
             });
         }
 
@@ -680,11 +718,10 @@ impl Inkling2Weights {
         }
         Ok(Self {
             meta,
-            token_embd,
+            vocab: Inkling2VocabWeights::Gguf { token_embd, output },
             token_embd_norm,
             output_norm,
             output_res_query,
-            output,
             layers,
             total_bytes,
         })

@@ -574,43 +574,94 @@ impl Tokenizer {
     }
 
     /// Load a [`Tokenizer`] from an extracted tokenizer directory (`vocab.json`, `merges.txt`,
-    /// `token_type.json` / `special_tokens.json` / `tokenizer.json` / `tokenizer_config.json`).
+    /// `token_type.json` / `special_tokens.json` / `tokenizer.json` / `tokenizer_config.json`)
+    /// or a stock Hugging Face directory containing `tokenizer.json` (+ optional `chat_template.jinja`
+    /// and `config.json`).
     pub fn from_dir(dir: impl AsRef<Path>) -> Result<Self, TokenizerError> {
         let dir = dir.as_ref();
         let vocab_path = dir.join("vocab.json");
-        if !vocab_path.exists() {
+        let tok_json_path = dir.join("tokenizer.json");
+        let tokens: Vec<String> = if vocab_path.exists() {
+            let vocab_val: serde_json::Value = serde_json::from_reader(File::open(&vocab_path)?)?;
+            match vocab_val {
+                serde_json::Value::Array(arr) => arr
+                    .into_iter()
+                    .map(|v| v.as_str().unwrap_or_default().to_string())
+                    .collect(),
+                serde_json::Value::Object(map) => {
+                    let mut pairs: Vec<(usize, String)> = Vec::with_capacity(map.len());
+                    for (tok, id_val) in map {
+                        let id = id_val.as_u64().ok_or_else(|| {
+                            TokenizerError::MissingMetadata(
+                                "vocab.json token id must be u64".into(),
+                            )
+                        })? as usize;
+                        pairs.push((id, tok));
+                    }
+                    pairs.sort_by_key(|(id, _)| *id);
+                    let max_id = pairs.last().map(|(id, _)| *id + 1).unwrap_or(0);
+                    let mut vec = vec![String::new(); max_id];
+                    for (id, tok) in pairs {
+                        vec[id] = tok;
+                    }
+                    vec
+                }
+                _ => {
+                    return Err(TokenizerError::MissingMetadata(
+                        "vocab.json must be object or array".into(),
+                    ));
+                }
+            }
+        } else if tok_json_path.exists() {
+            let root: serde_json::Value = serde_json::from_reader(File::open(&tok_json_path)?)?;
+            let vocab_map = root
+                .get("model")
+                .and_then(|m| m.get("vocab"))
+                .and_then(|v| v.as_object())
+                .ok_or_else(|| {
+                    TokenizerError::MissingMetadata(format!(
+                        "tokenizer.json in {} missing model.vocab object",
+                        dir.display()
+                    ))
+                })?;
+            let mut max_id = 0usize;
+            for id_val in vocab_map.values() {
+                if let Some(id) = id_val.as_u64() {
+                    max_id = max_id.max(id as usize + 1);
+                }
+            }
+            if let Some(added) = root.get("added_tokens").and_then(|v| v.as_array()) {
+                for item in added {
+                    if let Some(id) = item.get("id").and_then(|v| v.as_u64()) {
+                        max_id = max_id.max(id as usize + 1);
+                    }
+                }
+            }
+            let mut vec = vec![String::new(); max_id];
+            for (tok, id_val) in vocab_map {
+                let id = id_val.as_u64().ok_or_else(|| {
+                    TokenizerError::MissingMetadata(
+                        "tokenizer.json model.vocab id must be u64".into(),
+                    )
+                })? as usize;
+                vec[id] = tok.clone();
+            }
+            if let Some(added) = root.get("added_tokens").and_then(|v| v.as_array()) {
+                for item in added {
+                    if let (Some(id), Some(content)) = (
+                        item.get("id").and_then(|v| v.as_u64()),
+                        item.get("content").and_then(|v| v.as_str()),
+                    ) {
+                        vec[id as usize] = content.to_string();
+                    }
+                }
+            }
+            vec
+        } else {
             return Err(TokenizerError::MissingMetadata(format!(
-                "vocab.json not found in {}",
+                "vocab.json and tokenizer.json not found in {}",
                 dir.display()
             )));
-        }
-        let vocab_val: serde_json::Value = serde_json::from_reader(File::open(&vocab_path)?)?;
-        let tokens: Vec<String> = match vocab_val {
-            serde_json::Value::Array(arr) => arr
-                .into_iter()
-                .map(|v| v.as_str().unwrap_or_default().to_string())
-                .collect(),
-            serde_json::Value::Object(map) => {
-                let mut pairs: Vec<(usize, String)> = Vec::with_capacity(map.len());
-                for (tok, id_val) in map {
-                    let id = id_val.as_u64().ok_or_else(|| {
-                        TokenizerError::MissingMetadata("vocab.json token id must be u64".into())
-                    })? as usize;
-                    pairs.push((id, tok));
-                }
-                pairs.sort_by_key(|(id, _)| *id);
-                let max_id = pairs.last().map(|(id, _)| *id + 1).unwrap_or(0);
-                let mut vec = vec![String::new(); max_id];
-                for (id, tok) in pairs {
-                    vec[id] = tok;
-                }
-                vec
-            }
-            _ => {
-                return Err(TokenizerError::MissingMetadata(
-                    "vocab.json must be object or array".into(),
-                ));
-            }
         };
 
         let merges_path = dir.join("merges.txt");
@@ -639,6 +690,7 @@ impl Tokenizer {
             "tokenizer.json",
             "tokenizer_config.json",
             "special_tokens.json",
+            "config.json",
         ] {
             let p = dir.join(cfg_name);
             if p.exists() {
@@ -650,8 +702,7 @@ impl Tokenizer {
                     // A stock HF `tokenizer.json` describes its pre-tokenizer as an object,
                     // which the sidecar-only `pre` string never conveys. Gemma's
                     // Split-on-space with MergedWithPrevious maps onto the house `gemma`
-                    // pattern; without this the loader silently keeps the qwen35 default and
-                    // strand-splits every space, re-tokenizing the world out of distribution.
+                    // pattern; Inkling-2 / Neutrino-2 (`o200k_base`) uses Sequence([Split(Regex(INKLING2_PATTERN)), ByteLevel]).
                     if let Some(pt) = cfg.get("pre_tokenizer") {
                         let split = pt.get("type").and_then(|v| v.as_str()) == Some("Split");
                         let space = pt
@@ -663,6 +714,22 @@ impl Tokenizer {
                             == Some("MergedWithPrevious");
                         if split && space && merged {
                             pre = "gemma".to_string();
+                        } else if pt.get("type").and_then(|v| v.as_str()) == Some("Sequence") {
+                            if let Some(subs) = pt.get("pretokenizers").and_then(|v| v.as_array()) {
+                                for sub in subs {
+                                    if sub.get("type").and_then(|v| v.as_str()) == Some("Split") {
+                                        if let Some(rx) = sub
+                                            .get("pattern")
+                                            .and_then(|p| p.get("Regex"))
+                                            .and_then(|v| v.as_str())
+                                        {
+                                            if rx == INKLING2_PATTERN {
+                                                pre = "inkling2".to_string();
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                     // HF's stock `tokenizer.json` carries merges as an array of
@@ -753,6 +820,7 @@ impl Tokenizer {
                             // kept by decode, so rendering splices real ids and the output
                             // splitter still sees the markers as text.
                             let mut tt = vec![1i32; tokens.len()];
+                            let special_tt = if pre == "inkling2" { 3 } else { 4 };
                             for info in added {
                                 let Some(idx) = info.get("id").and_then(|v| v.as_u64()) else {
                                     continue;
@@ -761,7 +829,7 @@ impl Tokenizer {
                                 if idx < tt.len()
                                     && info.get("special").and_then(|v| v.as_bool()) == Some(true)
                                 {
-                                    tt[idx] = 4;
+                                    tt[idx] = special_tt;
                                 }
                             }
                             token_type = Some(tt);
@@ -2023,5 +2091,37 @@ mod live_dir_discriminator {
         );
         // and the sentencepiece space must detokenize back to U+0020, not U+2581
         assert_eq!(tok.decode(&ids, false), "Explain systemd timers briefly.");
+    }
+
+    #[test]
+    fn real_neutrino2_dir_loads_tokenizer_and_template() {
+        let dir = "/home/jlo/hf/FermionResearch/Neutrino-2";
+        if !std::path::Path::new(dir).exists() {
+            return;
+        }
+        let tok = Tokenizer::from_dir(dir).expect("load Neutrino-2 tokenizer.json dir");
+        assert_eq!(tok.tokens.len(), 200_058);
+        assert_eq!(tok.special_ids.get("eos").copied().flatten(), Some(200_006));
+        assert!(tok.chat_template.is_some());
+        let text = "<|message_user|><|content_text|>Hello, world! 2 + 2 = 4<|end_message|>";
+        let ids = tok.encode(text, true);
+        assert_eq!(ids[0], 200_000); // <|message_user|>
+        assert_eq!(ids[1], 200_004); // <|content_text|>
+        assert_eq!(*ids.last().unwrap(), 200_010); // <|end_message|>
+        assert_eq!(tok.decode(&ids, false), text);
+        assert_eq!(tok.decode(&ids, true), "Hello, world! 2 + 2 = 4");
+        // Verify chat_template.jinja compiles cleanly via ChatTemplate.
+        let tpl = crate::ChatTemplate::from_str(tok.chat_template.as_deref().unwrap())
+            .expect("compile Neutrino-2 chat_template.jinja");
+        let rendered = tpl
+            .render(
+                &[serde_json::json!({"role": "user", "content": "Hi"})],
+                None,
+                true,
+                None,
+            )
+            .expect("render Neutrino-2 template");
+        assert!(rendered.contains("Neutrino-2"));
+        assert!(rendered.contains("<|message_user|><|content_text|>Hi<|end_message|>"));
     }
 }

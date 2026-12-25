@@ -24,6 +24,9 @@ impl GrammarCtx {
         let t0 = Instant::now();
         let tok = if model.is_dir() {
             talus_text::Tokenizer::from_dir(model)
+        } else if model.extension().and_then(|s| s.to_str()) == Some("weights") {
+            let dir = model.parent().unwrap_or(model);
+            talus_text::Tokenizer::from_dir(dir)
         } else {
             talus_text::Tokenizer::from_gguf(model)
         }

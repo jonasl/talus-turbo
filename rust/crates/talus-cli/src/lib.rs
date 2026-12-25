@@ -4117,7 +4117,7 @@ where
         if talus_model::nemochonk::is_nemochonk_gguf(mp) {
             return nemochonk_serve::run(&argv);
         }
-        if talus_model::inkling2::is_inkling2_gguf(mp) {
+        if talus_model::inkling2::is_inkling2_model(mp) {
             return talus_model::inkling2::serve::run(&argv, parse_ids_arg);
         }
     }

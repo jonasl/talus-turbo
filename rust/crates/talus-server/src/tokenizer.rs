@@ -36,6 +36,7 @@ const STRUCTURAL_TAGS: &[&str] = &[
     "[TOOL_CALLS]",
     "[ARGS]",
     "[CALL_ID]",
+    "<|content_thinking|>",
 ];
 
 pub const ID_ENDOFTEXT: u32 = 248044;

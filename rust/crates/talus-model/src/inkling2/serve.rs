@@ -24,7 +24,9 @@ use talus_state::session_file::{format_restored_line, format_saved_line};
 use talus_text::json_grammar::Matcher;
 
 use crate::grammar::{self, GrammarCtx};
-use crate::inkling2::engine::{Inkling2Engine, Inkling2Options, MAX_BATCH_SLOTS};
+use crate::inkling2::engine::{
+    Inkling2Engine, Inkling2Options, MAX_BATCH_SLOTS, MAX_VERIFY_TOKENS,
+};
 use crate::inkling2::ffi::{TKI_KV_F16, TKI_KV_INT8};
 use crate::inkling2::vision::Inkling2Vision;
 
@@ -173,12 +175,13 @@ fn parse_args(argv: &[String]) -> Result<Inkling2Cli, String> {
                     .parse()
                     .map_err(|_| format!("talus-inkling2: invalid {a}: {v}"))?;
             }
-            "--dspark" | "--dspark-gguf" => {
+            "--dspark" | "--dspark-gguf" | "--draft" | "--drafter-weights" => {
                 dspark = Some(PathBuf::from(next(&mut i, a)?));
             }
             "--dflash" | "--dflash-gguf" => {
                 let p = PathBuf::from(next(&mut i, a)?);
-                if crate::dspark::is_dspark_gguf(&p) {
+                if crate::dspark::is_dspark_gguf(&p) || crate::inkling2::feag3::is_feag3_weights(&p)
+                {
                     dspark = Some(p);
                 }
             }
@@ -919,7 +922,7 @@ impl BatchedEngineBackend for Inkling2Backend {
                     .saturating_sub(a.generated.len())
                     .saturating_sub(1);
                 let ctx_room = self.eng.opts.max_ctx.saturating_sub(pos0 + 1);
-                let max_d = room.min(ctx_room).min(MAX_BATCH_SLOTS - 1);
+                let max_d = room.min(ctx_room).min(MAX_VERIFY_TOKENS - 1);
                 let greedy_ok = a.samp.is_greedy() && a.matcher.is_none();
                 let cm = if greedy_ok && max_d >= 2 {
                     a.copy_proposer.as_ref().and_then(|cp| {
@@ -935,7 +938,7 @@ impl BatchedEngineBackend for Inkling2Backend {
                 } else {
                     None
                 };
-                (max_d, greedy_ok, cm)
+                (max_d.min(MAX_BATCH_SLOTS - 1), greedy_ok, cm)
             };
             let used_copy = maybe_copy.is_some() && drafts.len() >= 2;
             if !used_copy && greedy_ok && max_d >= 1 && self.eng.dspark.is_some() {
@@ -982,6 +985,8 @@ impl BatchedEngineBackend for Inkling2Backend {
                         if let (Some(cp), Some(cm)) = (a.copy_proposer.as_mut(), maybe_copy) {
                             cp.observe(&cm, drafts.len(), accepted, true);
                         }
+                    } else if let Some(ref dr) = self.eng.dspark {
+                        dr.record_outcome(s, accepted, drafts.len());
                     }
                     // O(1) on-GPU ShortConv-4 trace rollback + DSpark tap commit (zero re-prefill!).
                     let _ = self.eng.commit_verify(s, pos0, accepted + 1, window.len());
@@ -1306,6 +1311,9 @@ pub fn run(argv: &[String], parse_ids: fn(&str) -> std::result::Result<Vec<i32>,
                 } else {
                     break;
                 }
+            }
+            if let Some(ref dr) = eng.dspark {
+                dr.record_outcome(0, accepted, drafts.len());
             }
             let _ = eng.commit_verify(0, pos0, accepted + 1, window.len());
             if stopped {

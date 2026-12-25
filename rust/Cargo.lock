@@ -775,6 +775,7 @@ name = "talus-model"
 version = "0.1.9"
 dependencies = [
  "hip-sys",
+ "serde_json",
  "talus-cluster",
  "talus-core-api",
  "talus-gguf",

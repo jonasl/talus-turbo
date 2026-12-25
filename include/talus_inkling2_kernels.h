@@ -429,6 +429,202 @@ int tki_vit_bf16_gemm_bias(void* blas_handle, const uint16_t* w_bf16, const floa
                            void* scratch_w_f16, void* scratch_x_f16,
                            int M, int K, int N, void* stream);
 
+/* ---- 11. Neutrino-2 (FV51MAC1) native compressed weight kernels ----
+ *
+ * Format semantics & kernel math adapted from incoai/splash (Apache-2.0) for Fermion Research's
+ * Neutrino-2 (`FV51MAC1` / `fermion_v51_mac_v1`) on Inkling-2-Mini (`inkling2_loop`).
+ * All entry points are HIP-graph capturable (device pointers + stream only). */
+
+int tki_fv51_embed(const uint8_t* tier_of_tok, const uint32_t* row_of_tok,
+                   const uint8_t* q4_q, const void* q4_sc,
+                   const uint8_t* q3_q, const void* q3_sc,
+                   const uint8_t* tail_p, const void* tail_al,
+                   const float* t0_w,
+                   const float* embed_sg, const float* embed_q9,
+                   const int8_t* vocab_lut_i8,
+                   const int32_t* tokens, float* out,
+                   int rows, int vocab_size, int tail_r, void* stream);
+
+int tki_fv51_r51_2304(const float* x, const float* signs, const float* q9,
+                      void* x_rot_f16,
+                      const void* eora_b_f16, float* eora_t,
+                      int rows, void* stream);
+
+int tki_fv51_r51_3072(const float* x, const float* signs, const float* q3,
+                      void* x_rot_f16,
+                      const void* eora_b_f16, float* eora_t,
+                      int rows, void* stream);
+
+int tki_fv51_nf4_g128(const void* pay, const void* sc_f16,
+                      const void* x_rot_f16, float* out,
+                      const void* eora_a_f16, const float* eora_t,
+                      const uint32_t* perm, int perm_offset,
+                      int rows, int in_cols, int out_cols, int out_stride,
+                      void* stream);
+
+int tki_fv51_nf5_g64(const void* pay, const void* sc_f16,
+                     const void* x_rot_f16, float* out,
+                     int rows, int in_cols, int out_cols, int out_stride,
+                     void* stream);
+
+int tki_fv51_nf3_g128(const void* pay, const void* sc_f16,
+                      const void* x_rot_f16,
+                      const uint32_t* perm, int perm_offset,
+                      float* out,
+                      int rows, int in_cols, int out_cols, int out_stride,
+                      void* stream);
+
+int tki_fv51_lmhead_t0(const void* t0_w_f16, const float* x_unrot,
+                       const uint32_t* perm, int perm_offset,
+                       float* logits,
+                       int rows, int tier_rows, int vocab_unpadded, int vocab_padded,
+                       void* stream);
+
+int tki_fv51_lmhead_t3_trellis(const void* pay, const void* al_f16,
+                               const void* x_rot_f16, const void* vocab_cb128k_f16,
+                               const uint32_t* perm, int perm_offset,
+                               float* logits,
+                               int rows, int tier_rows, int vocab_padded,
+                               void* stream);
+
+int tki_fv51_moe_gu(const void* gu_pay, const void* gu_al_f16, const void* meta_u4,
+                    const int32_t* route_ids,
+                    const void* x_rot_f16, const void* exp_cb128k_f16,
+                    float* gu_out,
+                    int n_tok, int top_k, void* stream);
+
+int tki_fv51_moe_situ_r51(const float* gu_in, const float* dn_signs, const float* dn_q9,
+                          void* dn_rot_f16,
+                          int n_routes, float beta, float lb, void* stream);
+
+int tki_fv51_moe_dn(const void* dn_pay, const void* dn_al_f16, const void* meta_u4,
+                    const int32_t* route_ids,
+                    const void* dn_rot_f16, const void* exp_cb128k_f16,
+                    float* dn_out,
+                    int n_routes, void* stream);
+
+/* Stage-2 fused & expert-grouped FV51 kernels */
+int tki_fv51_r51_qkv_2304(const float* x0, const float* x1, const float* x2,
+                          const float* signs, const float* q9,
+                          void* x_rot_f16,
+                          const void* eora_b_f16, float* eora_t,
+                          const uint16_t* sink_w_bf16, float* sinks_out,
+                          int rows, int rot_mask, void* stream);
+
+int tki_fv51_attn_qkv_nf4(const void* q_pay, const void* q_sc,
+                          const void* og_pay, const void* og_sc,
+                          const void* rel_pay, const void* rel_sc,
+                          const void* k_pay, const void* k_sc,
+                          const void* v_pay, const void* v_sc,
+                          const void* q_eora_a, const float* q_eora_t,
+                          const void* x_rot_f16,
+                          float* q_out, float* og_out, float* rel_out,
+                          float* k_out, float* v_out,
+                          int rows, int include_kv, int k_slot, int v_slot,
+                          void* stream);
+
+int tki_fv51_attn_kv_nf5(const void* k_pay, const void* k_sc,
+                         const void* v_pay, const void* v_sc,
+                         const void* x_rot_f16,
+                         float* k_out, float* v_out,
+                         int rows, int do_k, int do_v, int k_slot, int v_slot,
+                         void* stream);
+
+int tki_fv51_moe_r51_router(const float* x, const float* signs, const float* q9,
+                            void* x_rot_f16,
+                            const void* router_w_f16, float* router_logits,
+                            int rows, void* stream);
+
+int tki_fv51_moe_gu_grouped(const void* gu_pay, const void* gu_al_f16, const void* meta_u4,
+                            const int32_t* exp_offsets, const int32_t* exp_tok_idx,
+                            const void* x_rot_f16, const void* exp_cb128k_f16,
+                            float* gu_out,
+                            int n_experts, void* stream);
+
+int tki_fv51_moe_dn_grouped(const void* dn_pay, const void* dn_al_f16, const void* meta_u4,
+                            const int32_t* exp_offsets, const int32_t* exp_tok_idx,
+                            const float* exp_weights,
+                            const void* dn_rot_f16, const void* exp_cb128k_f16,
+                            float* moe_out,
+                            int n_experts, void* stream);
+
+/* Fused single-token MoE down + weighted atomicAdd combine into zeroed moe_out. */
+int tki_fv51_moe_dn_combine(const void* dn_pay, const void* dn_al_f16, const void* meta_u4,
+                            const int32_t* route_ids, const float* route_w,
+                            const void* dn_rot_f16, const void* exp_cb128k_f16,
+                            float* moe_out,
+                            int top_k, void* stream);
+
+/* RDNA 3.5 FP16 WMMA prefill GEMMs for NF4-g128 / NF5-g64 + Streaming BK=64 LDS Trellis->WMMA MoE. */
+int tki_fv51_nf4_gemm_f16(void* blas_handle, const void* pay, const void* sc_f16,
+                          const void* x_rot_f16, float* out_f32,
+                          const void* eora_a_f16, const float* eora_t,
+                          void* scratch_w_f16,
+                          int n_tok, int in_cols, int out_cols, void* stream);
+
+int tki_fv51_nf5_gemm_f16(void* blas_handle, const void* pay, const void* sc_f16,
+                          const void* x_rot_f16, float* out_f32,
+                          void* scratch_w_f16,
+                          int n_tok, int in_cols, int out_cols, void* stream);
+
+int tki_fv51_moe_gu_wmma(const void* gu_pay, const void* gu_al_f16, const void* meta_u4,
+                         const int32_t* exp_offsets, const int32_t* exp_tok_idx,
+                         const void* x_rot_f16, const void* exp_cb128k_f16,
+                         float* gu_out,
+                         int n_experts, void* stream);
+
+int tki_fv51_moe_dn_wmma(const void* dn_pay, const void* dn_al_f16, const void* meta_u4,
+                         const int32_t* exp_offsets, const int32_t* exp_tok_idx,
+                         const float* exp_weights,
+                         const void* dn_rot_f16, const void* exp_cb128k_f16,
+                         float* moe_out,
+                         int n_experts, void* stream);
+
+int tki_fv51_lmhead_t3_mask(const uint32_t* perm, int perm_offset,
+                            float* logits,
+                            int rows, int tier_rows, int vocab_padded,
+                            void* stream);
+
+/* ---- 12. Neutrino-2 native FEAG3M01 (Eagle-3 v2 NF4) drafter helpers ---- */
+
+int tki_f32_to_f16(const float* src, void* dst_f16, int n, void* stream);
+
+/* Fuse 4 target taps [n_tok, D] via per-tap RMSNorm + direct per-channel fuse_ch_weight[4,4,D]:
+ *   cf_out[0..2] = rms_norm(sum_k fuse_ch[l,k] * rms(tap_k, tap_norm_k), dflare_norm_l)  (3 layers)
+ *   in_feat_out  = rms_norm(sum_k fuse_ch[3,k] * rms(tap_k, tap_norm_k), input_dflare_norm) (last row only if last_only!=0) */
+int tki_feag_fuse_taps(const float* tap0, const float* tap1,
+                       const float* tap2, const float* tap3,
+                       const float* tap_norm0, const float* tap_norm1,
+                       const float* tap_norm2, const float* tap_norm3,
+                       const float* fuse_ch_weight,
+                       const float* dflare_norm0, const float* dflare_norm1,
+                       const float* dflare_norm2, const float* input_dflare_norm,
+                       float* cf0_out, float* cf1_out, float* cf2_out,
+                       float* in_feat_last_out,
+                       int n_tok, int D, float rms_eps, void* stream);
+
+/* Autoregressive step input:
+ *   If rec_norm == NULL (step 0): out = emb + gate * feat + step_bias
+ *   If rec_norm != NULL (step>0): out = emb + gate * rms_norm(feat, rec_norm, rms_eps) + step_bias */
+int tki_feag_step_input(const float* emb, const float* feat,
+                        const float* rec_norm, const float* gate,
+                        const float* step_bias, float* out,
+                        int D, float rms_eps, void* stream);
+
+/* Causal single-token GQA attention over FP16 ring ctx_k/v [ctx_cap, n_kv, head_dim]
+ * (up to *apos_dev tokens, sliding window ctx_cap) + F32 draft_k/v [n_draft, n_kv, head_dim]. */
+int tki_feag_attn_step(const float* q, const void* ctx_k_f16, const void* ctx_v_f16,
+                       const float* draft_k, const float* draft_v,
+                       const int32_t* apos_dev, int n_draft, int ctx_cap,
+                       int n_head, int n_kv, int head_dim,
+                       float* out, void* stream);
+
+/* Softcap(cap) + parallel argmax + softmax top-1 probability over n_vocab shortlist logits.
+ * Writes vocab_ids[best_idx] to *out_tok and top-1 prob to *out_conf. */
+int tki_feag_shortlist_top1(const float* logits, const int32_t* vocab_ids,
+                            int n_vocab, float softcap,
+                            int32_t* out_tok, float* out_conf, void* stream);
+
 #ifdef __cplusplus
 }
 #endif

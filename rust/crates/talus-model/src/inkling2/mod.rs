@@ -18,13 +18,19 @@
 //! primitives and links thin `libtalus_kernels_inkling2.so` (`tki_*`) for Inkling-2-specific ops.
 
 pub mod engine;
+pub mod feag3;
 pub mod ffi;
+pub mod fv51;
 pub mod serve;
 pub mod vision;
 pub mod weights;
 
-pub use engine::{Inkling2Engine, Inkling2Options, MAX_BATCH_SLOTS};
+pub use engine::{
+    Inkling2Drafter, Inkling2Engine, Inkling2Options, MAX_BATCH_SLOTS, MAX_VERIFY_TOKENS,
+};
+pub use feag3::{is_feag3_weights, Feag3Runtime};
 pub use ffi::{Tki, KERNELS_LIB_INKLING2, TKI_ABI_VERSION};
+pub use fv51::is_fv51_weights;
 pub use vision::{Inkling2Vision, Inkling2VisionMeta, Inkling2VisionPic};
 pub use weights::{Inkling2Layer, Inkling2Meta, Inkling2Weights, ARCH_NAMES};
 
@@ -39,4 +45,9 @@ pub fn is_inkling2_gguf(path: &Path) -> bool {
             .is_some_and(|a| ARCH_NAMES.contains(&a)),
         Err(_) => false,
     }
+}
+
+/// Returns `true` if `path` is an Inkling-2-Mini GGUF or a Neutrino-2 `FV51MAC1` weights file/dir.
+pub fn is_inkling2_model(path: &Path) -> bool {
+    is_fv51_weights(path) || is_inkling2_gguf(path)
 }
