@@ -545,6 +545,18 @@ pub struct Tki {
     ) -> c_int,
     pub tki_dspark_swiglu:
         unsafe extern "C" fn(*const f32, *const f32, *mut f32, c_int, *mut c_void) -> c_int,
+    pub tki_dspark_build_screen_i4:
+        unsafe extern "C" fn(*const c_void, *mut u8, *mut f32, c_int, c_int, *mut c_void) -> c_int,
+    pub tki_dspark_screen_i4: unsafe extern "C" fn(
+        *const u8,
+        *const f32,
+        *const f32,
+        *mut f32,
+        c_int,
+        c_int,
+        c_int,
+        *mut c_void,
+    ) -> c_int,
     pub tki_dspark_top_cand: unsafe extern "C" fn(
         *const f32,
         c_int,
@@ -811,6 +823,8 @@ impl Tki {
                 tki_dspark_fill_mask: dlsym_fn(lib, "tki_dspark_fill_mask")?,
                 tki_dspark_block_attn: dlsym_fn(lib, "tki_dspark_block_attn")?,
                 tki_dspark_swiglu: dlsym_fn(lib, "tki_dspark_swiglu")?,
+                tki_dspark_build_screen_i4: dlsym_fn(lib, "tki_dspark_build_screen_i4")?,
+                tki_dspark_screen_i4: dlsym_fn(lib, "tki_dspark_screen_i4")?,
                 tki_dspark_top_cand: dlsym_fn(lib, "tki_dspark_top_cand")?,
                 tki_dspark_markov_prep: dlsym_fn(lib, "tki_dspark_markov_prep")?,
                 tki_dspark_bf16_matvec_bias: dlsym_fn(lib, "tki_dspark_bf16_matvec_bias")?,

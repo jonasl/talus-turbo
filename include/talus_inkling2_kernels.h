@@ -363,6 +363,15 @@ int tki_dspark_block_attn(const float* q, const float* kd, const float* vd,
 /* Standard SwiGLU: out[i] = silu(gate[i]) * up[i]. */
 int tki_dspark_swiglu(const float* gate, const float* up, float* out, int n, void* stream);
 
+/* Build compact symmetric per-row INT4 screening plane [vocab, hidden/2] + scales [vocab] from Q8_0 lm_head. */
+int tki_dspark_build_screen_i4(const void* w_q8_0, uint8_t* out_i4, float* out_scales,
+                               int vocab, int hidden, void* stream);
+
+/* Fast 7-slot INT4 screening GEMM: base_logits[n_dr, vocab] = h[n_dr, hidden] @ W_i4[vocab, hidden]^T. */
+int tki_dspark_screen_i4(const uint8_t* w_i4, const float* w_scales,
+                         const float* h_f32, float* base_logits,
+                         int vocab, int hidden, int n_dr, void* stream);
+
 /* Two-stage parallel Top-K candidate extraction from base_logits[n_slots, ld] (vocab <= ld).
  * tmp_ids/tmp_vals must hold [n_slots, 2048] elements; cand_ids/cand_base hold [n_slots, k_cand]. */
 int tki_dspark_top_cand(const float* base_logits, int vocab, int ld,

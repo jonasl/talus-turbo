@@ -283,6 +283,148 @@ __global__ void __launch_bounds__(256) k_dspark_swiglu(
     }
 }
 
+// Build compact per-row symmetric INT4 screening plane [vocab, hidden/2] + F32 scales [vocab] from Q8_0 lm_head.
+// Grid: (vocab), Block: 256 (1 block per vocab row -> runs in ~8 ms once at startup!)
+__global__ void __launch_bounds__(256) k_dspark_build_screen_i4(
+    const uint8_t* __restrict__ w_q8_0,
+    uint8_t* __restrict__ out_i4,
+    float* __restrict__ out_scales,
+    int vocab, int hidden) {
+    const int row = blockIdx.x;
+    if (row >= vocab) return;
+    const int tid = threadIdx.x;
+    const int n_blk = hidden >> 5;
+    const uint8_t* row_p = w_q8_0 + static_cast<size_t>(row) * static_cast<size_t>(n_blk) * 34u;
+
+    float amax = 0.0f;
+    for (int b = tid; b < n_blk; b += 256) {
+        const uint8_t* bp = row_p + static_cast<size_t>(b) * 34u;
+        uint16_t d_bits;
+        memcpy(&d_bits, bp, 2);
+        const float d = fabsf(__half2float(*reinterpret_cast<const __half*>(&d_bits)));
+        const int8_t* qs = reinterpret_cast<const int8_t*>(bp + 2);
+        int32_t m_q = 0;
+#pragma unroll
+        for (int j = 0; j < 32; ++j) {
+            int32_t v = static_cast<int32_t>(qs[j]);
+            v = (v < 0) ? -v : v;
+            if (v > m_q) m_q = v;
+        }
+        amax = fmaxf(amax, static_cast<float>(m_q) * d);
+    }
+    // Block max reduction
+    __shared__ float s_mx[8];
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+#pragma unroll
+    for (int off = 16; off >= 1; off >>= 1) {
+        amax = fmaxf(amax, __shfl_xor(amax, off, 32));
+    }
+    if (lane == 0) s_mx[warp] = amax;
+    __syncthreads();
+    if (warp == 0) {
+        float v = (lane < 8) ? s_mx[lane] : 0.0f;
+#pragma unroll
+        for (int off = 4; off >= 1; off >>= 1) v = fmaxf(v, __shfl_xor(v, off, 32));
+        if (lane == 0) s_mx[0] = v;
+    }
+    __syncthreads();
+
+    const float row_amax = s_mx[0];
+    const float sc = row_amax * (1.0f / 7.0f);
+    const float inv = (row_amax > 0.0f) ? (7.0f / row_amax) : 0.0f;
+    if (tid == 0) out_scales[row] = sc;
+
+    uint8_t* dst = out_i4 + static_cast<size_t>(row) * (hidden >> 1);
+    for (int b = tid; b < n_blk; b += 256) {
+        const uint8_t* bp = row_p + static_cast<size_t>(b) * 34u;
+        uint16_t d_bits;
+        memcpy(&d_bits, bp, 2);
+        const float d = __half2float(*reinterpret_cast<const __half*>(&d_bits)) * inv;
+        const int8_t* qs = reinterpret_cast<const int8_t*>(bp + 2);
+        uint8_t* out_b = dst + b * 16;
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            int q0 = max(-7, min(7, __float2int_rn(static_cast<float>(qs[2 * j + 0]) * d)));
+            int q1 = max(-7, min(7, __float2int_rn(static_cast<float>(qs[2 * j + 1]) * d)));
+            out_b[j] = static_cast<uint8_t>((q0 & 0xF) | ((q1 & 0xF) << 4));
+        }
+    }
+}
+
+// Fast 7-slot INT4 Screening GEMM (220 MiB vs 492 MiB Q8_0 lm_head -> 2.2x less traffic!)
+// Grid: ((vocab + 3) / 4), Block: 128 (4 waves = 4 vocab rows; caches all n_dr<=7 FP16 h rows in 32 KB LDS)
+__global__ void __launch_bounds__(128) k_dspark_screen_i4(
+    const uint8_t* __restrict__ w_i4,
+    const float* __restrict__ w_scales,
+    const float* __restrict__ h_f32,
+    float* __restrict__ base_logits,
+    int vocab, int hidden, int n_dr) {
+    __shared__ __half2 s_h[7][1152];  // 7 x 2304 halfs = 32,256 bytes!
+    const int tid = threadIdx.x;
+    const int h2 = hidden >> 1;
+    for (int m = 0; m < n_dr; ++m) {
+        const float2* src2 = reinterpret_cast<const float2*>(h_f32 + static_cast<size_t>(m) * hidden);
+        for (int i = tid; i < h2; i += 128) {
+            const float2 v = src2[i];
+            s_h[m][i] = __halves2half2(__float2half_rn(v.x), __float2half_rn(v.y));
+        }
+    }
+    __syncthreads();
+
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int row = blockIdx.x * 4 + warp;
+    if (row >= vocab) return;
+
+    const uint4* w16 = reinterpret_cast<const uint4*>(w_i4 + static_cast<size_t>(row) * h2);
+    const int n_u4 = h2 >> 4;  // 1152 / 16 = 72
+    __half2 acc[7];
+#pragma unroll
+    for (int m = 0; m < 7; ++m) acc[m] = __float2half2_rn(0.0f);
+
+    auto unpack_i4_h2 = [](uint32_t byte) -> __half2 {
+        int q0 = static_cast<int>(byte & 0xFu);
+        int q1 = static_cast<int>((byte >> 4) & 0xFu);
+        if (q0 >= 8) q0 -= 16;
+        if (q1 >= 8) q1 -= 16;
+        return __halves2half2(__int2half_rn(q0), __int2half_rn(q1));
+    };
+
+    for (int i = lane; i < n_u4; i += 32) {
+        const uint4 v = w16[i];
+        __half2 ws[16];
+        ws[0]  = unpack_i4_h2(v.x >>  0); ws[1]  = unpack_i4_h2(v.x >>  8);
+        ws[2]  = unpack_i4_h2(v.x >> 16); ws[3]  = unpack_i4_h2(v.x >> 24);
+        ws[4]  = unpack_i4_h2(v.y >>  0); ws[5]  = unpack_i4_h2(v.y >>  8);
+        ws[6]  = unpack_i4_h2(v.y >> 16); ws[7]  = unpack_i4_h2(v.y >> 24);
+        ws[8]  = unpack_i4_h2(v.z >>  0); ws[9]  = unpack_i4_h2(v.z >>  8);
+        ws[10] = unpack_i4_h2(v.z >> 16); ws[11] = unpack_i4_h2(v.z >> 24);
+        ws[12] = unpack_i4_h2(v.w >>  0); ws[13] = unpack_i4_h2(v.w >>  8);
+        ws[14] = unpack_i4_h2(v.w >> 16); ws[15] = unpack_i4_h2(v.w >> 24);
+        const int base = i * 16;
+#pragma unroll
+        for (int m = 0; m < 7; ++m) {
+            if (m < n_dr) {
+                const __half2* hp = &s_h[m][base];
+                __half2 a = acc[m];
+#pragma unroll
+                for (int j = 0; j < 16; ++j) a = __hfma2(ws[j], hp[j], a);
+                acc[m] = a;
+            }
+        }
+    }
+    const float sc_r = w_scales[row];
+#pragma unroll
+    for (int m = 0; m < 7; ++m) {
+        if (m < n_dr) {
+            const float2 f2 = __half22float2(acc[m]);
+            const float sum = dspark_warp_sum(f2.x + f2.y);
+            if (lane == 0) base_logits[static_cast<size_t>(m) * vocab + row] = sum * sc_r;
+        }
+    }
+}
+
 __global__ void __launch_bounds__(256) k_dspark_top_cand_s1(
     const float* __restrict__ base_logits,
     int vocab,
@@ -594,6 +736,23 @@ int tki_dspark_swiglu(const float* gate, const float* up, float* out, int n, voi
     if (n <= 0) return 0;
     k_dspark_swiglu<<<(n + 255) / 256, 256, 0, static_cast<hipStream_t>(stream)>>>(
         gate, up, out, n);
+    return (hipGetLastError() == hipSuccess) ? 0 : -1;
+}
+
+int tki_dspark_build_screen_i4(const void* w_q8_0, uint8_t* out_i4, float* out_scales,
+                               int vocab, int hidden, void* stream) {
+    if (vocab <= 0 || hidden <= 0) return 0;
+    k_dspark_build_screen_i4<<<static_cast<unsigned>(vocab), 256, 0, static_cast<hipStream_t>(stream)>>>(
+        static_cast<const uint8_t*>(w_q8_0), out_i4, out_scales, vocab, hidden);
+    return (hipGetLastError() == hipSuccess) ? 0 : -1;
+}
+
+int tki_dspark_screen_i4(const uint8_t* w_i4, const float* w_scales,
+                         const float* h_f32, float* base_logits,
+                         int vocab, int hidden, int n_dr, void* stream) {
+    if (vocab <= 0 || n_dr <= 0 || n_dr > 7 || hidden > 2304) return -2;
+    k_dspark_screen_i4<<<static_cast<unsigned>((vocab + 3) / 4), 128, 0, static_cast<hipStream_t>(stream)>>>(
+        w_i4, w_scales, h_f32, base_logits, vocab, hidden, n_dr);
     return (hipGetLastError() == hipSuccess) ? 0 : -1;
 }
 

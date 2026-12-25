@@ -618,6 +618,229 @@ __global__ void __launch_bounds__(384) k_attn_prefill_tiled_gqa3_128(
     }
 }
 
+// RDNA 3.5 (gfx1151) WMMA 16x16x16 FlashAttention Prefill for Inkling-2-Mini RelPos Sink GQA!
+// Grid: (n_head, (T + 15) / 16), Block: 32 (1 wave32 per (head, 16-token Q tile) -> zero inter-wave sync!)
+// Computes S = Q @ K^T (8 WMMAs) + exact RelPos bias + online softmax + O += P @ V (8 WMMAs)!
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+#define TKI_ATTN_HAS_WMMA 1
+#else
+#define TKI_ATTN_HAS_WMMA 0
+#endif
+
+using tki_fa_f16x16 = _Float16 __attribute__((ext_vector_type(16)));
+using tki_fa_f32x8  = float    __attribute__((ext_vector_type(8)));
+
+__global__ void __launch_bounds__(32) k_attn_prefill_wmma_128(
+    const float* __restrict__ q,
+    const float* __restrict__ r,
+    const float* __restrict__ sinks,
+    const float* __restrict__ gate_a,
+    const float* __restrict__ rel_proj_t,
+    const void* __restrict__ k_buf,
+    const void* __restrict__ v_buf,
+    const void* __restrict__ k_scale,
+    const void* __restrict__ v_scale,
+    const int32_t* __restrict__ page_table,
+    float* __restrict__ out,
+    const int32_t* __restrict__ pos_dev,
+    int pos0, int T, int n_head, int n_kv,
+    int d_rel, int rel_extent, int swa_win, int kv_cap,
+    int is_swa, int kv_fmt, int chunk_shift) {
+#if TKI_ATTN_HAS_WMMA
+    const int h = blockIdx.x;
+    const int t0 = blockIdx.y * 16;
+    if (h >= n_head || t0 >= T) return;
+
+    const int lane = threadIdx.x;
+    const int l16 = lane & 15;
+    const int hi = lane >> 4;  // 0 or 1
+    const int kvh = h / (n_head / n_kv);
+    const int n_q = (T - t0) < 16 ? (T - t0) : 16;
+    const float attn_scale = 0.08838834764831845f; // 1 / sqrt(128)
+    const int fmt = is_swa ? TKI_KV_F16 : kv_fmt;
+    const int n_grp = 2; // 128 / 64
+
+    // Cache Q[16, 128] in 8 register fragments (pre-scaled by attn_scale!)
+    tki_fa_f16x16 q_frag[8];
+    if (l16 < n_q) {
+        const float* qr = q + (static_cast<size_t>(t0 + l16) * n_head + h) * 128u;
+#pragma unroll
+        for (int db = 0; db < 8; ++db) {
+#pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                q_frag[db][j] = static_cast<_Float16>(qr[db * 16 + j] * attn_scale);
+            }
+        }
+    } else {
+#pragma unroll
+        for (int db = 0; db < 8; ++db) {
+#pragma unroll
+            for (int j = 0; j < 16; ++j) q_frag[db][j] = static_cast<_Float16>(0.0f);
+        }
+    }
+
+    // Small LDS tables (total ~7.5 KB): s_r[16][16], s_pos[16], s_p[16][24], s_vt[128][24]
+    __shared__ float    s_r[16][16];
+    __shared__ int32_t  s_pos[16];
+    __shared__ _Float16 s_p[16][24];
+    __shared__ _Float16 s_vt[128][24];
+
+    if (lane < 16) {
+        s_pos[lane] = (lane < n_q) ? (pos_dev ? pos_dev[t0 + lane] : (pos0 + t0 + lane)) : 0;
+    }
+    for (int idx = lane; idx < 256; idx += 32) {
+        const int ql = idx >> 4;
+        const int rl = idx & 15;
+        s_r[ql][rl] = (ql < n_q && rl < d_rel)
+            ? r[(static_cast<size_t>(t0 + ql) * n_head + h) * d_rel + rl]
+            : 0.0f;
+    }
+
+    const int pos_first = s_pos[0];
+    const int pos_last  = s_pos[n_q - 1];
+    const int k_start_tile = is_swa ? max(0, pos_first - swa_win + 1) : 0;
+
+    float m_max[8];
+    float l_sum[8];
+    tki_fa_f32x8 o_acc[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int ql = 2 * i + hi;
+        m_max[i] = (ql < n_q) ? sinks[static_cast<size_t>(t0 + ql) * n_head + h] : -1e30f;
+        l_sum[i] = 1.0f;
+        o_acc[i] = {0, 0, 0, 0, 0, 0, 0, 0};
+    }
+
+    for (int kp0 = k_start_tile; kp0 <= pos_last; kp0 += 16) {
+        const int n_k = (pos_last - kp0 + 1 < 16) ? (pos_last - kp0 + 1) : 16;
+
+        // 1. Load K[n_k, 128] into k_frag[8] (l16 = k_loc) and V[n_k, 128] transposed into s_vt[128][24]!
+        // IMPORTANT: v_wmma MUST execute with all 32 lanes converged (outside any l16 < n_k branch)!
+        tki_fa_f16x16 k_frag[8];
+        if (l16 < n_k) {
+            const int kp = kp0 + l16;
+            const size_t row = phys_row_of(kp, kv_cap, is_swa, page_table, chunk_shift);
+            const size_t base = (row * static_cast<size_t>(n_kv) + static_cast<size_t>(kvh)) * 128u;
+            if (fmt == TKI_KV_INT8 && k_scale != nullptr && v_scale != nullptr) {
+                const size_t sbase = (row * static_cast<size_t>(n_kv) + static_cast<size_t>(kvh)) * n_grp;
+                const float ksc0 = __half2float(static_cast<const __half*>(k_scale)[sbase + 0]);
+                const float ksc1 = __half2float(static_cast<const __half*>(k_scale)[sbase + 1]);
+                const float vsc0 = __half2float(static_cast<const __half*>(v_scale)[sbase + 0]);
+                const float vsc1 = __half2float(static_cast<const __half*>(v_scale)[sbase + 1]);
+                const int8_t* kp_i8 = static_cast<const int8_t*>(k_buf) + base;
+                const int8_t* vp_i8 = static_cast<const int8_t*>(v_buf) + base;
+#pragma unroll
+                for (int db = 0; db < 8; ++db) {
+                    const float ksc = (db < 4) ? ksc0 : ksc1;
+                    const float vsc = (db < 4) ? vsc0 : vsc1;
+#pragma unroll
+                    for (int j = 0; j < 16; ++j) {
+                        k_frag[db][j] = static_cast<_Float16>(static_cast<float>(kp_i8[db * 16 + j]) * ksc);
+                        if (hi == 0) {
+                            s_vt[db * 16 + j][l16] =
+                                static_cast<_Float16>(static_cast<float>(vp_i8[db * 16 + j]) * vsc);
+                        }
+                    }
+                }
+            } else {
+                const _Float16* kp_h = static_cast<const _Float16*>(k_buf) + base;
+                const _Float16* vp_h = static_cast<const _Float16*>(v_buf) + base;
+#pragma unroll
+                for (int db = 0; db < 8; ++db) {
+                    __builtin_memcpy(&k_frag[db], kp_h + db * 16, sizeof(k_frag[db]));
+                    if (hi == 0) {
+#pragma unroll
+                        for (int j = 0; j < 16; ++j) {
+                            s_vt[db * 16 + j][l16] = vp_h[db * 16 + j];
+                        }
+                    }
+                }
+            }
+        } else {
+#pragma unroll
+            for (int db = 0; db < 8; ++db) {
+#pragma unroll
+                for (int j = 0; j < 16; ++j) {
+                    k_frag[db][j] = static_cast<_Float16>(0.0f);
+                    if (hi == 0) s_vt[db * 16 + j][l16] = static_cast<_Float16>(0.0f);
+                }
+            }
+        }
+        tki_fa_f32x8 s_acc = {0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+        for (int db = 0; db < 8; ++db) {
+            s_acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(q_frag[db], k_frag[db], s_acc);
+        }
+
+        // 2. Add RelPos bias + causal/SWA mask + row-wise online softmax over l16=0..15!
+        const int kp = kp0 + l16;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int ql = 2 * i + hi;
+            const int qpos = s_pos[ql];
+            const int k_start_me = is_swa ? max(0, qpos - swa_win + 1) : 0;
+            float sc = -1e30f;
+            if (ql < n_q && l16 < n_k && kp >= k_start_me && kp <= qpos) {
+                sc = s_acc[i];
+                const int dist = qpos - kp;
+                if (dist < rel_extent) {
+                    const float* rp = rel_proj_t + static_cast<size_t>(dist) * d_rel;
+                    float rb = 0.0f;
+#pragma unroll
+                    for (int d = 0; d < 16; ++d) rb = fmaf(s_r[ql][d], rp[d], rb);
+                    sc += rb;
+                }
+            }
+            const float tmax = wave16_max(sc);
+            const float nmax = fmaxf(m_max[i], tmax);
+            const float alpha = __expf(m_max[i] - nmax);
+            const float p = (sc > -1e29f) ? __expf(sc - nmax) : 0.0f;
+            l_sum[i] = l_sum[i] * alpha + wave16_sum(p);
+            m_max[i] = nmax;
+            s_p[ql][l16] = static_cast<_Float16>(p);
+#pragma unroll
+            for (int db = 0; db < 8; ++db) {
+                o_acc[db][i] *= alpha;
+            }
+        }
+
+        // 3. O += P[16, 16] @ V[16, 128] via 8 WMMA ops!
+        tki_fa_f16x16 p_frag;
+        __builtin_memcpy(&p_frag, &s_p[l16][0], sizeof(p_frag));
+#pragma unroll
+        for (int db = 0; db < 8; ++db) {
+            tki_fa_f16x16 vf;
+            __builtin_memcpy(&vf, &s_vt[db * 16 + l16][0], sizeof(vf));
+            o_acc[db] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(p_frag, vf, o_acc[db]);
+        }
+    }
+
+    // 4. Final normalize + sigmoid(gate_a) + store!
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int ql = 2 * i + hi;
+        if (ql < n_q) {
+            const float inv = 1.0f / l_sum[i];
+            const size_t base = (static_cast<size_t>(t0 + ql) * n_head + h) * 128u;
+            const float* gr = gate_a + base;
+            float* orow = out + base;
+#pragma unroll
+            for (int db = 0; db < 8; ++db) {
+                const int col = db * 16 + l16;
+                const float g = 1.0f / (1.0f + __expf(-gr[col]));
+                orow[col] = (o_acc[db][i] * inv) * g;
+            }
+        }
+    }
+#else
+    (void)q; (void)r; (void)sinks; (void)gate_a; (void)rel_proj_t;
+    (void)k_buf; (void)v_buf; (void)k_scale; (void)v_scale; (void)page_table;
+    (void)out; (void)pos_dev; (void)pos0; (void)T; (void)n_head; (void)n_kv;
+    (void)d_rel; (void)rel_extent; (void)swa_win; (void)kv_cap;
+    (void)is_swa; (void)kv_fmt; (void)chunk_shift;
+#endif
+}
+
 }  // namespace
 
 extern "C" {
@@ -736,9 +959,9 @@ int tki_attn_prefill_seq_dev(const float* q, const float* r, const float* sinks,
                              int is_swa, int kv_fmt, int chunk_shift, void* stream) {
     if (T <= 0) return 0;
     hipStream_t s = static_cast<hipStream_t>(stream);
-    if (T >= 16 && head_dim == 128 && n_kv > 0 && n_head == n_kv * 3) {
-        dim3 grid(static_cast<unsigned>(n_kv), static_cast<unsigned>((T + 3) / 4));
-        hipLaunchKernelGGL(k_attn_prefill_tiled_gqa3_128, grid, dim3(384), 0, s,
+    if (T >= 16 && head_dim == 128 && d_rel == 16) {
+        dim3 grid(static_cast<unsigned>(n_head), static_cast<unsigned>((T + 15) / 16));
+        hipLaunchKernelGGL(k_attn_prefill_wmma_128, grid, dim3(32), 0, s,
                            q, r, sinks, gate_a, rel_proj_t,
                            k_buf, v_buf, k_scale, v_scale, page_table, out,
                            pos_dev, 0, T, n_head, n_kv, d_rel, rel_extent, swa_win, kv_cap,

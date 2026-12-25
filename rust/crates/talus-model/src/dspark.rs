@@ -415,6 +415,7 @@ pub struct DSparkRuntime {
     prev_tok_dev: DevBuf,
     out_ids_dev: DevBuf,
     out_conf_dev: DevBuf,
+    screen_i4: Mutex<Option<(DevBuf, DevBuf)>>, // lazy 220 MiB INT4 screening plane (w_i4, scales)
     draft_graphs: Mutex<HashMap<usize, usize>>, // slot -> hipGraphExec_t
     use_graphs: bool,
     pub total_bytes: usize,
@@ -534,6 +535,7 @@ impl DSparkRuntime {
             prev_tok_dev,
             out_ids_dev,
             out_conf_dev,
+            screen_i4: Mutex::new(None),
             draft_graphs: Mutex::new(HashMap::new()),
             use_graphs,
             weights,
@@ -842,6 +844,44 @@ impl DSparkRuntime {
             Ok(())
         };
 
+        // Opt-in compact 220 MiB INT4 screening plane (TALUS_DSPARK_SCREEN_I4=1); default stays
+        // exact Q8_0 lm_head which achieves higher acceptance (92.9% vs 80.6%) and faster decode.
+        let use_screen_i4 = std::env::var_os("TALUS_DSPARK_SCREEN_I4")
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        let screen_ptrs: Option<(*const u8, *const f32)> =
+            if use_screen_i4 && lm_head_qtype == QuantType::Q8_0 && d <= 2304 && n_dr <= 7 {
+                let mut guard = self.screen_i4.lock().ok();
+                if let Some(ref mut opt) = guard {
+                    if opt.is_none() {
+                        if let (Ok(wi4), Ok(wsc)) = (
+                            DevBuf::alloc(meta.vocab_size * (d / 2)),
+                            DevBuf::alloc(meta.vocab_size * 4),
+                        ) {
+                            let ok = unsafe {
+                                (tki.tki_dspark_build_screen_i4)(
+                                    lm_head_ptr,
+                                    wi4.as_mut_ptr() as *mut u8,
+                                    wsc.as_mut_ptr() as *mut f32,
+                                    meta.vocab_size as c_int,
+                                    d as c_int,
+                                    stream as *mut c_void,
+                                ) == 0
+                            };
+                            if ok {
+                                let _ = unsafe { hipStreamSynchronize(stream) };
+                                **opt = Some((wi4, wsc));
+                            }
+                        }
+                    }
+                    opt.as_ref()
+                        .map(|(wi4, wsc)| (wi4.as_ptr() as *const u8, wsc.as_ptr() as *const f32))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
         // 0. Upload anchor token (4 B) + draft positions [apos..apos+B] (32 B) outside graph.
         let pos_host: Vec<i32> = (0..b).map(|i| (apos + i) as i32).collect();
         unsafe {
@@ -1065,7 +1105,7 @@ impl DSparkRuntime {
                 }
             }
 
-            // 3. Final output_norm + target lm_head base logits for slots 1..B-1 + 2-stage Top-K.
+            // 3. Final output_norm + compact INT4 screening (or Q8_0 lm_head fallback) + 2-stage Top-K.
             rms_copy(
                 self.cur.as_ptr() as *const f32,
                 self.cur.as_mut_ptr() as *mut f32,
@@ -1073,21 +1113,41 @@ impl DSparkRuntime {
                 b,
             )?;
             let hs1 = unsafe { (self.cur.as_ptr() as *const f32).add(d) };
-            quant_b(hs1, d, n_dr)?;
-            mmvq_b(
-                lm_head_qtype,
-                lm_head_ptr,
-                self.base_logits.as_mut_ptr() as *mut f32,
-                d,
-                self.lm_head_vocab_ld,
-                n_dr,
-            )?;
+            let screen_ld = if let Some((wi4_ptr, wsc_ptr)) = screen_ptrs {
+                unsafe {
+                    check_tki(
+                        (tki.tki_dspark_screen_i4)(
+                            wi4_ptr,
+                            wsc_ptr,
+                            hs1,
+                            self.base_logits.as_mut_ptr() as *mut f32,
+                            meta.vocab_size as c_int,
+                            d as c_int,
+                            n_dr as c_int,
+                            stream as *mut c_void,
+                        ),
+                        "tki_dspark_screen_i4",
+                    )?;
+                }
+                meta.vocab_size
+            } else {
+                quant_b(hs1, d, n_dr)?;
+                mmvq_b(
+                    lm_head_qtype,
+                    lm_head_ptr,
+                    self.base_logits.as_mut_ptr() as *mut f32,
+                    d,
+                    self.lm_head_vocab_ld,
+                    n_dr,
+                )?;
+                self.lm_head_vocab_ld
+            };
             unsafe {
                 check_tki(
                     (tki.tki_dspark_top_cand)(
                         self.base_logits.as_ptr() as *const f32,
                         meta.vocab_size as c_int,
-                        self.lm_head_vocab_ld as c_int,
+                        screen_ld as c_int,
                         n_dr as c_int,
                         DSPARK_K_CAND as c_int,
                         self.tmp_ids.as_mut_ptr() as *mut i32,
