@@ -465,6 +465,159 @@ __global__ void __launch_bounds__(32) k_attn_prefill_seq(
         is_swa, kv_fmt, chunk_shift, lane);
 }
 
+// Tiled LDS RelPos Sink GQA Prefill Attention (4 Q positions x 3 Q heads = 12 waves sharing 1 KV head!)
+// Loads BKV=16 KV rows into 8 KB LDS once per tile -> 12x fewer global K/V reads on LPDDR5X!
+// Grid: (n_kv, (T + 3) / 4), Block: 384 (12 waves of 32 lanes; requires gqa == 3, head_dim == 128)
+__global__ void __launch_bounds__(384) k_attn_prefill_tiled_gqa3_128(
+    const float* __restrict__ q,
+    const float* __restrict__ r,
+    const float* __restrict__ sinks,
+    const float* __restrict__ gate_a,
+    const float* __restrict__ rel_proj_t,
+    const void* __restrict__ k_buf,
+    const void* __restrict__ v_buf,
+    const void* __restrict__ k_scale,
+    const void* __restrict__ v_scale,
+    const int32_t* __restrict__ page_table,
+    float* __restrict__ out,
+    const int32_t* __restrict__ pos_dev,
+    int pos0, int T, int n_head, int n_kv,
+    int d_rel, int rel_extent, int swa_win, int kv_cap,
+    int is_swa, int kv_fmt, int chunk_shift) {
+    const int kvh = blockIdx.x;
+    const int t0 = blockIdx.y * 4;
+    if (kvh >= n_kv || t0 >= T) return;
+
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;   // 0..11
+    const int lane = tid & 31;
+    const int q_loc = wave / 3;  // 0..3
+    const int h_loc = wave - q_loc * 3; // 0..2
+    const int t = t0 + q_loc;
+    const int h = kvh * 3 + h_loc;
+    const bool valid = (t < T);
+    const int d0 = lane * 4;
+
+    const int t_last = (t0 + 3 < T) ? (t0 + 3) : (T - 1);
+    const int pos_first = pos_dev ? pos_dev[t0] : (pos0 + t0);
+    const int pos_last  = pos_dev ? pos_dev[t_last] : (pos0 + t_last);
+    const int pos = valid ? (pos_dev ? pos_dev[t] : (pos0 + t)) : 0;
+
+    const int k_start_tile = is_swa ? max(0, pos_first - swa_win + 1) : 0;
+    const int k_start_me   = is_swa ? max(0, pos - swa_win + 1) : 0;
+
+    float4 qv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float r_lane = 0.0f;
+    float h_max = -1e30f;
+    float h_sum = 1.0f;
+    if (valid) {
+        qv = *reinterpret_cast<const float4*>(q + (static_cast<size_t>(t) * n_head + h) * 128 + d0);
+        if (lane < d_rel) {
+            r_lane = r[(static_cast<size_t>(t) * n_head + h) * d_rel + lane];
+        }
+        h_max = sinks[static_cast<size_t>(t) * n_head + h];
+    }
+    float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+    const float attn_scale = 0.08838834764831845f; // 1 / sqrt(128)
+    const int fmt = is_swa ? TKI_KV_F16 : kv_fmt;
+    const int n_grp = 2; // 128 / 64
+
+    __shared__ __half s_k[16][128];  // 4 KB
+    __shared__ __half s_v[16][128];  // 4 KB
+
+    for (int kp0 = k_start_tile; kp0 <= pos_last; kp0 += 16) {
+        const int n_tile = (pos_last - kp0 + 1 < 16) ? (pos_last - kp0 + 1) : 16;
+        // 384 threads cooperatively load n_tile x 128 (up to 512 float4/uint2s = 2 passes of 256)
+        for (int idx = tid; idx < n_tile * 32; idx += 384) {
+            const int j = idx >> 5;
+            const int l = idx & 31;
+            const int kp = kp0 + j;
+            const size_t row = phys_row_of(kp, kv_cap, is_swa, page_table, chunk_shift);
+            const size_t base = (row * static_cast<size_t>(n_kv) + static_cast<size_t>(kvh)) * 128u + l * 4;
+            if (fmt == TKI_KV_INT8 && k_scale != nullptr && v_scale != nullptr) {
+                const int grp = l >> 4;
+                const size_t sidx = (row * static_cast<size_t>(n_kv) + static_cast<size_t>(kvh)) * n_grp + grp;
+                const float ksc = __half2float(static_cast<const __half*>(k_scale)[sidx]);
+                const float vsc = __half2float(static_cast<const __half*>(v_scale)[sidx]);
+                const char4 kq = *reinterpret_cast<const char4*>(static_cast<const int8_t*>(k_buf) + base);
+                const char4 vq = *reinterpret_cast<const char4*>(static_cast<const int8_t*>(v_buf) + base);
+                s_k[j][l * 4 + 0] = __float2half(static_cast<float>(kq.x) * ksc);
+                s_k[j][l * 4 + 1] = __float2half(static_cast<float>(kq.y) * ksc);
+                s_k[j][l * 4 + 2] = __float2half(static_cast<float>(kq.z) * ksc);
+                s_k[j][l * 4 + 3] = __float2half(static_cast<float>(kq.w) * ksc);
+                s_v[j][l * 4 + 0] = __float2half(static_cast<float>(vq.x) * vsc);
+                s_v[j][l * 4 + 1] = __float2half(static_cast<float>(vq.y) * vsc);
+                s_v[j][l * 4 + 2] = __float2half(static_cast<float>(vq.z) * vsc);
+                s_v[j][l * 4 + 3] = __float2half(static_cast<float>(vq.w) * vsc);
+            } else {
+                *reinterpret_cast<uint2*>(&s_k[j][l * 4]) =
+                    *reinterpret_cast<const uint2*>(static_cast<const __half*>(k_buf) + base);
+                *reinterpret_cast<uint2*>(&s_v[j][l * 4]) =
+                    *reinterpret_cast<const uint2*>(static_cast<const __half*>(v_buf) + base);
+            }
+        }
+        __syncthreads();
+
+        if (valid) {
+            for (int j = 0; j < n_tile; ++j) {
+                const int kp = kp0 + j;
+                if (kp < k_start_me || kp > pos) continue;
+                const uint2 kh2 = *reinterpret_cast<const uint2*>(&s_k[j][d0]);
+                const uint2 vh2 = *reinterpret_cast<const uint2*>(&s_v[j][d0]);
+                const __half2 ka = *reinterpret_cast<const __half2*>(&kh2.x);
+                const __half2 kb = *reinterpret_cast<const __half2*>(&kh2.y);
+                const __half2 va = *reinterpret_cast<const __half2*>(&vh2.x);
+                const __half2 vb = *reinterpret_cast<const __half2*>(&vh2.y);
+                const float k0 = __low2float(ka), k1 = __high2float(ka);
+                const float k2 = __low2float(kb), k3 = __high2float(kb);
+                const float v0 = __low2float(va), v1 = __high2float(va);
+                const float v2 = __low2float(vb), v3 = __high2float(vb);
+
+                float dot = fmaf(qv.x, k0, fmaf(qv.y, k1, fmaf(qv.z, k2, qv.w * k3)));
+                dot = wave32_sum(dot);
+
+                const int dist = pos - kp;
+                float rbias = 0.0f;
+                if (dist < rel_extent) {
+                    const float rp = (lane < d_rel) ? rel_proj_t[static_cast<size_t>(dist) * d_rel + lane] : 0.0f;
+                    const float rdot = wave16_sum(r_lane * rp);
+                    rbias = __shfl(rdot, 0, 32);
+                }
+
+                const float sc = dot * attn_scale + rbias;
+                if (sc > h_max) {
+                    const float exp_old = __expf(h_max - sc);
+                    h_sum = h_sum * exp_old + 1.0f;
+                    o0 = fmaf(o0, exp_old, v0);
+                    o1 = fmaf(o1, exp_old, v1);
+                    o2 = fmaf(o2, exp_old, v2);
+                    o3 = fmaf(o3, exp_old, v3);
+                    h_max = sc;
+                } else {
+                    const float w = __expf(sc - h_max);
+                    h_sum += w;
+                    o0 = fmaf(w, v0, o0);
+                    o1 = fmaf(w, v1, o1);
+                    o2 = fmaf(w, v2, o2);
+                    o3 = fmaf(w, v3, o3);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (valid) {
+        const float inv = 1.0f / h_sum;
+        const float4 gv = *reinterpret_cast<const float4*>(gate_a + (static_cast<size_t>(t) * n_head + h) * 128 + d0);
+        const float s0 = 1.0f / (1.0f + __expf(-gv.x));
+        const float s1 = 1.0f / (1.0f + __expf(-gv.y));
+        const float s2 = 1.0f / (1.0f + __expf(-gv.z));
+        const float s3 = 1.0f / (1.0f + __expf(-gv.w));
+        *reinterpret_cast<float4*>(out + (static_cast<size_t>(t) * n_head + h) * 128 + d0) = make_float4(
+            (o0 * inv) * s0, (o1 * inv) * s1, (o2 * inv) * s2, (o3 * inv) * s3);
+    }
+}
+
 }  // namespace
 
 extern "C" {
@@ -583,6 +736,15 @@ int tki_attn_prefill_seq_dev(const float* q, const float* r, const float* sinks,
                              int is_swa, int kv_fmt, int chunk_shift, void* stream) {
     if (T <= 0) return 0;
     hipStream_t s = static_cast<hipStream_t>(stream);
+    if (T >= 16 && head_dim == 128 && n_kv > 0 && n_head == n_kv * 3) {
+        dim3 grid(static_cast<unsigned>(n_kv), static_cast<unsigned>((T + 3) / 4));
+        hipLaunchKernelGGL(k_attn_prefill_tiled_gqa3_128, grid, dim3(384), 0, s,
+                           q, r, sinks, gate_a, rel_proj_t,
+                           k_buf, v_buf, k_scale, v_scale, page_table, out,
+                           pos_dev, 0, T, n_head, n_kv, d_rel, rel_extent, swa_win, kv_cap,
+                           is_swa, kv_fmt, chunk_shift);
+        return static_cast<int>(hipGetLastError());
+    }
     dim3 grid(static_cast<unsigned>(n_head), static_cast<unsigned>(T));
     hipLaunchKernelGGL(k_attn_prefill_seq, grid, dim3(32), 0, s,
                        q, r, sinks, gate_a, rel_proj_t,

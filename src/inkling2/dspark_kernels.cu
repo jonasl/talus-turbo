@@ -178,7 +178,7 @@ __global__ void __launch_bounds__(128) k_dspark_block_attn_128(
     const float* __restrict__ vd,
     const __half* __restrict__ ctx_k,
     const __half* __restrict__ ctx_v,
-    int apos,
+    const int32_t* __restrict__ apos_dev,
     int is_swa,
     int swa_win,
     int ctx_cap,
@@ -189,6 +189,7 @@ __global__ void __launch_bounds__(128) k_dspark_block_attn_128(
     const int b = blockIdx.y;
     const int h = blockIdx.x;
     if (b >= block_size || h >= n_head) return;
+    const int apos = *apos_dev;
 
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
@@ -404,7 +405,7 @@ __global__ void __launch_bounds__(256) k_dspark_markov_prep(
     const float* __restrict__ state,
     const float* __restrict__ hidden_s,
     const float* __restrict__ f_rnn_ring,
-    int apos,
+    const int32_t* __restrict__ apos_dev,
     int frnn_cap,
     const uint16_t* __restrict__ markov_w1_bf16,
     float* __restrict__ joint_out,
@@ -412,6 +413,7 @@ __global__ void __launch_bounds__(256) k_dspark_markov_prep(
     int hidden) {
     const int tid = threadIdx.x;
     const int32_t pt = *prev_tok_dev;
+    const int apos = *apos_dev;
     const int fidx = (apos > 0 ? (apos - 1) : 0) % frnn_cap;
     const float* ctx = f_rnn_ring + static_cast<size_t>(fidx) * hidden;
 
@@ -577,14 +579,14 @@ int tki_dspark_fill_mask(const float* mask_embd, float* cur,
 
 int tki_dspark_block_attn(const float* q, const float* kd, const float* vd,
                           const void* ctx_k_f16, const void* ctx_v_f16,
-                          int apos, int is_swa, int swa_win, int ctx_cap,
+                          const int32_t* apos_dev, int is_swa, int swa_win, int ctx_cap,
                           int block_size, int n_head, int n_kv, int head_dim,
                           float* out, void* stream) {
     if (head_dim != 128) return -2;
     dim3 grid(n_head, block_size);
     k_dspark_block_attn_128<<<grid, 128, 0, static_cast<hipStream_t>(stream)>>>(
         q, kd, vd, static_cast<const __half*>(ctx_k_f16), static_cast<const __half*>(ctx_v_f16),
-        apos, is_swa, swa_win, ctx_cap, block_size, n_head, n_kv, out);
+        apos_dev, is_swa, swa_win, ctx_cap, block_size, n_head, n_kv, out);
     return (hipGetLastError() == hipSuccess) ? 0 : -1;
 }
 
@@ -610,11 +612,11 @@ int tki_dspark_top_cand(const float* base_logits, int vocab, int ld,
 
 int tki_dspark_markov_prep(const int32_t* prev_tok_dev, const float* state,
                            const float* hidden_s, const float* f_rnn_ring,
-                           int apos, int frnn_cap,
+                           const int32_t* apos_dev, int frnn_cap,
                            const uint16_t* markov_w1_bf16,
                            float* joint_out, int rank, int hidden, void* stream) {
     k_dspark_markov_prep<<<1, 256, 0, static_cast<hipStream_t>(stream)>>>(
-        prev_tok_dev, state, hidden_s, f_rnn_ring, apos, frnn_cap,
+        prev_tok_dev, state, hidden_s, f_rnn_ring, apos_dev, frnn_cap,
         markov_w1_bf16, joint_out, rank, hidden);
     return (hipGetLastError() == hipSuccess) ? 0 : -1;
 }

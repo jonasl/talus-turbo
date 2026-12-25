@@ -1065,6 +1065,66 @@ impl Inkling2Engine {
         Ok((n_seen, raw.len() as u64))
     }
 
+    /// Quantize `x_f32` ONCE and project against multiple weight matrices sharing the same input
+    /// (for `wq/wr/wgate` on all 48 visits, and all 5 `wq/wk/wv/wr/wgate` on SWA pass-0 visits).
+    fn project_q_shared_x(
+        &self,
+        x_f32: *const f32,
+        n_in: usize,
+        targets: &[(&DevMatrix, *mut f32)],
+        n_tok: usize,
+    ) -> Result<()> {
+        if n_tok >= 16 {
+            for &(w, y_f32) in targets {
+                self.project_q(w, x_f32, y_f32, n_tok)?;
+            }
+            return Ok(());
+        }
+        let tk = self.backend.lib();
+        let ctx = self.backend.raw_ctx();
+        unsafe {
+            let rc = (tk.tk_quantize_q8_1)(
+                ctx,
+                x_f32,
+                self.sc.xq.as_mut_ptr(),
+                n_in as i32,
+                n_tok as i32,
+                self.stream as tk_stream,
+            );
+            if rc != TK_OK {
+                return Err(invalid(format!("tk_quantize_q8_1 shared failed: {rc}")));
+            }
+            for &(w, y_f32) in targets {
+                let rc = if let Some(ref pk) = w.packed {
+                    (tk.tk_mmvq_packed)(
+                        ctx,
+                        pk.as_ptr(),
+                        self.sc.xq.as_ptr(),
+                        y_f32,
+                        n_tok as i32,
+                        self.stream as tk_stream,
+                    )
+                } else {
+                    (tk.tk_mmvq)(
+                        ctx,
+                        quant_type_to_tk(w.qtype),
+                        w.buf.as_ptr(),
+                        self.sc.xq.as_ptr(),
+                        y_f32,
+                        w.n_in as i32,
+                        w.n_out as i32,
+                        n_tok as i32,
+                        self.stream as tk_stream,
+                    )
+                };
+                if rc != TK_OK {
+                    return Err(invalid(format!("project_q_shared_x failed: {rc}")));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Shared quantized linear projection: `y[T, n_out] = x[T, n_in] @ w^T`.
     /// Uses hipBLAS FP16 WMMA Tensor Cores for `Q8_0` trunk prefill (`n_tok >= 16`) and
     /// wave32 `tk_mmvq` for decode/verify (`n_tok <= 15` or vocab head).
@@ -2415,37 +2475,44 @@ impl Inkling2Engine {
                 t_attn_res += sync_ms(s, tp0);
             }
             let tp_qkv = Instant::now();
-            // Q, K, V, R, Sink, Gate projections
-            eng.project_q(
-                &layer.wq,
-                eng.sc.in0.as_ptr() as *const f32,
-                eng.sc.q.as_mut_ptr() as *mut f32,
-                n_tok,
-            )?;
-            eng.project_q(
-                &layer.wk,
-                eng.sc.in1.as_ptr() as *const f32,
-                eng.sc.k_raw.as_mut_ptr() as *mut f32,
-                n_tok,
-            )?;
-            eng.project_q(
-                &layer.wv,
-                eng.sc.in2.as_ptr() as *const f32,
-                eng.sc.v_raw.as_mut_ptr() as *mut f32,
-                n_tok,
-            )?;
-            eng.project_q(
-                &layer.wr,
-                eng.sc.in0.as_ptr() as *const f32,
-                eng.sc.r_raw.as_mut_ptr() as *mut f32,
-                n_tok,
-            )?;
-            eng.project_q(
-                &layer.wgate,
-                eng.sc.in0.as_ptr() as *const f32,
-                eng.sc.gate_a.as_mut_ptr() as *mut f32,
-                n_tok,
-            )?;
+            // Q, K, V, R, Sink, Gate projections (share Q8_1 quantization across identical inputs!)
+            if is_swa && !has_msgs {
+                eng.project_q_shared_x(
+                    eng.sc.in0.as_ptr() as *const f32,
+                    d,
+                    &[
+                        (&layer.wq, eng.sc.q.as_mut_ptr() as *mut f32),
+                        (&layer.wk, eng.sc.k_raw.as_mut_ptr() as *mut f32),
+                        (&layer.wv, eng.sc.v_raw.as_mut_ptr() as *mut f32),
+                        (&layer.wr, eng.sc.r_raw.as_mut_ptr() as *mut f32),
+                        (&layer.wgate, eng.sc.gate_a.as_mut_ptr() as *mut f32),
+                    ],
+                    n_tok,
+                )?;
+            } else {
+                eng.project_q_shared_x(
+                    eng.sc.in0.as_ptr() as *const f32,
+                    d,
+                    &[
+                        (&layer.wq, eng.sc.q.as_mut_ptr() as *mut f32),
+                        (&layer.wr, eng.sc.r_raw.as_mut_ptr() as *mut f32),
+                        (&layer.wgate, eng.sc.gate_a.as_mut_ptr() as *mut f32),
+                    ],
+                    n_tok,
+                )?;
+                eng.project_q(
+                    &layer.wk,
+                    eng.sc.in1.as_ptr() as *const f32,
+                    eng.sc.k_raw.as_mut_ptr() as *mut f32,
+                    n_tok,
+                )?;
+                eng.project_q(
+                    &layer.wv,
+                    eng.sc.in2.as_ptr() as *const f32,
+                    eng.sc.v_raw.as_mut_ptr() as *mut f32,
+                    n_tok,
+                )?;
+            }
             unsafe {
                 check_tki(
                     (eng.tki.tki_bf16_matmul)(

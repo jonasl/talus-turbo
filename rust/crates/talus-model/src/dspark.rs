@@ -13,12 +13,16 @@
 //!   `joint_proj`, `mask_embd`, `output_norm`, `token_embd_norm`) predicting up to `block_size - 1`
 //!   chained draft tokens per round.
 
+use std::collections::HashMap;
 use std::ffi::{c_int, c_void};
 use std::path::Path;
+use std::sync::Mutex;
 
 use hip_sys::{
-    hipMemcpy, hipMemcpyAsync, hipMemcpyDeviceToDevice, hipMemcpyDeviceToHost,
-    hipMemcpyHostToDevice, hipMemsetAsync, hipStreamSynchronize, hipStream_t,
+    hipGraphDestroy, hipGraphExecDestroy, hipGraphExec_t, hipGraphInstantiate, hipGraphLaunch,
+    hipGraph_t, hipMemcpy, hipMemcpyAsync, hipMemcpyDeviceToDevice, hipMemcpyDeviceToHost,
+    hipMemcpyHostToDevice, hipMemsetAsync, hipStreamBeginCapture, hipStreamCaptureMode,
+    hipStreamEndCapture, hipStreamSynchronize, hipStream_t,
 };
 use talus_core_api::{CoreError, QuantType, Result};
 use talus_gguf::{GgufFile, GgufModel, GgufValue};
@@ -407,10 +411,27 @@ pub struct DSparkRuntime {
     rnn_proj: DevBuf,    // [3*R] f32
     rnn_lat: DevBuf,     // [R] f32
     pos_dev: DevBuf,     // [max(max_ingest, B)] i32
+    anchor_dev: DevBuf,  // [1] i32 (immutable input to captured draft graph)
     prev_tok_dev: DevBuf,
     out_ids_dev: DevBuf,
     out_conf_dev: DevBuf,
+    draft_graphs: Mutex<HashMap<usize, usize>>, // slot -> hipGraphExec_t
+    use_graphs: bool,
     pub total_bytes: usize,
+}
+
+impl Drop for DSparkRuntime {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.draft_graphs.lock() {
+            for (_, raw) in map.drain() {
+                if raw != 0 {
+                    unsafe {
+                        let _ = hipGraphExecDestroy(raw as hipGraphExec_t);
+                    }
+                }
+            }
+        }
+    }
 }
 
 impl DSparkRuntime {
@@ -475,10 +496,13 @@ impl DSparkRuntime {
         let rnn_proj = mk(3 * r * 4)?;
         let rnn_lat = mk(r * 4)?;
         let pos_dev = mk(max_ing * 4)?;
+        let anchor_dev = mk(4)?;
         let prev_tok_dev = mk(4)?;
         let out_ids_dev = mk(n_dr * 4)?;
         let out_conf_dev = mk(n_dr * 4)?;
         let total_bytes = weights.total_bytes + kv_total + sc_bytes;
+        let use_graphs = !std::env::var_os("TALUS_INKLING2_GRAPH")
+            .is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off"));
 
         Ok(Self {
             total_bytes,
@@ -506,9 +530,12 @@ impl DSparkRuntime {
             rnn_proj,
             rnn_lat,
             pos_dev,
+            anchor_dev,
             prev_tok_dev,
             out_ids_dev,
             out_conf_dev,
+            draft_graphs: Mutex::new(HashMap::new()),
+            use_graphs,
             weights,
             slots,
             max_ingest: max_ing,
@@ -815,11 +842,12 @@ impl DSparkRuntime {
             Ok(())
         };
 
-        // 1. Embed anchor into cur[0] + token_embd_norm, fill cur[1..B-1] with mask_embd.
+        // 0. Upload anchor token (4 B) + draft positions [apos..apos+B] (32 B) outside graph.
+        let pos_host: Vec<i32> = (0..b).map(|i| (apos + i) as i32).collect();
         unsafe {
             hip_ok(
                 hipMemcpyAsync(
-                    self.prev_tok_dev.as_mut_ptr(),
+                    self.anchor_dev.as_mut_ptr(),
                     &anchor_tok as *const i32 as *const c_void,
                     4,
                     hipMemcpyHostToDevice,
@@ -827,38 +855,6 @@ impl DSparkRuntime {
                 ),
                 "anchor tok H2D",
             )?;
-            let rc = (tk.tk_embed_q8_0)(
-                ctx,
-                embed_ptr,
-                self.prev_tok_dev.as_ptr() as *const i32,
-                self.cur.as_mut_ptr() as *mut f32,
-                d as i32,
-                1,
-                stream as tk_stream,
-            );
-            if rc != TK_OK {
-                return Err(invalid(format!("dspark tk_embed_q8_0 failed: {rc}")));
-            }
-            rms_copy(
-                self.cur.as_ptr() as *const f32,
-                self.cur.as_mut_ptr() as *mut f32,
-                self.weights.token_embd_norm.buf.as_ptr() as *const f32,
-                1,
-            )?;
-            check_tki(
-                (tki.tki_dspark_fill_mask)(
-                    self.weights.mask_embd.buf.as_ptr() as *const f32,
-                    self.cur.as_mut_ptr() as *mut f32,
-                    b as c_int,
-                    d as c_int,
-                    stream as *mut c_void,
-                ),
-                "tki_dspark_fill_mask",
-            )?;
-        }
-
-        let pos_host: Vec<i32> = (0..b).map(|i| (apos + i) as i32).collect();
-        unsafe {
             hip_ok(
                 hipMemcpyAsync(
                     self.pos_dev.as_mut_ptr(),
@@ -871,280 +867,387 @@ impl DSparkRuntime {
             )?;
         }
 
-        // 2. 3-layer Block-B non-causal transformer backbone.
-        for il in 0..meta.n_layers {
-            let lw = &self.weights.layers[il];
-            let is_swa = meta.swa_pattern.get(il).copied().unwrap_or(false) as c_int;
-            rms_copy(
-                self.cur.as_ptr() as *const f32,
-                self.h.as_mut_ptr() as *mut f32,
-                lw.attn_norm.buf.as_ptr() as *const f32,
-                b,
-            )?;
-            quant_b(self.h.as_ptr() as *const f32, d, b)?;
-            mmvq_b(
-                lw.attn_q.qtype,
-                lw.attn_q.buf.as_ptr(),
-                self.q.as_mut_ptr() as *mut f32,
-                d,
-                q_dim,
-                b,
-            )?;
-            mmvq_b(
-                lw.attn_k.qtype,
-                lw.attn_k.buf.as_ptr(),
-                self.k.as_mut_ptr() as *mut f32,
-                d,
-                kv_dim,
-                b,
-            )?;
-            mmvq_b(
-                lw.attn_v.qtype,
-                lw.attn_v.buf.as_ptr(),
-                self.v.as_mut_ptr() as *mut f32,
-                d,
-                kv_dim,
-                b,
-            )?;
+        let emit_body = || -> Result<()> {
+            // 1. Embed anchor into cur[0] + token_embd_norm, fill cur[1..B-1] with mask_embd.
             unsafe {
-                check_tki(
-                    (tki.tki_dspark_rmsnorm_rope)(
-                        self.q.as_mut_ptr() as *mut f32,
-                        lw.attn_q_norm.buf.as_ptr() as *const f32,
-                        self.pos_dev.as_ptr() as *const i32,
-                        meta.rope_theta,
-                        meta.rms_eps,
-                        b as c_int,
-                        meta.n_head as c_int,
-                        meta.head_dim as c_int,
-                        stream as *mut c_void,
-                    ),
-                    "dspark q rope",
+                let rc = (tk.tk_embed_q8_0)(
+                    ctx,
+                    embed_ptr,
+                    self.anchor_dev.as_ptr() as *const i32,
+                    self.cur.as_mut_ptr() as *mut f32,
+                    d as i32,
+                    1,
+                    stream as tk_stream,
+                );
+                if rc != TK_OK {
+                    return Err(invalid(format!("dspark tk_embed_q8_0 failed: {rc}")));
+                }
+                rms_copy(
+                    self.cur.as_ptr() as *const f32,
+                    self.cur.as_mut_ptr() as *mut f32,
+                    self.weights.token_embd_norm.buf.as_ptr() as *const f32,
+                    1,
                 )?;
                 check_tki(
-                    (tki.tki_dspark_rmsnorm_rope)(
-                        self.k.as_mut_ptr() as *mut f32,
-                        lw.attn_k_norm.buf.as_ptr() as *const f32,
-                        self.pos_dev.as_ptr() as *const i32,
-                        meta.rope_theta,
-                        meta.rms_eps,
-                        b as c_int,
-                        meta.n_kv as c_int,
-                        meta.head_dim as c_int,
-                        stream as *mut c_void,
-                    ),
-                    "dspark k rope",
-                )?;
-                check_tki(
-                    (tki.tki_dspark_block_attn)(
-                        self.q.as_ptr() as *const f32,
-                        self.k.as_ptr() as *const f32,
-                        self.v.as_ptr() as *const f32,
-                        st.ctx_k[il].as_ptr(),
-                        st.ctx_v[il].as_ptr(),
-                        apos as c_int,
-                        is_swa,
-                        meta.swa_window as c_int,
-                        st.ctx_cap[il] as c_int,
-                        b as c_int,
-                        meta.n_head as c_int,
-                        meta.n_kv as c_int,
-                        meta.head_dim as c_int,
-                        self.attn_out.as_mut_ptr() as *mut f32,
-                        stream as *mut c_void,
-                    ),
-                    "tki_dspark_block_attn",
-                )?;
-            }
-            quant_b(self.attn_out.as_ptr() as *const f32, q_dim, b)?;
-            mmvq_b(
-                lw.attn_output.qtype,
-                lw.attn_output.buf.as_ptr(),
-                self.proj.as_mut_ptr() as *mut f32,
-                q_dim,
-                d,
-                b,
-            )?;
-            unsafe {
-                check_tki(
-                    (tki.tki_add)(
-                        self.cur.as_ptr() as *const f32,
-                        self.proj.as_ptr() as *const f32,
+                    (tki.tki_dspark_fill_mask)(
+                        self.weights.mask_embd.buf.as_ptr() as *const f32,
                         self.cur.as_mut_ptr() as *mut f32,
-                        (b * d) as c_int,
-                        stream as *mut c_void,
-                    ),
-                    "dspark attn add",
-                )?;
-            }
-
-            rms_copy(
-                self.cur.as_ptr() as *const f32,
-                self.h.as_mut_ptr() as *mut f32,
-                lw.ffn_norm.buf.as_ptr() as *const f32,
-                b,
-            )?;
-            quant_b(self.h.as_ptr() as *const f32, d, b)?;
-            mmvq_b(
-                lw.ffn_gate.qtype,
-                lw.ffn_gate.buf.as_ptr(),
-                self.gate.as_mut_ptr() as *mut f32,
-                d,
-                inter,
-                b,
-            )?;
-            mmvq_b(
-                lw.ffn_up.qtype,
-                lw.ffn_up.buf.as_ptr(),
-                self.up.as_mut_ptr() as *mut f32,
-                d,
-                inter,
-                b,
-            )?;
-            unsafe {
-                check_tki(
-                    (tki.tki_dspark_swiglu)(
-                        self.gate.as_ptr() as *const f32,
-                        self.up.as_ptr() as *const f32,
-                        self.act.as_mut_ptr() as *mut f32,
-                        (b * inter) as c_int,
-                        stream as *mut c_void,
-                    ),
-                    "tki_dspark_swiglu",
-                )?;
-            }
-            quant_b(self.act.as_ptr() as *const f32, inter, b)?;
-            mmvq_b(
-                lw.ffn_down.qtype,
-                lw.ffn_down.buf.as_ptr(),
-                self.proj.as_mut_ptr() as *mut f32,
-                inter,
-                d,
-                b,
-            )?;
-            unsafe {
-                check_tki(
-                    (tki.tki_add)(
-                        self.cur.as_ptr() as *const f32,
-                        self.proj.as_ptr() as *const f32,
-                        self.cur.as_mut_ptr() as *mut f32,
-                        (b * d) as c_int,
-                        stream as *mut c_void,
-                    ),
-                    "dspark ffn add",
-                )?;
-            }
-        }
-
-        // 3. Final output_norm + target lm_head base logits for slots 1..B-1 + 2-stage Top-K.
-        rms_copy(
-            self.cur.as_ptr() as *const f32,
-            self.cur.as_mut_ptr() as *mut f32,
-            self.weights.output_norm.buf.as_ptr() as *const f32,
-            b,
-        )?;
-        let hs1 = unsafe { (self.cur.as_ptr() as *const f32).add(d) };
-        quant_b(hs1, d, n_dr)?;
-        mmvq_b(
-            lm_head_qtype,
-            lm_head_ptr,
-            self.base_logits.as_mut_ptr() as *mut f32,
-            d,
-            self.lm_head_vocab_ld,
-            n_dr,
-        )?;
-        unsafe {
-            check_tki(
-                (tki.tki_dspark_top_cand)(
-                    self.base_logits.as_ptr() as *const f32,
-                    meta.vocab_size as c_int,
-                    self.lm_head_vocab_ld as c_int,
-                    n_dr as c_int,
-                    DSPARK_K_CAND as c_int,
-                    self.tmp_ids.as_mut_ptr() as *mut i32,
-                    self.tmp_vals.as_mut_ptr() as *mut f32,
-                    self.cand_ids.as_mut_ptr() as *mut i32,
-                    self.cand_base.as_mut_ptr() as *mut f32,
-                    stream as *mut c_void,
-                ),
-                "tki_dspark_top_cand",
-            )?;
-        }
-
-        // 4. 7-step on-GPU Recurrent Markov head (zero host syncs between steps).
-        unsafe {
-            hip_ok(
-                hipMemsetAsync(self.rnn_state.as_mut_ptr(), 0, r * 4, stream),
-                "zero rnn_state",
-            )?;
-            hip_ok(
-                hipMemcpyAsync(
-                    self.prev_tok_dev.as_mut_ptr(),
-                    &anchor_tok as *const i32 as *const c_void,
-                    4,
-                    hipMemcpyHostToDevice,
-                    stream,
-                ),
-                "anchor H2D",
-            )?;
-            for s in 0..n_dr {
-                let hs = (self.cur.as_ptr() as *const f32).add((s + 1) * d);
-                check_tki(
-                    (tki.tki_dspark_markov_prep)(
-                        self.prev_tok_dev.as_ptr() as *const i32,
-                        self.rnn_state.as_ptr() as *const f32,
-                        hs,
-                        st.f_rnn.as_ptr() as *const f32,
-                        apos as c_int,
-                        DSPARK_FRNN_CAP as c_int,
-                        self.weights.markov_w1.buf.as_ptr() as *const u16,
-                        self.rnn_joint.as_mut_ptr() as *mut f32,
-                        r as c_int,
+                        b as c_int,
                         d as c_int,
                         stream as *mut c_void,
                     ),
-                    "tki_dspark_markov_prep",
-                )?;
-                check_tki(
-                    (tki.tki_dspark_bf16_matvec_bias)(
-                        self.weights.joint_proj_w.buf.as_ptr() as *const u16,
-                        self.weights.joint_proj_b.buf.as_ptr() as *const f32,
-                        self.rnn_joint.as_ptr() as *const f32,
-                        self.rnn_proj.as_mut_ptr() as *mut f32,
-                        (2 * r + 2 * d) as c_int,
-                        (3 * r) as c_int,
-                        stream as *mut c_void,
-                    ),
-                    "tki_dspark_bf16_matvec_bias",
-                )?;
-                check_tki(
-                    (tki.tki_dspark_markov_gru_upd)(
-                        self.rnn_proj.as_ptr() as *const f32,
-                        self.rnn_state.as_mut_ptr() as *mut f32,
-                        self.rnn_lat.as_mut_ptr() as *mut f32,
-                        r as c_int,
-                        stream as *mut c_void,
-                    ),
-                    "tki_dspark_markov_gru_upd",
-                )?;
-                check_tki(
-                    (tki.tki_dspark_markov_score_top1)(
-                        self.weights.markov_w2.buf.as_ptr() as *const u16,
-                        self.weights.markov_w2_bias.buf.as_ptr() as *const f32,
-                        self.rnn_lat.as_ptr() as *const f32,
-                        (self.cand_ids.as_ptr() as *const i32).add(s * DSPARK_K_CAND),
-                        (self.cand_base.as_ptr() as *const f32).add(s * DSPARK_K_CAND),
-                        DSPARK_K_CAND as c_int,
-                        r as c_int,
-                        meta.logit_softcap,
-                        self.prev_tok_dev.as_mut_ptr() as *mut i32,
-                        (self.out_ids_dev.as_mut_ptr() as *mut i32).add(s),
-                        (self.out_conf_dev.as_mut_ptr() as *mut f32).add(s),
-                        stream as *mut c_void,
-                    ),
-                    "tki_dspark_markov_score_top1",
+                    "tki_dspark_fill_mask",
                 )?;
             }
+
+            // 2. 3-layer Block-B non-causal transformer backbone.
+            for il in 0..meta.n_layers {
+                let lw = &self.weights.layers[il];
+                let is_swa = meta.swa_pattern.get(il).copied().unwrap_or(false) as c_int;
+                rms_copy(
+                    self.cur.as_ptr() as *const f32,
+                    self.h.as_mut_ptr() as *mut f32,
+                    lw.attn_norm.buf.as_ptr() as *const f32,
+                    b,
+                )?;
+                quant_b(self.h.as_ptr() as *const f32, d, b)?;
+                mmvq_b(
+                    lw.attn_q.qtype,
+                    lw.attn_q.buf.as_ptr(),
+                    self.q.as_mut_ptr() as *mut f32,
+                    d,
+                    q_dim,
+                    b,
+                )?;
+                mmvq_b(
+                    lw.attn_k.qtype,
+                    lw.attn_k.buf.as_ptr(),
+                    self.k.as_mut_ptr() as *mut f32,
+                    d,
+                    kv_dim,
+                    b,
+                )?;
+                mmvq_b(
+                    lw.attn_v.qtype,
+                    lw.attn_v.buf.as_ptr(),
+                    self.v.as_mut_ptr() as *mut f32,
+                    d,
+                    kv_dim,
+                    b,
+                )?;
+                unsafe {
+                    check_tki(
+                        (tki.tki_dspark_rmsnorm_rope)(
+                            self.q.as_mut_ptr() as *mut f32,
+                            lw.attn_q_norm.buf.as_ptr() as *const f32,
+                            self.pos_dev.as_ptr() as *const i32,
+                            meta.rope_theta,
+                            meta.rms_eps,
+                            b as c_int,
+                            meta.n_head as c_int,
+                            meta.head_dim as c_int,
+                            stream as *mut c_void,
+                        ),
+                        "dspark q rope",
+                    )?;
+                    check_tki(
+                        (tki.tki_dspark_rmsnorm_rope)(
+                            self.k.as_mut_ptr() as *mut f32,
+                            lw.attn_k_norm.buf.as_ptr() as *const f32,
+                            self.pos_dev.as_ptr() as *const i32,
+                            meta.rope_theta,
+                            meta.rms_eps,
+                            b as c_int,
+                            meta.n_kv as c_int,
+                            meta.head_dim as c_int,
+                            stream as *mut c_void,
+                        ),
+                        "dspark k rope",
+                    )?;
+                    check_tki(
+                        (tki.tki_dspark_block_attn)(
+                            self.q.as_ptr() as *const f32,
+                            self.k.as_ptr() as *const f32,
+                            self.v.as_ptr() as *const f32,
+                            st.ctx_k[il].as_ptr(),
+                            st.ctx_v[il].as_ptr(),
+                            self.pos_dev.as_ptr() as *const i32,
+                            is_swa,
+                            meta.swa_window as c_int,
+                            st.ctx_cap[il] as c_int,
+                            b as c_int,
+                            meta.n_head as c_int,
+                            meta.n_kv as c_int,
+                            meta.head_dim as c_int,
+                            self.attn_out.as_mut_ptr() as *mut f32,
+                            stream as *mut c_void,
+                        ),
+                        "tki_dspark_block_attn",
+                    )?;
+                }
+                quant_b(self.attn_out.as_ptr() as *const f32, q_dim, b)?;
+                mmvq_b(
+                    lw.attn_output.qtype,
+                    lw.attn_output.buf.as_ptr(),
+                    self.proj.as_mut_ptr() as *mut f32,
+                    q_dim,
+                    d,
+                    b,
+                )?;
+                unsafe {
+                    check_tki(
+                        (tki.tki_add)(
+                            self.cur.as_ptr() as *const f32,
+                            self.proj.as_ptr() as *const f32,
+                            self.cur.as_mut_ptr() as *mut f32,
+                            (b * d) as c_int,
+                            stream as *mut c_void,
+                        ),
+                        "dspark attn add",
+                    )?;
+                }
+
+                rms_copy(
+                    self.cur.as_ptr() as *const f32,
+                    self.h.as_mut_ptr() as *mut f32,
+                    lw.ffn_norm.buf.as_ptr() as *const f32,
+                    b,
+                )?;
+                quant_b(self.h.as_ptr() as *const f32, d, b)?;
+                mmvq_b(
+                    lw.ffn_gate.qtype,
+                    lw.ffn_gate.buf.as_ptr(),
+                    self.gate.as_mut_ptr() as *mut f32,
+                    d,
+                    inter,
+                    b,
+                )?;
+                mmvq_b(
+                    lw.ffn_up.qtype,
+                    lw.ffn_up.buf.as_ptr(),
+                    self.up.as_mut_ptr() as *mut f32,
+                    d,
+                    inter,
+                    b,
+                )?;
+                unsafe {
+                    check_tki(
+                        (tki.tki_dspark_swiglu)(
+                            self.gate.as_ptr() as *const f32,
+                            self.up.as_ptr() as *const f32,
+                            self.act.as_mut_ptr() as *mut f32,
+                            (b * inter) as c_int,
+                            stream as *mut c_void,
+                        ),
+                        "tki_dspark_swiglu",
+                    )?;
+                }
+                quant_b(self.act.as_ptr() as *const f32, inter, b)?;
+                mmvq_b(
+                    lw.ffn_down.qtype,
+                    lw.ffn_down.buf.as_ptr(),
+                    self.proj.as_mut_ptr() as *mut f32,
+                    inter,
+                    d,
+                    b,
+                )?;
+                unsafe {
+                    check_tki(
+                        (tki.tki_add)(
+                            self.cur.as_ptr() as *const f32,
+                            self.proj.as_ptr() as *const f32,
+                            self.cur.as_mut_ptr() as *mut f32,
+                            (b * d) as c_int,
+                            stream as *mut c_void,
+                        ),
+                        "dspark ffn add",
+                    )?;
+                }
+            }
+
+            // 3. Final output_norm + target lm_head base logits for slots 1..B-1 + 2-stage Top-K.
+            rms_copy(
+                self.cur.as_ptr() as *const f32,
+                self.cur.as_mut_ptr() as *mut f32,
+                self.weights.output_norm.buf.as_ptr() as *const f32,
+                b,
+            )?;
+            let hs1 = unsafe { (self.cur.as_ptr() as *const f32).add(d) };
+            quant_b(hs1, d, n_dr)?;
+            mmvq_b(
+                lm_head_qtype,
+                lm_head_ptr,
+                self.base_logits.as_mut_ptr() as *mut f32,
+                d,
+                self.lm_head_vocab_ld,
+                n_dr,
+            )?;
+            unsafe {
+                check_tki(
+                    (tki.tki_dspark_top_cand)(
+                        self.base_logits.as_ptr() as *const f32,
+                        meta.vocab_size as c_int,
+                        self.lm_head_vocab_ld as c_int,
+                        n_dr as c_int,
+                        DSPARK_K_CAND as c_int,
+                        self.tmp_ids.as_mut_ptr() as *mut i32,
+                        self.tmp_vals.as_mut_ptr() as *mut f32,
+                        self.cand_ids.as_mut_ptr() as *mut i32,
+                        self.cand_base.as_mut_ptr() as *mut f32,
+                        stream as *mut c_void,
+                    ),
+                    "tki_dspark_top_cand",
+                )?;
+            }
+
+            // 4. 7-step on-GPU Recurrent Markov head (zero host syncs between steps).
+            unsafe {
+                hip_ok(
+                    hipMemsetAsync(self.rnn_state.as_mut_ptr(), 0, r * 4, stream),
+                    "zero rnn_state",
+                )?;
+                hip_ok(
+                    hipMemcpyAsync(
+                        self.prev_tok_dev.as_mut_ptr(),
+                        self.anchor_dev.as_ptr(),
+                        4,
+                        hipMemcpyDeviceToDevice,
+                        stream,
+                    ),
+                    "anchor D2D",
+                )?;
+                for s in 0..n_dr {
+                    let hs = (self.cur.as_ptr() as *const f32).add((s + 1) * d);
+                    check_tki(
+                        (tki.tki_dspark_markov_prep)(
+                            self.prev_tok_dev.as_ptr() as *const i32,
+                            self.rnn_state.as_ptr() as *const f32,
+                            hs,
+                            st.f_rnn.as_ptr() as *const f32,
+                            self.pos_dev.as_ptr() as *const i32,
+                            DSPARK_FRNN_CAP as c_int,
+                            self.weights.markov_w1.buf.as_ptr() as *const u16,
+                            self.rnn_joint.as_mut_ptr() as *mut f32,
+                            r as c_int,
+                            d as c_int,
+                            stream as *mut c_void,
+                        ),
+                        "tki_dspark_markov_prep",
+                    )?;
+                    check_tki(
+                        (tki.tki_dspark_bf16_matvec_bias)(
+                            self.weights.joint_proj_w.buf.as_ptr() as *const u16,
+                            self.weights.joint_proj_b.buf.as_ptr() as *const f32,
+                            self.rnn_joint.as_ptr() as *const f32,
+                            self.rnn_proj.as_mut_ptr() as *mut f32,
+                            (2 * r + 2 * d) as c_int,
+                            (3 * r) as c_int,
+                            stream as *mut c_void,
+                        ),
+                        "tki_dspark_bf16_matvec_bias",
+                    )?;
+                    check_tki(
+                        (tki.tki_dspark_markov_gru_upd)(
+                            self.rnn_proj.as_ptr() as *const f32,
+                            self.rnn_state.as_mut_ptr() as *mut f32,
+                            self.rnn_lat.as_mut_ptr() as *mut f32,
+                            r as c_int,
+                            stream as *mut c_void,
+                        ),
+                        "tki_dspark_markov_gru_upd",
+                    )?;
+                    check_tki(
+                        (tki.tki_dspark_markov_score_top1)(
+                            self.weights.markov_w2.buf.as_ptr() as *const u16,
+                            self.weights.markov_w2_bias.buf.as_ptr() as *const f32,
+                            self.rnn_lat.as_ptr() as *const f32,
+                            (self.cand_ids.as_ptr() as *const i32).add(s * DSPARK_K_CAND),
+                            (self.cand_base.as_ptr() as *const f32).add(s * DSPARK_K_CAND),
+                            DSPARK_K_CAND as c_int,
+                            r as c_int,
+                            meta.logit_softcap,
+                            self.prev_tok_dev.as_mut_ptr() as *mut i32,
+                            (self.out_ids_dev.as_mut_ptr() as *mut i32).add(s),
+                            (self.out_conf_dev.as_mut_ptr() as *mut f32).add(s),
+                            stream as *mut c_void,
+                        ),
+                        "tki_dspark_markov_score_top1",
+                    )?;
+                }
+            }
+            Ok(())
+        };
+
+        if self.use_graphs {
+            let cached = self
+                .draft_graphs
+                .lock()
+                .ok()
+                .and_then(|g| g.get(&slot).copied());
+            if let Some(raw_exec) = cached {
+                unsafe {
+                    hip_ok(
+                        hipGraphLaunch(raw_exec as hipGraphExec_t, stream),
+                        "hipGraphLaunch dspark",
+                    )?;
+                }
+            } else {
+                let mut graph: hipGraph_t = std::ptr::null_mut();
+                let mut exec: hipGraphExec_t = std::ptr::null_mut();
+                let began = unsafe {
+                    hipStreamBeginCapture(
+                        stream,
+                        hipStreamCaptureMode::hipStreamCaptureModeThreadLocal,
+                    )
+                    .is_success()
+                };
+                if began {
+                    let cap_res = emit_body();
+                    let end_ok = unsafe { hipStreamEndCapture(stream, &mut graph).is_success() };
+                    if cap_res.is_ok() && end_ok && !graph.is_null() {
+                        let inst_ok = unsafe {
+                            hipGraphInstantiate(
+                                &mut exec,
+                                graph,
+                                std::ptr::null_mut(),
+                                std::ptr::null_mut(),
+                                0,
+                            )
+                            .is_success()
+                        };
+                        unsafe {
+                            let _ = hipGraphDestroy(graph);
+                        }
+                        if inst_ok && !exec.is_null() {
+                            if let Ok(mut map) = self.draft_graphs.lock() {
+                                map.insert(slot, exec as usize);
+                            }
+                            unsafe {
+                                hip_ok(
+                                    hipGraphLaunch(exec, stream),
+                                    "hipGraphLaunch dspark (first)",
+                                )?;
+                            }
+                        } else {
+                            emit_body()?;
+                        }
+                    } else {
+                        if !graph.is_null() {
+                            unsafe {
+                                let _ = hipGraphDestroy(graph);
+                            }
+                        }
+                        emit_body()?;
+                    }
+                } else {
+                    emit_body()?;
+                }
+            }
+        } else {
+            emit_body()?;
+        }
+
+        unsafe {
             let mut ids = vec![0i32; n_dr];
             let mut confs = vec![0.0f32; n_dr];
             hip_ok(

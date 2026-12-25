@@ -353,10 +353,10 @@ int tki_dspark_kv_store_f16(const float* k_f32, const float* v_f32,
 int tki_dspark_fill_mask(const float* mask_embd, float* cur,
                          int block_size, int hidden, void* stream);
 
-/* Non-causal Block-B attention: attends committed FP16 ctx [c0..apos-1] + all B draft tokens. */
+/* Non-causal Block-B attention: attends committed FP16 ctx [c0..*apos_dev-1] + all B draft tokens. */
 int tki_dspark_block_attn(const float* q, const float* kd, const float* vd,
                           const void* ctx_k_f16, const void* ctx_v_f16,
-                          int apos, int is_swa, int swa_win, int ctx_cap,
+                          const int32_t* apos_dev, int is_swa, int swa_win, int ctx_cap,
                           int block_size, int n_head, int n_kv, int head_dim,
                           float* out, void* stream);
 
@@ -370,10 +370,10 @@ int tki_dspark_top_cand(const float* base_logits, int vocab, int ld,
                         int32_t* tmp_ids, float* tmp_vals,
                         int32_t* cand_ids, float* cand_base, void* stream);
 
-/* Build joint_out[2*rank + 2*hidden] = [state, bf16(markov_w1[*prev_tok_dev]), hidden_s, f_rnn[(apos-1)%frnn_cap]]. */
+/* Build joint_out[2*rank + 2*hidden] = [state, bf16(markov_w1[*prev_tok_dev]), hidden_s, f_rnn[(*apos_dev-1)%frnn_cap]]. */
 int tki_dspark_markov_prep(const int32_t* prev_tok_dev, const float* state,
                            const float* hidden_s, const float* f_rnn_ring,
-                           int apos, int frnn_cap,
+                           const int32_t* apos_dev, int frnn_cap,
                            const uint16_t* markov_w1_bf16,
                            float* joint_out, int rank, int hidden, void* stream);
 
