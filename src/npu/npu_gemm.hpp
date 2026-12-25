@@ -55,8 +55,10 @@ public:
 
     bool Submit(hipStream_t ready_stream, int a_id, const int* b_ids, const int* c_ids, int count);
     bool SubmitKernel(int kernel_id, hipStream_t ready_stream, int a_id, const int* b_ids, const int* c_ids, int count,
-                      std::uint32_t valid_tokens = 0);
+                      std::uint32_t valid_tokens = 0, bool sync_b = false);
+    std::uint64_t LastEnqueuedSeq() const noexcept;
     bool Wait(hipStream_t consumer_stream);
+    bool WaitSeq(hipStream_t consumer_stream, std::uint64_t target);
 
     bool Healthy() const noexcept;
     bool TryRecover();

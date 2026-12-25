@@ -8,8 +8,9 @@
 //! - Intra-chunk layer yielding hook for `talus_sched::LayerYieldPlanner`
 
 use std::collections::HashMap;
-use std::ffi::c_void;
+use std::ffi::{c_void, CString};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::Instant;
 
 use hip_sys::{
@@ -579,6 +580,158 @@ impl Inkling2Scratch {
     }
 }
 
+struct Fv51NpuInner {
+    og_b_ids: Vec<Option<[i32; 3]>>, // [n_phys_layers] -> 3x1024 = 3072 cols (strictly 1x RAM after FinalizeWeights)
+    o_b_ids: Vec<Option<[i32; 2]>>, // [n_phys_layers] -> 2x1024 = 2048 cols (GPU runs tail 256 cols)
+    skip_mask_dev: DevBuf,          // [n_experts] u8
+    offsets_host: Vec<i32>,         // [n_experts + 1]
+    npu_experts: Vec<i32>,          // scratch
+    skip_mask_host: Vec<u8>,        // [n_experts]
+}
+
+struct Fv51NpuState {
+    ctx: *mut c_void,
+    inner: Mutex<Fv51NpuInner>,
+    attn_og_on: bool,
+    attn_o_on: bool,
+    moe_on: bool,
+    moe_dn_override: Option<bool>,
+    attn_min_t: usize,
+    moe_min_t: usize,
+    moe_min_mc_override: Option<usize>,
+    moe_max_exp_override: Option<usize>,
+    n_experts: usize,
+}
+
+unsafe impl Send for Fv51NpuState {}
+unsafe impl Sync for Fv51NpuState {}
+
+impl Fv51NpuState {
+    fn open_from_env(tki: &Tki, n_phys_layers: usize, n_experts: usize) -> Option<Self> {
+        let dir = std::env::var("TALUS_FV51_NPU_DIR")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                std::env::var("TALUS_NPU_DIR")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            })?;
+        let cdir = CString::new(dir.trim()).ok()?;
+        let mut ctx: *mut c_void = std::ptr::null_mut();
+        let mut err_buf = [0u8; 512];
+        let rc = unsafe {
+            (tki.tki_fv51_npu_create)(
+                cdir.as_ptr(),
+                &mut ctx,
+                err_buf.as_mut_ptr() as *mut core::ffi::c_char,
+                err_buf.len(),
+            )
+        };
+        if rc != 0 || ctx.is_null() {
+            let msg = std::ffi::CStr::from_bytes_until_nul(&err_buf)
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| format!("rc={rc}"));
+            eprintln!("talus-fv51-npu: disabled ({msg})");
+            return None;
+        }
+        let env_bool = |k: &str, def: bool| -> bool {
+            std::env::var(k)
+                .ok()
+                .map(|v| {
+                    !(v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false"))
+                })
+                .unwrap_or(def)
+        };
+        let env_usize = |k: &str, def: usize| -> usize {
+            std::env::var(k)
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(def)
+        };
+        let env_opt_bool = |k: &str| -> Option<bool> {
+            std::env::var(k).ok().map(|v| {
+                !(v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false"))
+            })
+        };
+        let env_opt_usize = |k: &str| -> Option<usize> {
+            std::env::var(k).ok().and_then(|v| v.parse::<usize>().ok())
+        };
+        // Low-memory optimal defaults:
+        //   - Streaming zero-cache Trellis MoE enabled (only ~77-103 MB total NPU RAM, +27% PP2048!)
+        //   - Static Attention caches (og=143 MB, o=127 MB) opt-in via TALUS_FV51_NPU_ATTN / _O_PROJ
+        //   - Auto-scales MoE DN (n_tok >= 1024), min_mc, and max_exp with chunk size!
+        let attn_og_on = env_bool("TALUS_FV51_NPU_ATTN", false);
+        let attn_o_on = env_bool("TALUS_FV51_NPU_O_PROJ", false);
+        let moe_on = env_bool("TALUS_FV51_NPU_MOE", true);
+        let moe_dn_override = env_opt_bool("TALUS_FV51_NPU_MOE_DN");
+        let attn_min_t = env_usize("TALUS_FV51_NPU_ATTN_MIN_T", 256).max(64);
+        let moe_min_t = env_usize("TALUS_FV51_NPU_MOE_MIN_T", 512).max(64);
+        let moe_min_mc_override = env_opt_usize("TALUS_FV51_NPU_MOE_MIN_MC").map(|v| v.max(1));
+        let moe_max_exp_override =
+            env_opt_usize("TALUS_FV51_NPU_MOE_MAX_EXP").map(|v| v.min(n_experts));
+        let skip_mask_dev = DevBuf::alloc(n_experts.max(64)).ok()?;
+        eprintln!(
+            "talus-fv51-npu: enabled (dir={}, og={}, o={}, moe_gu={}, moe_dn={}, moe_min_t={})",
+            dir.trim(),
+            attn_og_on as u8,
+            attn_o_on as u8,
+            moe_on as u8,
+            match moe_dn_override {
+                Some(true) => "1",
+                Some(false) => "0",
+                None => "auto(>=1024)",
+            },
+            moe_min_t,
+        );
+        Some(Self {
+            ctx,
+            inner: Mutex::new(Fv51NpuInner {
+                og_b_ids: vec![None; n_phys_layers],
+                o_b_ids: vec![None; n_phys_layers],
+                skip_mask_dev,
+                offsets_host: vec![0i32; n_experts + 1],
+                npu_experts: Vec::with_capacity(n_experts),
+                skip_mask_host: vec![0u8; n_experts],
+            }),
+            attn_og_on,
+            attn_o_on,
+            moe_on,
+            moe_dn_override,
+            attn_min_t,
+            moe_min_t,
+            moe_min_mc_override,
+            moe_max_exp_override,
+            n_experts,
+        })
+    }
+
+    fn moe_params(&self, n_tok: usize) -> (usize, usize, bool) {
+        let min_mc = self
+            .moe_min_mc_override
+            .unwrap_or_else(|| (n_tok / 32).max(32));
+        let max_exp = self
+            .moe_max_exp_override
+            .unwrap_or(if n_tok >= 1024 { 20 } else { 16 })
+            .min(self.n_experts);
+        let dn_on = self.moe_dn_override.unwrap_or(n_tok >= 1024);
+        (min_mc, max_exp, dn_on)
+    }
+
+    fn healthy(&self, tki: &Tki) -> bool {
+        unsafe { (tki.tki_fv51_npu_healthy)(self.ctx) != 0 }
+    }
+
+    fn pick_pad_m(&self, tki: &Tki, n_tok: usize, k_dim: i32) -> Option<i32> {
+        [64i32, 128, 256, 512, 1024, 2048]
+            .iter()
+            .find(|&&m| {
+                (m as usize) >= n_tok
+                    && unsafe { (tki.tki_fv51_npu_has_shape)(self.ctx, m, k_dim, 1024) != 0 }
+            })
+            .copied()
+    }
+}
+
 pub struct Inkling2Engine {
     pub opts: Inkling2Options,
     pub weights: Inkling2Weights,
@@ -593,12 +746,20 @@ pub struct Inkling2Engine {
     pub pool_ctrl: SessionPoolController,
     pub conv_cache: ConversationCache<Inkling2ParkedState>,
     pub dspark: Option<Inkling2Drafter>,
+    fv51_npu: Option<Fv51NpuState>,
     sc: Inkling2Scratch,
 }
 
 impl Drop for Inkling2Engine {
     fn drop(&mut self) {
         self.drop_graphs();
+        if let Some(npu) = self.fv51_npu.take() {
+            if !npu.ctx.is_null() {
+                unsafe {
+                    (self.tki.tki_fv51_npu_destroy)(npu.ctx);
+                }
+            }
+        }
         if !self.blas_handle.is_null() {
             unsafe {
                 let _ = (self.tki.tki_blas_destroy)(self.blas_handle);
@@ -688,6 +849,12 @@ impl Inkling2Engine {
             None
         };
 
+        let fv51_npu = if weights.is_fv51() {
+            Fv51NpuState::open_from_env(&tki, weights.layers.len(), weights.meta.n_experts)
+        } else {
+            None
+        };
+
         Ok(Self {
             opts,
             weights,
@@ -702,6 +869,7 @@ impl Inkling2Engine {
             pool_ctrl,
             conv_cache,
             dspark,
+            fv51_npu,
             sc,
         })
     }
@@ -2606,6 +2774,7 @@ impl Inkling2Engine {
                 t_attn_res += sync_ms(s, tp0);
             }
             let tp_qkv = Instant::now();
+            let mut fv51_og_npu_pad_m: Option<i32> = None;
             // Q, K, V, R, Sink, Gate projections
             match &layer.proj {
                 Inkling2LayerProj::Gguf(gp) => {
@@ -2683,6 +2852,60 @@ impl Inkling2Engine {
                         // 2. Attention projections: direct RDNA 3.5 FP16 WMMA for prefill (n_tok >= 32),
                         //    or fused NF4/NF5 kernels for decode & verify!
                         if n_tok >= 32 {
+                            // Try async XDNA2 NPU offload for og_proj (3x1024 = 3072 cols) FIRST so it
+                            // overlaps 100% with GPU q/rel/k/v + sconv4 + qkvr + kv_store!
+                            if prefill_seq.is_some() {
+                                if let Some(ref npu) = eng.fv51_npu {
+                                    if npu.attn_og_on
+                                        && n_tok >= npu.attn_min_t
+                                        && npu.healthy(&eng.tki)
+                                    {
+                                        if let Some(pad_m) =
+                                            npu.pick_pad_m(&eng.tki, n_tok, d as i32)
+                                        {
+                                            let b_ids_opt = if let Ok(mut st) = npu.inner.lock() {
+                                                if st.og_b_ids[ip].is_none() {
+                                                    let mut ids = [0i32; 3];
+                                                    let rc =
+                                                        (eng.tki.tki_fv51_npu_encode_nf4_slices)(
+                                                            npu.ctx,
+                                                            fv.ptr(fl.og_pay),
+                                                            fv.ptr(fl.og_sc),
+                                                            d as i32,
+                                                            meta.q_dim() as i32,
+                                                            0,
+                                                            3,
+                                                            ids.as_mut_ptr(),
+                                                            s as *mut c_void,
+                                                        );
+                                                    if rc == 0 {
+                                                        st.og_b_ids[ip] = Some(ids);
+                                                    }
+                                                }
+                                                st.og_b_ids[ip]
+                                            } else {
+                                                None
+                                            };
+                                            if let Some(b_ids) = b_ids_opt {
+                                                if (eng.tki.tki_fv51_npu_submit_f16)(
+                                                    npu.ctx,
+                                                    0,
+                                                    x_rot0 as *const c_void,
+                                                    n_tok as i32,
+                                                    pad_m,
+                                                    d as i32,
+                                                    b_ids.as_ptr(),
+                                                    3,
+                                                    s as *mut c_void,
+                                                ) == 0
+                                                {
+                                                    fv51_og_npu_pad_m = Some(pad_m);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             let xr_k = (x_rot0 as *const u8).add(k_slot as usize * n_tok * d * 2)
                                 as *const c_void;
                             let xr_v = (x_rot0 as *const u8).add(v_slot as usize * n_tok * d * 2)
@@ -2705,23 +2928,25 @@ impl Inkling2Engine {
                                 ),
                                 "fv51 q wmma",
                             )?;
-                            check_tki(
-                                (eng.tki.tki_fv51_nf4_gemm_f16)(
-                                    eng.blas_handle,
-                                    fv.ptr(fl.og_pay),
-                                    fv.ptr(fl.og_sc),
-                                    x_rot0 as *const c_void,
-                                    eng.sc.gate_a.as_mut_ptr() as *mut f32,
-                                    std::ptr::null(),
-                                    std::ptr::null(),
-                                    sw,
-                                    n_tok as i32,
-                                    d as i32,
-                                    meta.q_dim() as i32,
-                                    s as *mut c_void,
-                                ),
-                                "fv51 og wmma",
-                            )?;
+                            if fv51_og_npu_pad_m.is_none() {
+                                check_tki(
+                                    (eng.tki.tki_fv51_nf4_gemm_f16)(
+                                        eng.blas_handle,
+                                        fv.ptr(fl.og_pay),
+                                        fv.ptr(fl.og_sc),
+                                        x_rot0 as *const c_void,
+                                        eng.sc.gate_a.as_mut_ptr() as *mut f32,
+                                        std::ptr::null(),
+                                        std::ptr::null(),
+                                        sw,
+                                        n_tok as i32,
+                                        d as i32,
+                                        meta.q_dim() as i32,
+                                        s as *mut c_void,
+                                    ),
+                                    "fv51 og wmma",
+                                )?;
+                            }
                             check_tki(
                                 (eng.tki.tki_fv51_nf4_gemm_f16)(
                                     eng.blas_handle,
@@ -3091,6 +3316,47 @@ impl Inkling2Engine {
                         ),
                         "kv_store_seq_dev",
                     )?;
+                    // Finish overlapped NPU og_proj right before attention consumes gate_a (with GPU fallback).
+                    if let Some(pad_m) = fv51_og_npu_pad_m {
+                        let ok = eng.fv51_npu.as_ref().is_some_and(|npu| {
+                            (eng.tki.tki_fv51_npu_finish_f32)(
+                                npu.ctx,
+                                0,
+                                n_tok as i32,
+                                pad_m,
+                                3,
+                                0,
+                                meta.q_dim() as i32,
+                                eng.sc.gate_a.as_mut_ptr() as *mut f32,
+                                std::ptr::null(),
+                                std::ptr::null(),
+                                s as *mut c_void,
+                            ) == 0
+                        });
+                        if !ok {
+                            if let Inkling2LayerProj::Fv51(fl) = &layer.proj {
+                                let fv = eng.weights.fv51().unwrap();
+                                let x_rot0 = eng.sc.fv51_x_rot.as_ref().unwrap().as_ptr();
+                                check_tki(
+                                    (eng.tki.tki_fv51_nf4_gemm_f16)(
+                                        eng.blas_handle,
+                                        fv.ptr(fl.og_pay),
+                                        fv.ptr(fl.og_sc),
+                                        x_rot0 as *const c_void,
+                                        eng.sc.gate_a.as_mut_ptr() as *mut f32,
+                                        std::ptr::null(),
+                                        std::ptr::null(),
+                                        eng.sc.pf_w_f16.as_ptr() as *mut c_void,
+                                        n_tok as i32,
+                                        d as i32,
+                                        meta.q_dim() as i32,
+                                        s as *mut c_void,
+                                    ),
+                                    "fv51 og wmma fallback",
+                                )?;
+                            }
+                        }
+                    }
                     check_tki(
                         (eng.tki.tki_attn_prefill_seq_dev)(
                             eng.sc.q.as_ptr() as *const f32,
@@ -3282,23 +3548,114 @@ impl Inkling2Engine {
                             "fv51_r51_3072",
                         )?;
                         if n_tok >= 32 {
-                            check_tki(
-                                (eng.tki.tki_fv51_nf4_gemm_f16)(
-                                    eng.blas_handle,
-                                    fv.ptr(fl.o_pay),
-                                    fv.ptr(fl.o_sc),
-                                    x_rot0 as *const c_void,
-                                    eng.sc.o_proj.as_mut_ptr() as *mut f32,
-                                    o_ea,
-                                    eora_t as *const f32,
-                                    eng.sc.pf_w_f16.as_ptr() as *mut c_void,
-                                    n_tok as i32,
-                                    meta.q_dim() as i32,
-                                    d as i32,
-                                    s as *mut c_void,
-                                ),
-                                "fv51 o wmma",
-                            )?;
+                            let mut o_npu_done = false;
+                            if prefill_seq.is_some() {
+                                if let Some(ref npu) = eng.fv51_npu {
+                                    if npu.attn_o_on
+                                        && n_tok >= npu.attn_min_t
+                                        && npu.healthy(&eng.tki)
+                                    {
+                                        if let Some(pad_m) =
+                                            npu.pick_pad_m(&eng.tki, n_tok, meta.q_dim() as i32)
+                                        {
+                                            let b_ids_opt = if let Ok(mut st) = npu.inner.lock() {
+                                                if st.o_b_ids[ip].is_none() {
+                                                    let mut ids = [0i32; 2];
+                                                    let rc =
+                                                        (eng.tki.tki_fv51_npu_encode_nf4_slices)(
+                                                            npu.ctx,
+                                                            fv.ptr(fl.o_pay),
+                                                            fv.ptr(fl.o_sc),
+                                                            meta.q_dim() as i32,
+                                                            d as i32,
+                                                            0,
+                                                            2,
+                                                            ids.as_mut_ptr(),
+                                                            s as *mut c_void,
+                                                        );
+                                                    if rc == 0 {
+                                                        st.o_b_ids[ip] = Some(ids);
+                                                    }
+                                                }
+                                                st.o_b_ids[ip]
+                                            } else {
+                                                None
+                                            };
+                                            if let Some(b_ids) = b_ids_opt {
+                                                if (eng.tki.tki_fv51_npu_submit_f16)(
+                                                    npu.ctx,
+                                                    1,
+                                                    x_rot0 as *const c_void,
+                                                    n_tok as i32,
+                                                    pad_m,
+                                                    meta.q_dim() as i32,
+                                                    b_ids.as_ptr(),
+                                                    2,
+                                                    s as *mut c_void,
+                                                ) == 0
+                                                {
+                                                    // Concurrently run trailing 256 cols [2048..2304) on GPU!
+                                                    if d > 2048 {
+                                                        check_tki(
+                                                            (eng.tki.tki_fv51_nf4_gemm_f16_cols)(
+                                                                fv.ptr(fl.o_pay),
+                                                                fv.ptr(fl.o_sc),
+                                                                x_rot0 as *const c_void,
+                                                                eng.sc.o_proj.as_mut_ptr()
+                                                                    as *mut f32,
+                                                                o_ea,
+                                                                eora_t as *const f32,
+                                                                n_tok as i32,
+                                                                meta.q_dim() as i32,
+                                                                d as i32,
+                                                                2048,
+                                                                (d - 2048) as i32,
+                                                                s as *mut c_void,
+                                                            ),
+                                                            "fv51 o tail wmma",
+                                                        )?;
+                                                    }
+                                                    if (eng.tki.tki_fv51_npu_finish_f32)(
+                                                        npu.ctx,
+                                                        1,
+                                                        n_tok as i32,
+                                                        pad_m,
+                                                        2,
+                                                        0,
+                                                        d as i32,
+                                                        eng.sc.o_proj.as_mut_ptr() as *mut f32,
+                                                        o_ea,
+                                                        eora_t as *const f32,
+                                                        s as *mut c_void,
+                                                    ) == 0
+                                                    {
+                                                        o_npu_done = true;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if !o_npu_done {
+                                check_tki(
+                                    (eng.tki.tki_fv51_nf4_gemm_f16)(
+                                        eng.blas_handle,
+                                        fv.ptr(fl.o_pay),
+                                        fv.ptr(fl.o_sc),
+                                        x_rot0 as *const c_void,
+                                        eng.sc.o_proj.as_mut_ptr() as *mut f32,
+                                        o_ea,
+                                        eora_t as *const f32,
+                                        eng.sc.pf_w_f16.as_ptr() as *mut c_void,
+                                        n_tok as i32,
+                                        meta.q_dim() as i32,
+                                        d as i32,
+                                        s as *mut c_void,
+                                    ),
+                                    "fv51 o wmma",
+                                )?;
+                            }
                         } else {
                             check_tki(
                                 (eng.tki.tki_fv51_nf4_g128)(
@@ -3592,38 +3949,151 @@ impl Inkling2Engine {
                                 ),
                                 "moe_group_tokens fv51",
                             )?;
-                            if n_tok >= 192 {
-                                check_tki(
-                                    (eng.tki.tki_fv51_moe_gu_wmma)(
-                                        fv.ptr(fl.moe_gu_pay),
-                                        fv.ptr(fl.moe_gu_al),
-                                        fv.ptr(fl.moe_meta),
-                                        eng.sc.pf_moe_offsets.as_ptr() as *const i32,
-                                        eng.sc.pf_moe_idx.as_ptr() as *const i32,
-                                        x_rot0,
-                                        fv.exp_cb128k.as_ptr(),
-                                        eng.sc.moe_gu.as_mut_ptr() as *mut f32,
-                                        meta.n_experts as i32,
-                                        s as *mut c_void,
-                                    ),
-                                    "fv51_moe_gu_wmma",
-                                )?;
-                            } else {
-                                check_tki(
-                                    (eng.tki.tki_fv51_moe_gu_grouped)(
-                                        fv.ptr(fl.moe_gu_pay),
-                                        fv.ptr(fl.moe_gu_al),
-                                        fv.ptr(fl.moe_meta),
-                                        eng.sc.pf_moe_offsets.as_ptr() as *const i32,
-                                        eng.sc.pf_moe_idx.as_ptr() as *const i32,
-                                        x_rot0,
-                                        fv.exp_cb128k.as_ptr(),
-                                        eng.sc.moe_gu.as_mut_ptr() as *mut f32,
-                                        meta.n_experts as i32,
-                                        s as *mut c_void,
-                                    ),
-                                    "fv51_moe_gu_grouped",
-                                )?;
+                            // Optional Streaming Zero-Cache Trellis MoE Hybrid (GPU + XDNA2 NPU concurrent!)
+                            let mut moe_npu_active = false;
+                            let mut moe_npu_dn_on = false;
+                            if prefill_seq.is_some() && n_tok >= 192 {
+                                if let Some(ref npu) = eng.fv51_npu {
+                                    let (moe_min_mc, moe_max_exp, dn_on) = npu.moe_params(n_tok);
+                                    moe_npu_dn_on = dn_on;
+                                    if npu.moe_on
+                                        && n_tok >= npu.moe_min_t
+                                        && moe_max_exp > 0
+                                        && npu.healthy(&eng.tki)
+                                    {
+                                        if let Ok(mut st) = npu.inner.lock() {
+                                            hip_ok(
+                                                hipMemcpyAsync(
+                                                    st.offsets_host.as_mut_ptr() as *mut c_void,
+                                                    eng.sc.pf_moe_offsets.as_ptr(),
+                                                    (meta.n_experts + 1) * 4,
+                                                    hipMemcpyDeviceToHost,
+                                                    s,
+                                                ),
+                                                "fv51 npu moe offsets D2H",
+                                            )?;
+                                            hip_ok(
+                                                hipStreamSynchronize(s),
+                                                "fv51 npu moe offsets sync",
+                                            )?;
+                                            // Select up to moe_max_exp heaviest experts with mc >= moe_min_mc
+                                            let mut cands: Vec<(usize, usize)> = (0..meta
+                                                .n_experts)
+                                                .filter_map(|e| {
+                                                    let mc = (st.offsets_host[e + 1]
+                                                        - st.offsets_host[e])
+                                                        .max(0)
+                                                        as usize;
+                                                    if mc >= moe_min_mc {
+                                                        Some((mc, e))
+                                                    } else {
+                                                        None
+                                                    }
+                                                })
+                                                .collect();
+                                            cands.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+                                            cands.truncate(moe_max_exp);
+                                            if !cands.is_empty() {
+                                                st.npu_experts.clear();
+                                                st.skip_mask_host.fill(0);
+                                                for &(_, e) in &cands {
+                                                    st.npu_experts.push(e as i32);
+                                                    st.skip_mask_host[e] = 1;
+                                                }
+                                                hip_ok(
+                                                    hipMemcpyAsync(
+                                                        st.skip_mask_dev.as_mut_ptr(),
+                                                        st.skip_mask_host.as_ptr() as *const c_void,
+                                                        meta.n_experts,
+                                                        hipMemcpyHostToDevice,
+                                                        s,
+                                                    ),
+                                                    "fv51 npu skip_mask H2D",
+                                                )?;
+                                                let rc_l = (eng.tki.tki_fv51_npu_moe_stream_launch)(
+                                                    npu.ctx,
+                                                    1,
+                                                    fv.ptr(fl.moe_gu_pay),
+                                                    fv.ptr(fl.moe_gu_al),
+                                                    fv.ptr(fl.moe_meta),
+                                                    st.offsets_host.as_ptr(),
+                                                    eng.sc.pf_moe_idx.as_ptr() as *const i32,
+                                                    std::ptr::null(),
+                                                    x_rot0,
+                                                    fv.exp_cb128k.as_ptr(),
+                                                    eng.sc.moe_gu.as_mut_ptr() as *mut f32,
+                                                    st.npu_experts.as_ptr(),
+                                                    st.npu_experts.len() as i32,
+                                                    s as *mut c_void,
+                                                );
+                                                if rc_l == 0 {
+                                                    // Concurrently run all remaining experts on GPU!
+                                                    check_tki(
+                                                        (eng.tki.tki_fv51_moe_gu_wmma_masked)(
+                                                            fv.ptr(fl.moe_gu_pay),
+                                                            fv.ptr(fl.moe_gu_al),
+                                                            fv.ptr(fl.moe_meta),
+                                                            eng.sc.pf_moe_offsets.as_ptr()
+                                                                as *const i32,
+                                                            eng.sc.pf_moe_idx.as_ptr()
+                                                                as *const i32,
+                                                            x_rot0,
+                                                            fv.exp_cb128k.as_ptr(),
+                                                            eng.sc.moe_gu.as_mut_ptr() as *mut f32,
+                                                            st.skip_mask_dev.as_ptr() as *const u8,
+                                                            meta.n_experts as i32,
+                                                            s as *mut c_void,
+                                                        ),
+                                                        "fv51_moe_gu_wmma_masked",
+                                                    )?;
+                                                    check_tki(
+                                                        (eng.tki.tki_fv51_npu_moe_stream_join)(
+                                                            npu.ctx,
+                                                            s as *mut c_void,
+                                                        ),
+                                                        "fv51_npu_moe_gu_join",
+                                                    )?;
+                                                    moe_npu_active = true;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if !moe_npu_active {
+                                if n_tok >= 192 {
+                                    check_tki(
+                                        (eng.tki.tki_fv51_moe_gu_wmma)(
+                                            fv.ptr(fl.moe_gu_pay),
+                                            fv.ptr(fl.moe_gu_al),
+                                            fv.ptr(fl.moe_meta),
+                                            eng.sc.pf_moe_offsets.as_ptr() as *const i32,
+                                            eng.sc.pf_moe_idx.as_ptr() as *const i32,
+                                            x_rot0,
+                                            fv.exp_cb128k.as_ptr(),
+                                            eng.sc.moe_gu.as_mut_ptr() as *mut f32,
+                                            meta.n_experts as i32,
+                                            s as *mut c_void,
+                                        ),
+                                        "fv51_moe_gu_wmma",
+                                    )?;
+                                } else {
+                                    check_tki(
+                                        (eng.tki.tki_fv51_moe_gu_grouped)(
+                                            fv.ptr(fl.moe_gu_pay),
+                                            fv.ptr(fl.moe_gu_al),
+                                            fv.ptr(fl.moe_meta),
+                                            eng.sc.pf_moe_offsets.as_ptr() as *const i32,
+                                            eng.sc.pf_moe_idx.as_ptr() as *const i32,
+                                            x_rot0,
+                                            fv.exp_cb128k.as_ptr(),
+                                            eng.sc.moe_gu.as_mut_ptr() as *mut f32,
+                                            meta.n_experts as i32,
+                                            s as *mut c_void,
+                                        ),
+                                        "fv51_moe_gu_grouped",
+                                    )?;
+                                }
                             }
                             check_tki(
                                 (eng.tki.tki_fv51_moe_situ_r51)(
@@ -3642,40 +4112,95 @@ impl Inkling2Engine {
                                 hipMemsetAsync(eng.sc.moe_out.as_mut_ptr(), 0, bytes_td, s),
                                 "zero moe_out fv51 grouped",
                             )?;
-                            if n_tok >= 192 {
-                                check_tki(
-                                    (eng.tki.tki_fv51_moe_dn_wmma)(
-                                        fv.ptr(fl.moe_dn_pay),
-                                        fv.ptr(fl.moe_dn_al),
-                                        fv.ptr(fl.moe_meta),
-                                        eng.sc.pf_moe_offsets.as_ptr() as *const i32,
-                                        eng.sc.pf_moe_idx.as_ptr() as *const i32,
-                                        eng.sc.pf_moe_w.as_ptr() as *const f32,
-                                        dn_rot as *const c_void,
-                                        fv.exp_cb128k.as_ptr(),
-                                        eng.sc.moe_out.as_mut_ptr() as *mut f32,
-                                        meta.n_experts as i32,
-                                        s as *mut c_void,
-                                    ),
-                                    "fv51_moe_dn_wmma",
-                                )?;
-                            } else {
-                                check_tki(
-                                    (eng.tki.tki_fv51_moe_dn_grouped)(
-                                        fv.ptr(fl.moe_dn_pay),
-                                        fv.ptr(fl.moe_dn_al),
-                                        fv.ptr(fl.moe_meta),
-                                        eng.sc.pf_moe_offsets.as_ptr() as *const i32,
-                                        eng.sc.pf_moe_idx.as_ptr() as *const i32,
-                                        eng.sc.pf_moe_w.as_ptr() as *const f32,
-                                        dn_rot as *const c_void,
-                                        fv.exp_cb128k.as_ptr(),
-                                        eng.sc.moe_out.as_mut_ptr() as *mut f32,
-                                        meta.n_experts as i32,
-                                        s as *mut c_void,
-                                    ),
-                                    "fv51_moe_dn_grouped",
-                                )?;
+                            let mut dn_npu_done = false;
+                            if moe_npu_active && moe_npu_dn_on {
+                                if let Some(ref npu) = eng.fv51_npu {
+                                    if npu.healthy(&eng.tki) {
+                                        if let Ok(st) = npu.inner.lock() {
+                                            let rc_l = (eng.tki.tki_fv51_npu_moe_stream_launch)(
+                                                npu.ctx,
+                                                0,
+                                                fv.ptr(fl.moe_dn_pay),
+                                                fv.ptr(fl.moe_dn_al),
+                                                fv.ptr(fl.moe_meta),
+                                                st.offsets_host.as_ptr(),
+                                                eng.sc.pf_moe_idx.as_ptr() as *const i32,
+                                                eng.sc.pf_moe_w.as_ptr() as *const f32,
+                                                dn_rot as *const c_void,
+                                                fv.exp_cb128k.as_ptr(),
+                                                eng.sc.moe_out.as_mut_ptr() as *mut f32,
+                                                st.npu_experts.as_ptr(),
+                                                st.npu_experts.len() as i32,
+                                                s as *mut c_void,
+                                            );
+                                            if rc_l == 0 {
+                                                check_tki(
+                                                    (eng.tki.tki_fv51_moe_dn_wmma_masked)(
+                                                        fv.ptr(fl.moe_dn_pay),
+                                                        fv.ptr(fl.moe_dn_al),
+                                                        fv.ptr(fl.moe_meta),
+                                                        eng.sc.pf_moe_offsets.as_ptr()
+                                                            as *const i32,
+                                                        eng.sc.pf_moe_idx.as_ptr() as *const i32,
+                                                        eng.sc.pf_moe_w.as_ptr() as *const f32,
+                                                        dn_rot as *const c_void,
+                                                        fv.exp_cb128k.as_ptr(),
+                                                        eng.sc.moe_out.as_mut_ptr() as *mut f32,
+                                                        st.skip_mask_dev.as_ptr() as *const u8,
+                                                        meta.n_experts as i32,
+                                                        s as *mut c_void,
+                                                    ),
+                                                    "fv51_moe_dn_wmma_masked",
+                                                )?;
+                                                check_tki(
+                                                    (eng.tki.tki_fv51_npu_moe_stream_join)(
+                                                        npu.ctx,
+                                                        s as *mut c_void,
+                                                    ),
+                                                    "fv51_npu_moe_dn_join",
+                                                )?;
+                                                dn_npu_done = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if !dn_npu_done {
+                                if n_tok >= 192 {
+                                    check_tki(
+                                        (eng.tki.tki_fv51_moe_dn_wmma)(
+                                            fv.ptr(fl.moe_dn_pay),
+                                            fv.ptr(fl.moe_dn_al),
+                                            fv.ptr(fl.moe_meta),
+                                            eng.sc.pf_moe_offsets.as_ptr() as *const i32,
+                                            eng.sc.pf_moe_idx.as_ptr() as *const i32,
+                                            eng.sc.pf_moe_w.as_ptr() as *const f32,
+                                            dn_rot as *const c_void,
+                                            fv.exp_cb128k.as_ptr(),
+                                            eng.sc.moe_out.as_mut_ptr() as *mut f32,
+                                            meta.n_experts as i32,
+                                            s as *mut c_void,
+                                        ),
+                                        "fv51_moe_dn_wmma",
+                                    )?;
+                                } else {
+                                    check_tki(
+                                        (eng.tki.tki_fv51_moe_dn_grouped)(
+                                            fv.ptr(fl.moe_dn_pay),
+                                            fv.ptr(fl.moe_dn_al),
+                                            fv.ptr(fl.moe_meta),
+                                            eng.sc.pf_moe_offsets.as_ptr() as *const i32,
+                                            eng.sc.pf_moe_idx.as_ptr() as *const i32,
+                                            eng.sc.pf_moe_w.as_ptr() as *const f32,
+                                            dn_rot as *const c_void,
+                                            fv.exp_cb128k.as_ptr(),
+                                            eng.sc.moe_out.as_mut_ptr() as *mut f32,
+                                            meta.n_experts as i32,
+                                            s as *mut c_void,
+                                        ),
+                                        "fv51_moe_dn_grouped",
+                                    )?;
+                                }
                             }
                         } else {
                             check_tki(

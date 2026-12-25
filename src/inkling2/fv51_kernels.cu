@@ -2100,11 +2100,11 @@ __global__ void __launch_bounds__(128) k_fv51_nf4_wmma_gemm(
     float* __restrict__ out,
     const half4_t* __restrict__ eora_a,
     const float4* __restrict__ eora_t,
-    int n_tok, int in_cols, int out_cols) {
+    int n_tok, int in_cols, int out_cols, int col_start, int col_end) {
 #if FV51_HAS_GFX11_WMMA
-    const int n_cta = static_cast<int>(blockIdx.x) * 64;
+    const int n_cta = col_start + static_cast<int>(blockIdx.x) * 64;
     const int m_cta = static_cast<int>(blockIdx.y) * 64;
-    if (m_cta >= n_tok || n_cta >= out_cols) return;
+    if (m_cta >= n_tok || n_cta >= col_end) return;
     const int mc = min(64, n_tok - m_cta);
 
     const int tid = static_cast<int>(threadIdx.x);
@@ -2202,7 +2202,7 @@ __global__ void __launch_bounds__(128) k_fv51_nf4_wmma_gemm(
         }
     }
 
-    if (n_row < out_cols) {
+    if (n_row < col_end) {
         const uint32_t rb_e = static_cast<uint32_t>(n_row) >> 5;
         const uint32_t ln_e = static_cast<uint32_t>(n_row) & 31u;
         auto store_m = [&](int m_loc, float val) {
@@ -2222,7 +2222,7 @@ __global__ void __launch_bounds__(128) k_fv51_nf4_wmma_gemm(
     }
 #else
     (void)pay; (void)sc; (void)x_rot; (void)out; (void)eora_a; (void)eora_t;
-    (void)n_tok; (void)in_cols; (void)out_cols;
+    (void)n_tok; (void)in_cols; (void)out_cols; (void)col_start; (void)col_end;
 #endif
 }
 
@@ -2457,11 +2457,15 @@ __global__ void __launch_bounds__(128, 2) k_fv51_moe_wmma(
     const half4_t* __restrict__ x_rot,
     const half4_t* __restrict__ exp_cb128k,
     float* __restrict__ y_out,
+    const uint8_t* __restrict__ skip_expert,
     int n_experts) {
 #if FV51_HAS_GFX11_WMMA
     const uint32_t row_blk = blockIdx.x;
     const uint32_t expert = blockIdx.y;
     if (static_cast<int>(expert) >= n_experts) return;
+    // When skip_expert[expert] != 0, XDNA2 NPU handles slices 0..1 (cols 0..2048, row_blk < 64)
+    // while GPU computes only the trailing 256 cols (row_blk 64..71), avoiding a 75%-padded 3rd NPU slice!
+    if (skip_expert != nullptr && skip_expert[expert] != 0u && row_blk < 64u) return;
 
     const int start = exp_offsets[expert];
     const int end = exp_offsets[expert + 1u];
@@ -2571,8 +2575,145 @@ __global__ void __launch_bounds__(128, 2) k_fv51_moe_wmma(
     }
 #else
     (void)pay; (void)al; (void)meta; (void)exp_offsets; (void)exp_tok_idx;
-    (void)exp_weights; (void)x_rot; (void)exp_cb128k; (void)y_out; (void)n_experts;
+    (void)exp_weights; (void)x_rot; (void)exp_cb128k; (void)y_out; (void)skip_expert; (void)n_experts;
 #endif
+}
+
+// ============================================================================
+// 8. NPU Staging Helpers (Coalesced NF4 & Single-Expert Trellis -> Row-Major FP16)
+// ============================================================================
+
+// Unpack NF4-g128 rows [row0 .. row0 + valid_rows) into row-major FP16 [valid_rows, in_cols].
+// row0 must be a multiple of 32. Grid: ((valid_rows + 31) / 32, in_cols / 128), Block: 128.
+__global__ void __launch_bounds__(128) k_fv51_dequant_nf4_slice_f16(
+    const uint4* __restrict__ pay,
+    const __half* __restrict__ sc,
+    __half2* __restrict__ dst_h2,
+    int in_cols, int row0, int valid_rows) {
+    const uint32_t rb_local = blockIdx.x;
+    const uint32_t rb_glob = (static_cast<uint32_t>(row0) >> 5) + rb_local;
+    const uint32_t g = blockIdx.y;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t groups = static_cast<uint32_t>(in_cols) >> 7;
+    const size_t idx_g = static_cast<size_t>(rb_glob) * groups + g;
+
+    __shared__ __half2 sh[32][64];
+    const __half2 sc2 = __half2half2(sc[idx_g * 32u + lane]);
+    const uint4 w = pay[idx_g * 128u + wave * 32u + lane];
+    const uint32_t words[4] = {w.x, w.y, w.z, w.w};
+    const uint32_t o0 = wave * 16u;
+#pragma unroll
+    for (uint32_t j = 0u; j < 4u; ++j) {
+        const uint32_t wd = words[j];
+        const uint32_t o = o0 + j * 4u;
+        sh[lane][o + 0u] = __hmul2(u32_to_h2(kNf4PairU32[wd & 0xFFu]), sc2);
+        sh[lane][o + 1u] = __hmul2(u32_to_h2(kNf4PairU32[(wd >> 8) & 0xFFu]), sc2);
+        sh[lane][o + 2u] = __hmul2(u32_to_h2(kNf4PairU32[(wd >> 16) & 0xFFu]), sc2);
+        sh[lane][o + 3u] = __hmul2(u32_to_h2(kNf4PairU32[wd >> 24]), sc2);
+    }
+    __syncthreads();
+
+    const uint32_t row_in_iter = tid >> 4; // 0..7
+    const uint32_t col4 = tid & 15u;       // 0..15 (x4 half2 = 8 FP16)
+    const size_t row_stride_h2 = static_cast<size_t>(in_cols) >> 1;
+#pragma unroll
+    for (uint32_t it = 0u; it < 4u; ++it) {
+        const uint32_t r_loc = it * 8u + row_in_iter;
+        const uint32_t r_out = rb_local * 32u + r_loc;
+        if (static_cast<int>(r_out) < valid_rows) {
+            uint4 v;
+            std::memcpy(&v, &sh[r_loc][col4 * 4u], 16);
+            *reinterpret_cast<uint4*>(dst_h2 + static_cast<size_t>(r_out) * row_stride_h2 +
+                                      g * 64u + col4 * 4u) = v;
+        }
+    }
+}
+
+// Unpack ONE MoE expert's Trellis slice [row0 .. row0 + valid_rows, 0 .. N_CHUNKS*576) to FP16.
+// Grid: ((valid_rows + 31) / 32), Block: 128 (4 waves -> all N_CHUNKS chunks in parallel!).
+template <bool IS_GU, int N_CHUNKS>
+__global__ void __launch_bounds__(128) k_fv51_dequant_trellis_expert_f16(
+    const uint8_t* __restrict__ pay,
+    const __half* __restrict__ al,
+    const uint4* __restrict__ meta,
+    const half4_t* __restrict__ exp_cb128k,
+    __half* __restrict__ dst_f16,
+    int expert, int row0, int valid_rows) {
+    const uint32_t rb_local = blockIdx.x;
+    const uint32_t row_blk = (static_cast<uint32_t>(row0) >> 5) + rb_local;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+
+    const uint4 m = meta[expert];
+    const uint32_t r = IS_GU ? m.x : m.y;
+    const size_t off = static_cast<size_t>(IS_GU ? m.z : m.w);
+    const size_t in_cols = static_cast<size_t>(N_CHUNKS) * 576u;
+
+    __shared__ uint64_t sh_lut[1024];
+    __shared__ _Float16 sh_w[N_CHUNKS][32][64];
+    load_lut1024_lds<128>(exp_cb128k, sh_lut, tid);
+
+    const uint32_t r_glob = row_blk * 32u + lane;
+    const float sc_f = (r_glob < 2304u)
+        ? (__half2float(al[static_cast<size_t>(expert) * 2304u + r_glob]) * kTrellisScale)
+        : 0.0f;
+    const __half2 sc2 = __float2half2_rn(sc_f);
+
+    const uint8_t* my_chunk = nullptr;
+    uint32_t my_prev = 0u;
+    if (static_cast<int>(wave) < N_CHUNKS) {
+        const size_t chunk_idx = static_cast<size_t>(row_blk) * static_cast<size_t>(N_CHUNKS) + wave;
+        my_chunk = pay + off + chunk_idx * static_cast<size_t>(r * 576u);
+        my_prev = trellis_init_prev(my_chunk, r, lane);
+    }
+
+    const uint32_t row_in_iter = tid >> 3; // 0..15
+    const uint32_t col8 = tid & 7u;        // 0..7 (8 FP16 = 16 B)
+
+    for (uint32_t g = 0u; g < 9u; ++g) {
+        if (static_cast<int>(wave) < N_CHUNKS) {
+            _Float16* dst_row = &sh_w[wave][lane][0];
+            trellis_unpack_group_f16(my_chunk, r, g, lane, my_prev, sh_lut, dst_row);
+            __half2* h2p = reinterpret_cast<__half2*>(dst_row);
+#pragma unroll
+            for (int k = 0; k < 32; ++k) h2p[k] = __hmul2(h2p[k], sc2);
+        }
+        __syncthreads();
+
+        for (int ch = 0; ch < N_CHUNKS; ++ch) {
+            const size_t col_base = static_cast<size_t>(ch) * 576u + static_cast<size_t>(g) * 64u + col8 * 8u;
+#pragma unroll
+            for (uint32_t it = 0u; it < 2u; ++it) {
+                const uint32_t r_loc = it * 16u + row_in_iter;
+                const uint32_t r_out = rb_local * 32u + r_loc;
+                if (static_cast<int>(r_out) < valid_rows) {
+                    uint4 v;
+                    std::memcpy(&v, &sh_w[ch][r_loc][col8 * 8u], 16);
+                    *reinterpret_cast<uint4*>(dst_f16 + static_cast<size_t>(r_out) * in_cols + col_base) = v;
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
+__global__ void __launch_bounds__(256) k_fv51_eora_a_add_cols(
+    const half4_t* __restrict__ eora_a,
+    const float4* __restrict__ eora_t,
+    float* __restrict__ out,
+    int rows, int col_start, int col_count, int out_cols) {
+    const int c_loc = static_cast<int>(blockIdx.x * 256u + threadIdx.x);
+    const int row = static_cast<int>(blockIdx.y);
+    if (c_loc >= col_count || row >= rows) return;
+    const int col = col_start + c_loc;
+    if (col >= out_cols) return;
+    const uint32_t rb = static_cast<uint32_t>(col) >> 5;
+    const uint32_t lane = static_cast<uint32_t>(col) & 31u;
+    out[static_cast<size_t>(row) * static_cast<size_t>(out_cols) + col] +=
+        eora_a_dot(eora_a, eora_t, rb, lane, static_cast<uint32_t>(row));
 }
 
 // ============================================================================
@@ -3256,6 +3397,28 @@ int tki_fv51_moe_dn_combine(const void* dn_pay, const void* dn_al_f16, const voi
     return static_cast<int>(hipGetLastError());
 }
 
+int tki_fv51_nf4_gemm_f16_cols(const void* pay, const void* sc_f16,
+                               const void* x_rot_f16, float* out_f32,
+                               const void* eora_a_f16, const float* eora_t,
+                               int n_tok, int in_cols, int out_cols,
+                               int col_start, int col_count, void* stream) {
+    if (n_tok <= 0 || in_cols <= 0 || out_cols <= 0 || col_count <= 0) return 0;
+    const int col_end = min(out_cols, col_start + col_count);
+    const int eff = col_end - col_start;
+    if (eff <= 0) return 0;
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    hipLaunchKernelGGL(k_fv51_nf4_wmma_gemm,
+                       dim3(static_cast<uint32_t>((eff + 63) / 64),
+                            static_cast<uint32_t>((n_tok + 63) / 64)),
+                       dim3(128), 0, s,
+                       static_cast<const uint4*>(pay), static_cast<const __half*>(sc_f16),
+                       static_cast<const half4_t*>(x_rot_f16), out_f32,
+                       static_cast<const half4_t*>(eora_a_f16),
+                       reinterpret_cast<const float4*>(eora_t),
+                       n_tok, in_cols, out_cols, col_start, col_end);
+    return static_cast<int>(hipGetLastError());
+}
+
 int tki_fv51_nf4_gemm_f16(void* blas_handle, const void* pay, const void* sc_f16,
                           const void* x_rot_f16, float* out_f32,
                           const void* eora_a_f16, const float* eora_t,
@@ -3263,18 +3426,8 @@ int tki_fv51_nf4_gemm_f16(void* blas_handle, const void* pay, const void* sc_f16
                           int n_tok, int in_cols, int out_cols, void* stream) {
     (void)blas_handle;
     (void)scratch_w_f16;
-    if (n_tok <= 0 || in_cols <= 0 || out_cols <= 0) return 0;
-    hipStream_t s = static_cast<hipStream_t>(stream);
-    hipLaunchKernelGGL(k_fv51_nf4_wmma_gemm,
-                       dim3(static_cast<uint32_t>((out_cols + 63) / 64),
-                            static_cast<uint32_t>((n_tok + 63) / 64)),
-                       dim3(128), 0, s,
-                       static_cast<const uint4*>(pay), static_cast<const __half*>(sc_f16),
-                       static_cast<const half4_t*>(x_rot_f16), out_f32,
-                       static_cast<const half4_t*>(eora_a_f16),
-                       reinterpret_cast<const float4*>(eora_t),
-                       n_tok, in_cols, out_cols);
-    return static_cast<int>(hipGetLastError());
+    return tki_fv51_nf4_gemm_f16_cols(pay, sc_f16, x_rot_f16, out_f32, eora_a_f16, eora_t,
+                                      n_tok, in_cols, out_cols, 0, out_cols, stream);
 }
 
 int tki_fv51_nf5_gemm_f16(void* blas_handle, const void* pay, const void* sc_f16,
@@ -3295,11 +3448,11 @@ int tki_fv51_nf5_gemm_f16(void* blas_handle, const void* pay, const void* sc_f16
     return static_cast<int>(hipGetLastError());
 }
 
-int tki_fv51_moe_gu_wmma(const void* gu_pay, const void* gu_al_f16, const void* meta_u4,
-                         const int32_t* exp_offsets, const int32_t* exp_tok_idx,
-                         const void* x_rot_f16, const void* exp_cb128k_f16,
-                         float* gu_out,
-                         int n_experts, void* stream) {
+int tki_fv51_moe_gu_wmma_masked(const void* gu_pay, const void* gu_al_f16, const void* meta_u4,
+                                const int32_t* exp_offsets, const int32_t* exp_tok_idx,
+                                const void* x_rot_f16, const void* exp_cb128k_f16,
+                                float* gu_out, const uint8_t* skip_expert,
+                                int n_experts, void* stream) {
     if (n_experts <= 0) return 0;
     hipLaunchKernelGGL((k_fv51_moe_wmma<true, 4>), dim3(72, n_experts), dim3(128), 0,
                        static_cast<hipStream_t>(stream),
@@ -3307,7 +3460,33 @@ int tki_fv51_moe_gu_wmma(const void* gu_pay, const void* gu_al_f16, const void* 
                        static_cast<const uint4*>(meta_u4), exp_offsets, exp_tok_idx, nullptr,
                        static_cast<const half4_t*>(x_rot_f16),
                        static_cast<const half4_t*>(exp_cb128k_f16),
-                       gu_out, n_experts);
+                       gu_out, skip_expert, n_experts);
+    return static_cast<int>(hipGetLastError());
+}
+
+int tki_fv51_moe_gu_wmma(const void* gu_pay, const void* gu_al_f16, const void* meta_u4,
+                         const int32_t* exp_offsets, const int32_t* exp_tok_idx,
+                         const void* x_rot_f16, const void* exp_cb128k_f16,
+                         float* gu_out,
+                         int n_experts, void* stream) {
+    return tki_fv51_moe_gu_wmma_masked(gu_pay, gu_al_f16, meta_u4, exp_offsets, exp_tok_idx,
+                                       x_rot_f16, exp_cb128k_f16, gu_out, nullptr, n_experts, stream);
+}
+
+int tki_fv51_moe_dn_wmma_masked(const void* dn_pay, const void* dn_al_f16, const void* meta_u4,
+                                const int32_t* exp_offsets, const int32_t* exp_tok_idx,
+                                const float* exp_weights,
+                                const void* dn_rot_f16, const void* exp_cb128k_f16,
+                                float* moe_out, const uint8_t* skip_expert,
+                                int n_experts, void* stream) {
+    if (n_experts <= 0) return 0;
+    hipLaunchKernelGGL((k_fv51_moe_wmma<false, 2>), dim3(72, n_experts), dim3(128), 0,
+                       static_cast<hipStream_t>(stream),
+                       static_cast<const uint8_t*>(dn_pay), static_cast<const __half*>(dn_al_f16),
+                       static_cast<const uint4*>(meta_u4), exp_offsets, exp_tok_idx, exp_weights,
+                       static_cast<const half4_t*>(dn_rot_f16),
+                       static_cast<const half4_t*>(exp_cb128k_f16),
+                       moe_out, skip_expert, n_experts);
     return static_cast<int>(hipGetLastError());
 }
 
@@ -3317,14 +3496,59 @@ int tki_fv51_moe_dn_wmma(const void* dn_pay, const void* dn_al_f16, const void* 
                          const void* dn_rot_f16, const void* exp_cb128k_f16,
                          float* moe_out,
                          int n_experts, void* stream) {
-    if (n_experts <= 0) return 0;
-    hipLaunchKernelGGL((k_fv51_moe_wmma<false, 2>), dim3(72, n_experts), dim3(128), 0,
-                       static_cast<hipStream_t>(stream),
-                       static_cast<const uint8_t*>(dn_pay), static_cast<const __half*>(dn_al_f16),
-                       static_cast<const uint4*>(meta_u4), exp_offsets, exp_tok_idx, exp_weights,
-                       static_cast<const half4_t*>(dn_rot_f16),
-                       static_cast<const half4_t*>(exp_cb128k_f16),
-                       moe_out, n_experts);
+    return tki_fv51_moe_dn_wmma_masked(dn_pay, dn_al_f16, meta_u4, exp_offsets, exp_tok_idx,
+                                       exp_weights, dn_rot_f16, exp_cb128k_f16, moe_out, nullptr,
+                                       n_experts, stream);
+}
+
+int tki_fv51_dequant_nf4_slice_f16(const void* pay, const void* sc_f16,
+                                   void* dst_f16, int in_cols, int row0, int valid_rows,
+                                   void* stream) {
+    if (in_cols <= 0 || valid_rows <= 0) return 0;
+    hipLaunchKernelGGL(k_fv51_dequant_nf4_slice_f16,
+                       dim3(static_cast<uint32_t>((valid_rows + 31) / 32),
+                            static_cast<uint32_t>(in_cols >> 7)),
+                       dim3(128), 0, static_cast<hipStream_t>(stream),
+                       static_cast<const uint4*>(pay), static_cast<const __half*>(sc_f16),
+                       static_cast<__half2*>(dst_f16), in_cols, row0, valid_rows);
+    return static_cast<int>(hipGetLastError());
+}
+
+int tki_fv51_dequant_trellis_expert_f16(const void* pay, const void* al_f16, const void* meta_u4,
+                                        const void* exp_cb128k_f16, void* dst_f16,
+                                        int is_gu, int expert, int row0, int valid_rows,
+                                        void* stream) {
+    if (valid_rows <= 0) return 0;
+    const uint32_t n_rb = static_cast<uint32_t>((valid_rows + 31) / 32);
+    if (is_gu) {
+        hipLaunchKernelGGL((k_fv51_dequant_trellis_expert_f16<true, 4>), dim3(n_rb), dim3(128), 0,
+                           static_cast<hipStream_t>(stream),
+                           static_cast<const uint8_t*>(pay), static_cast<const __half*>(al_f16),
+                           static_cast<const uint4*>(meta_u4),
+                           static_cast<const half4_t*>(exp_cb128k_f16),
+                           static_cast<__half*>(dst_f16), expert, row0, valid_rows);
+    } else {
+        hipLaunchKernelGGL((k_fv51_dequant_trellis_expert_f16<false, 2>), dim3(n_rb), dim3(128), 0,
+                           static_cast<hipStream_t>(stream),
+                           static_cast<const uint8_t*>(pay), static_cast<const __half*>(al_f16),
+                           static_cast<const uint4*>(meta_u4),
+                           static_cast<const half4_t*>(exp_cb128k_f16),
+                           static_cast<__half*>(dst_f16), expert, row0, valid_rows);
+    }
+    return static_cast<int>(hipGetLastError());
+}
+
+int tki_fv51_eora_a_add_f32(const void* eora_a_f16, const float* eora_t,
+                            float* out_f32, int rows, int col_start, int col_count, int out_cols,
+                            void* stream) {
+    if (rows <= 0 || col_count <= 0 || eora_a_f16 == nullptr || eora_t == nullptr) return 0;
+    hipLaunchKernelGGL(k_fv51_eora_a_add_cols,
+                       dim3(static_cast<uint32_t>((col_count + 255) / 256),
+                            static_cast<uint32_t>(rows)),
+                       dim3(256), 0, static_cast<hipStream_t>(stream),
+                       static_cast<const half4_t*>(eora_a_f16),
+                       reinterpret_cast<const float4*>(eora_t),
+                       out_f32, rows, col_start, col_count, out_cols);
     return static_cast<int>(hipGetLastError());
 }
 

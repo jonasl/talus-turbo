@@ -625,6 +625,73 @@ int tki_feag_shortlist_top1(const float* logits, const int32_t* vocab_ids,
                             int n_vocab, float softcap,
                             int32_t* out_tok, float* out_conf, void* stream);
 
+/* ---- 13. Neutrino-2 XDNA2 NPU hybrid GPU+NPU prefill helpers ---- */
+
+int tki_fv51_nf4_gemm_f16_cols(const void* pay, const void* sc_f16,
+                               const void* x_rot_f16, float* out_f32,
+                               const void* eora_a_f16, const float* eora_t,
+                               int n_tok, int in_cols, int out_cols,
+                               int col_start, int col_count, void* stream);
+
+int tki_fv51_moe_gu_wmma_masked(const void* gu_pay, const void* gu_al_f16, const void* meta_u4,
+                                const int32_t* exp_offsets, const int32_t* exp_tok_idx,
+                                const void* x_rot_f16, const void* exp_cb128k_f16,
+                                float* gu_out, const uint8_t* skip_expert,
+                                int n_experts, void* stream);
+
+int tki_fv51_moe_dn_wmma_masked(const void* dn_pay, const void* dn_al_f16, const void* meta_u4,
+                                const int32_t* exp_offsets, const int32_t* exp_tok_idx,
+                                const float* exp_weights,
+                                const void* dn_rot_f16, const void* exp_cb128k_f16,
+                                float* moe_out, const uint8_t* skip_expert,
+                                int n_experts, void* stream);
+
+int tki_fv51_dequant_nf4_slice_f16(const void* pay, const void* sc_f16,
+                                   void* dst_f16, int in_cols, int row0, int valid_rows,
+                                   void* stream);
+
+int tki_fv51_dequant_trellis_expert_f16(const void* pay, const void* al_f16, const void* meta_u4,
+                                        const void* exp_cb128k_f16, void* dst_f16,
+                                        int is_gu, int expert, int row0, int valid_rows,
+                                        void* stream);
+
+int tki_fv51_eora_a_add_f32(const void* eora_a_f16, const float* eora_t,
+                            float* out_f32, int rows, int col_start, int col_count, int out_cols,
+                            void* stream);
+
+int tki_fv51_npu_create(const char* npu_dir, void** out_ctx, char* err_buf, size_t err_cap);
+void tki_fv51_npu_destroy(void* ctx);
+int tki_fv51_npu_healthy(const void* ctx);
+int tki_fv51_npu_has_shape(const void* ctx, int M, int K, int N);
+void tki_fv51_npu_get_stats(const void* ctx,
+                            uint64_t* submits, uint64_t* waits, uint64_t* slices_run,
+                            uint64_t* npu_wait_us, uint64_t* host_wait_us);
+
+int tki_fv51_npu_encode_nf4_slices(void* ctx, const void* pay, const void* sc_f16,
+                                   int in_cols, int out_cols, int col_start, int n_slices,
+                                   int32_t* out_b_ids, void* stream);
+
+int tki_fv51_npu_submit_f16(void* ctx, int op_slot, const void* x_f16,
+                            int T, int pad_M, int K,
+                            const int32_t* b_ids, int n_slices,
+                            void* ready_stream);
+
+int tki_fv51_npu_finish_f32(void* ctx, int op_slot,
+                            int T, int pad_M, int n_slices, int col_start, int out_cols,
+                            float* out_f32, const void* eora_a_f16, const float* eora_t,
+                            void* consumer_stream);
+
+int tki_fv51_npu_moe_stream_launch(void* ctx, int is_gu,
+                                   const void* pay, const void* al_f16, const void* meta_u4,
+                                   const int32_t* exp_offsets_host, const int32_t* exp_tok_idx_dev,
+                                   const float* exp_weights_dev,
+                                   const void* x_rot_f16, const void* exp_cb128k_f16,
+                                   float* y_out_f32,
+                                   const int32_t* npu_experts_host, int n_npu_experts,
+                                   void* main_stream);
+
+int tki_fv51_npu_moe_stream_join(void* ctx, void* main_stream);
+
 #ifdef __cplusplus
 }
 #endif

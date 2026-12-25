@@ -167,6 +167,7 @@ struct Call {
     std::vector<int> c_ids;
     std::uint64_t seq{0};
     std::uint32_t valid_tokens{0};
+    bool sync_b{false};
 };
 
 class CopyPool {
@@ -376,6 +377,7 @@ struct NpuGemm::Impl {
         int kernel_id{0};
         std::size_t run_idx{0};
         int a_id{-1};
+        int b_id{-1};
         int c_id{-1};
         std::uint64_t call_seq{0};
         std::size_t c_sync_bytes{0};
@@ -929,6 +931,11 @@ struct NpuGemm::Impl {
         for (const auto& p : pending) {
             if (fresh_a && p.a_id == call.a_id) return true;
             if (p.c_id == call.a_id) return true;
+            if (call.sync_b) {
+                for (int bid : call.b_ids) {
+                    if (p.b_id == bid) return true;
+                }
+            }
             for (int cid : call.c_ids) {
                 if (p.c_id == cid || p.a_id == cid) return true;
             }
@@ -996,11 +1003,15 @@ struct NpuGemm::Impl {
             if (fresh_a || a_buf.synced_bytes < a_sync_bytes) {
                 CopyToNpu(call.a_id, a_sync_bytes);
             }
+            const std::size_t b_sync_bytes = std::size_t{ks.k} * ks.n / 8u * kBytesPer8;
             for (std::size_t i = 0; i < call.b_ids.size() && !failed.load(std::memory_order_acquire); ++i) {
                 while (pending.size() >= kMaxInFlight) {
                     ReapOldest();
                 }
                 if (failed.load(std::memory_order_acquire)) break;
+                if (call.sync_b) {
+                    CopyToNpu(call.b_ids[i], b_sync_bytes);
+                }
                 const auto t_launch = std::chrono::steady_clock::now();
                 const std::size_t ridx = (ks.run_cursor++) % ks.run_pool.size();
                 xrt_abi::Pimpl& r = ks.run_pool[ridx];
@@ -1009,7 +1020,7 @@ struct NpuGemm::Impl {
                 xrt.run_set_bo(&r, 5, &Buf(call.c_ids[i]).bo);
                 xrt.run_start(&r);
                 const bool is_last = (i + 1 == call.b_ids.size());
-                pending.push_back(PendingRun{call.kernel_id, ridx, call.a_id, call.c_ids[i], call.seq, c_sync_bytes, is_last});
+                pending.push_back(PendingRun{call.kernel_id, ridx, call.a_id, call.b_ids[i], call.c_ids[i], call.seq, c_sync_bytes, is_last});
                 launch_us += Since(t_launch);
                 stat_slices.fetch_add(1, std::memory_order_relaxed);
             }
@@ -1422,7 +1433,7 @@ bool NpuGemm::Submit(hipStream_t ready_stream, int a_id, const int* b_ids, const
 }
 
 bool NpuGemm::SubmitKernel(int kernel_id, hipStream_t ready_stream, int a_id, const int* b_ids, const int* c_ids, int count,
-                           std::uint32_t valid_tokens) {
+                           std::uint32_t valid_tokens, bool sync_b) {
     if (count <= 0) return true;
     if (impl_->failed.load(std::memory_order_acquire)) return false;
     if (kernel_id < 0 || static_cast<std::size_t>(kernel_id) >= impl_->kernels.size()) return false;
@@ -1435,7 +1446,7 @@ bool NpuGemm::SubmitKernel(int kernel_id, hipStream_t ready_stream, int a_id, co
             return false;
         }
     }
-    Call call{ev, kernel_id, a_id, {b_ids, b_ids + count}, {c_ids, c_ids + count}, 0, valid_tokens};
+    Call call{ev, kernel_id, a_id, {b_ids, b_ids + count}, {c_ids, c_ids + count}, 0, valid_tokens, sync_b};
     {
         const std::lock_guard lock(impl_->queue_mutex);
         call.seq = ++impl_->enqueued;
@@ -1446,13 +1457,25 @@ bool NpuGemm::SubmitKernel(int kernel_id, hipStream_t ready_stream, int a_id, co
     return true;
 }
 
+std::uint64_t NpuGemm::LastEnqueuedSeq() const noexcept {
+    const std::lock_guard lock(impl_->queue_mutex);
+    return impl_->enqueued;
+}
+
 bool NpuGemm::Wait(hipStream_t consumer_stream) {
-    Trace("wait_enqueue");
     std::uint64_t target = 0;
-    bool already_done = false;
     {
         const std::lock_guard lock(impl_->queue_mutex);
         target = impl_->enqueued;
+    }
+    return WaitSeq(consumer_stream, target);
+}
+
+bool NpuGemm::WaitSeq(hipStream_t consumer_stream, std::uint64_t target) {
+    Trace("wait_enqueue");
+    bool already_done = false;
+    {
+        const std::lock_guard lock(impl_->queue_mutex);
         already_done = (impl_->completed >= target);
     }
     if (target == 0 || already_done) {
