@@ -817,6 +817,17 @@ pub trait Engine: Send + Sync {
         ))
     }
 
+    /// SenseNova-Decision single-pass structured inference (`DECIDE`, `INFO decision=1`).
+    fn supports_decision(&self) -> bool {
+        self.info_value("decision").as_deref() == Some("1")
+    }
+
+    fn decide(&self, _hdr_json: &str, _bin: &[u8]) -> Result<String, EngineError> {
+        Err(EngineError::Unsupported(
+            "decision inference not supported by this engine".to_string(),
+        ))
+    }
+
     fn tokenize(&self, text: &str, parse_special: bool) -> Vec<u32>;
 
     fn detokenize(&self, ids: &[u32]) -> String;
@@ -5739,6 +5750,36 @@ impl StdioSubprocessEngine {
 }
 
 impl StdioSubprocessEngine {
+    fn decide_on(
+        handle: &mut SubprocessHandle,
+        hdr_json: &str,
+        bin: &[u8],
+    ) -> Result<String, EngineError> {
+        let cmd = format!("DECIDE {} {}\n", hdr_json.len(), bin.len());
+        {
+            let mut stdin = handle.stdin.lock().unwrap();
+            stdin
+                .write_all(cmd.as_bytes())
+                .and_then(|_| stdin.write_all(hdr_json.as_bytes()))
+                .and_then(|_| stdin.write_all(bin))
+                .and_then(|_| stdin.flush())
+                .map_err(|e| EngineError::EngineDied(format!("{STDIN_WRITE_FAILED}: {e}")))?;
+        }
+        loop {
+            let Some(line) = handle.bus.recv()? else {
+                return Err(EngineError::EngineDied(
+                    "the engine process ended unexpectedly".to_string(),
+                ));
+            };
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("DECIDE_OK ") {
+                return Ok(rest.to_string());
+            } else if let Some(msg) = trimmed.strip_prefix("ERR ") {
+                return Err(engine_err_from_text(msg));
+            }
+        }
+    }
+
     fn score_on(
         handle: &mut SubprocessHandle,
         req: &ScoreRequest,
@@ -7427,6 +7468,26 @@ impl Engine for StdioSubprocessEngine {
         if never_reached_engine(res.as_ref().err()) {
             let handle = self.running(&mut slot)?;
             res = Self::score_on(handle, req);
+            self.after_resend(&mut slot, res.as_ref().err());
+        }
+        res
+    }
+
+    fn decide(&self, hdr_json: &str, bin: &[u8]) -> Result<String, EngineError> {
+        if !self.supports_decision() {
+            return Err(EngineError::Unsupported(
+                "decision inference not supported by this engine".to_string(),
+            ));
+        }
+        let mut slot = self.proc.lock().unwrap();
+        self.busy.fetch_add(1, Ordering::SeqCst);
+        let _busy = BusyGuard(&self.busy);
+        let handle = self.running(&mut slot)?;
+        let mut res = Self::decide_on(handle, hdr_json, bin);
+        self.settle_after_error(&mut slot, res.as_ref().err());
+        if never_reached_engine(res.as_ref().err()) {
+            let handle = self.running(&mut slot)?;
+            res = Self::decide_on(handle, hdr_json, bin);
             self.after_resend(&mut slot, res.as_ref().err());
         }
         res

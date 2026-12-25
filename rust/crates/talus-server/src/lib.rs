@@ -9,6 +9,7 @@ pub mod config;
 mod config_native_tests;
 pub mod control;
 pub mod coresidency;
+pub mod decision;
 #[cfg(feature = "dev-proxy")]
 pub mod devproxy;
 pub mod energy;

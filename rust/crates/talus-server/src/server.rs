@@ -2130,6 +2130,14 @@ fn handle_get(
     state: &Arc<ServiceState>,
 ) -> std::io::Result<()> {
     match req.path.as_str() {
+        "/docs" => {
+            let spec = crate::decision::openapi_spec();
+            write_json(stream, 200, &spec, &[])
+        }
+        "/v1/decisions" | "/v1/systemone" | "/v1/decide" => {
+            let err = JsonValue::obj(vec![("detail", JsonValue::from("Use POST"))]);
+            write_json(stream, 405, &err, &[])
+        }
         "/v1/models" | "/models" => {
             let loaded = state.engine.is_loaded();
             let ctx = state.reported_ctx();
@@ -2534,6 +2542,20 @@ fn handle_post(
                     JsonValue::obj(vec![("message", JsonValue::from("send application/json"))]),
                 )]);
                 return write_json(stream, 415, &err, &[]);
+            }
+        }
+    }
+
+    if crate::decision::is_decision_post_path(&req.path) {
+        match crate::decision::handle_decision_request(&req.path, &req.headers, &req.body, state) {
+            Ok(val) => return write_json(stream, 200, &val, &[]),
+            Err(err) => {
+                let extra: &[(&str, &str)] = if err.status == 503 {
+                    &[("Retry-After", "1")]
+                } else {
+                    &[]
+                };
+                return write_json(stream, err.status, &err.to_json(), extra);
             }
         }
     }
