@@ -676,30 +676,14 @@ impl GraphKey {
 
 /// Short name of a `--kv` format (TKN_KV_* in talus_nemochonk_kernels.h).
 pub fn kv_format_name(fmt: u32) -> &'static str {
-    match fmt {
-        1 => "int8",
-        2 => "q4_0",
-        3 => "k8v4",
-        _ => "fp16",
-    }
+    talus_core_api::KvFormat::from_tkn_abi(fmt).as_str()
 }
 
 /// KV cache row bytes per (token, KV head) for a `--kv` format (TKN_KV_* in
 /// talus_nemochonk_kernels.h; head_dim = 256 -> fp16 512, int8 264, q4_0/k8v4-V 144).
-/// Mirrored by the kernel-side row writers/readers; keep the two in sync.
+/// Delegates to the single canonical [`talus_core_api::KvFormat::inline_row_bytes`].
 pub fn kv_row_bytes(fmt: u32, is_v: bool, head_dim: usize) -> usize {
-    match fmt {
-        1 => head_dim + 2 * (head_dim / 64), // int8 codes + fp16 absmax/127 scale per 64
-        2 => 18 * (head_dim / 32),           // Hadamard-rotated ggml q4_0 blocks
-        3 => {
-            if is_v {
-                18 * (head_dim / 32)
-            } else {
-                head_dim + 2 * (head_dim / 64)
-            }
-        } // k8v4: int8 K + rotated q4_0 V
-        _ => head_dim * 2,                   // fp16
-    }
+    talus_core_api::KvFormat::from_tkn_abi(fmt).inline_row_bytes(head_dim, is_v)
 }
 
 /// Estimates initial boot-time device memory (initial sessions + scratch + optional MTP) in bytes.

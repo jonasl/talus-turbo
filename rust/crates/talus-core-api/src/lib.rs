@@ -6,7 +6,9 @@
 //! scheduler/server (`talus-sched`, `talus-server`).
 
 pub mod env_alias;
+pub mod kv_format;
 pub use env_alias::apply_env_aliases;
+pub use kv_format::KvFormat;
 
 use std::collections::BTreeMap;
 use std::fmt;

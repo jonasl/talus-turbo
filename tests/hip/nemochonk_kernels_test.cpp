@@ -1945,6 +1945,9 @@ static void test_kv_quant_graph(std::mt19937& rng, hipStream_t stream) {
     const GCase cases[] = {
         {TKN_KV_INT8, "int8", 264, 264},
         {TKN_KV_K8V4, "k8v4", 264, 144},
+        {TKN_KV_RHT_K4V4, "rht_k4v4", 136, 136},
+        {TKN_KV_RHT_K4V2, "rht_k4v2", 136, 72},
+        {TKN_KV_RHT_K2V2, "rht_k2v2", 72, 72},
     };
     for (const auto& c : cases) {
         // Direct reference with the SAME partial-store semantics as the graph: only rows
@@ -2038,6 +2041,9 @@ static void test_kv_quant_wmma_prefill(std::mt19937& rng, hipStream_t stream) {
         {TKN_KV_INT8, "int8", 264, 264, 0.002f},
         {TKN_KV_Q4_0, "q4_0", 144, 144, 0.02f},
         {TKN_KV_K8V4, "k8v4", 264, 144, 0.02f},
+        {TKN_KV_RHT_K4V4, "rht_k4v4", 136, 136, 0.02f},
+        {TKN_KV_RHT_K4V2, "rht_k4v2", 136, 72, 0.06f},
+        {TKN_KV_RHT_K2V2, "rht_k2v2", 72, 72, 0.06f},
     };
     for (const auto& c : cases) {
         DevVec<uint8_t> dkc(size_t(n_kv) * c.k_rb), dvc(size_t(n_kv) * c.v_rb);

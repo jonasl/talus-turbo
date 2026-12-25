@@ -203,9 +203,7 @@ impl UnifiedKv {
                 v,
                 "format",
                 "kv",
-                &[
-                    "auto", "fp16", "int8", "q4_0", "k8v4", "rht_k4v4", "rht_k4v2", "rht_k2v2",
-                ],
+                talus_core_api::KvFormat::CONFIG_CHOICES,
                 "auto",
             )?,
         })

@@ -27,6 +27,7 @@ pub use kv_pool::{
     per_session_kv_cap, shared_session_kv_caps, KvChunkMap, KvHostPools, KvPoolLane, LaneId,
     PoolFigures, SessionPoolController, SessionPoolSlot, MIN_SESSION_KV_FLOOR,
 };
+pub use kv_vmm::KvFormat;
 pub use placement::{
     DeviceId, MemoryModel, Placement, PlacementKind, StrixUnifiedMemory, TensorClass,
     UnifiedMemoryModel, STRIX_UNIFIED_TOTAL_BYTES,

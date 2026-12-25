@@ -730,9 +730,9 @@ where
             }
             "--kv" => {
                 let v = next_val(&mut i, a)?;
-                match v.as_str() {
-                    "q8" | "q8_0" | "int8" => cfg.kv_q8 = true,
-                    "f16" => cfg.kv_q8 = false,
+                match talus_core_api::KvFormat::parse(&v) {
+                    Ok(talus_core_api::KvFormat::Int8) => cfg.kv_q8 = true,
+                    Ok(talus_core_api::KvFormat::F16) => cfg.kv_q8 = false,
                     _ => return Err("talus-laguna: --kv takes f16 or q8".to_string()),
                 }
                 cfg.kv_explicit = true;

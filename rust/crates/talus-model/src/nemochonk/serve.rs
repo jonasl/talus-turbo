@@ -184,17 +184,13 @@ fn parse_args(argv: &[String]) -> Result<NemochonkCli, String> {
             }
             "--kv" => {
                 let v = next(&mut i, a)?;
-                kv_format = match v.trim() {
-                    "fp16" => 0,
-                    "int8" => 1,
-                    "q4_0" => 2,
-                    "k8v4" => 3,
-                    _ => {
-                        return Err(format!(
-                            "talus-nemochonk: invalid --kv format {v} (fp16|int8|q4_0|k8v4)"
-                        ))
-                    }
-                };
+                let parsed = talus_core_api::KvFormat::parse(&v)
+                    .map_err(|e| format!("talus-nemochonk: {e}"))?;
+                kv_format = parsed.tkn_abi_id().ok_or_else(|| {
+                    format!(
+                        "talus-nemochonk: unsupported --kv format {v} (fp16|int8|q4_0|k8v4|rht_k4v4|rht_k4v2|rht_k2v2)"
+                    )
+                })?;
             }
             "--mtp-gguf" => {
                 mtp_gguf = Some(PathBuf::from(next(&mut i, a)?));

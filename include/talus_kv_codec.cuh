@@ -626,4 +626,235 @@ __device__ __forceinline__ void load_row128_wmma_v(
     }
 }
 
+// ============================================================================
+// Shared inline-scale head_dim == 256 codecs (nemochonk MQA / 256-dim engines)
+// ============================================================================
+
+struct block_q4_0 {
+    __half d;
+    uint8_t qs[16];
+};
+static_assert(sizeof(block_q4_0) == 18, "q4_0 block size");
+
+constexpr int kRowBytesInt8_256 = 264; // 4 fp16 scales (8 B) + 256 int8 codes
+constexpr int kRowBytesQ4_256   = 144; // 8 x block_q4_0 (18 B each)
+constexpr int kRowBytesLm4_256  = 136; // 4 fp16 RMS scales (8 B) + 128 B 4-bit Lloyd-Max codes
+constexpr int kRowBytesLm2_256  =  72; // 4 fp16 RMS scales (8 B) +  64 B 2-bit Lloyd-Max codes
+
+__device__ __forceinline__ float sat_f16_range(float v) {
+    return isnan(v) ? v : fminf(fmaxf(v, -65504.0f), 65504.0f);
+}
+
+__device__ __forceinline__ float wave32_sum_f(float v) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor(v, o, 32);
+    return v;
+}
+
+// Orthonormal FWHT-256 (x 1/16) in attention lane layout: lane l owns dims {64*i + 2*l + b}
+// (i = 0..3, b = 0..1). Self-inverse.
+__device__ __forceinline__ void fwht256_attn(float* x, int lane) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float a = x[2 * i], b = x[2 * i + 1];
+        x[2 * i] = a + b;
+        x[2 * i + 1] = a - b;
+    }
+#pragma unroll
+    for (int off = 1; off <= 16; off <<= 1) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const float val = x[j];
+            const float o = __shfl_xor(val, off, 32);
+            x[j] = ((lane & off) == 0) ? (val + o) : (o - val);
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < 8; j += 4) {
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            const float a = x[j + k], b = x[j + k + 2];
+            x[j + k] = a + b;
+            x[j + k + 2] = a - b;
+        }
+    }
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const float a = x[k], b = x[k + 4];
+        x[k] = a + b;
+        x[k + 4] = a - b;
+    }
+#pragma unroll
+    for (int j = 0; j < 8; ++j) x[j] *= 0.0625f;
+}
+
+// Forward Randomized Hadamard Transform (256-pt) in attention lane layout {64*i + 2*lane + b}.
+__device__ __forceinline__ void rht256_attn_fwd(float* x, int lane, uint32_t seed) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t d0 = static_cast<uint32_t>(64 * i + 2 * lane);
+        x[2 * i + 0] *= rht_sign(d0 + 0u, seed);
+        x[2 * i + 1] *= rht_sign(d0 + 1u, seed);
+    }
+    fwht256_attn(x, lane);
+}
+
+// Inverse Randomized Hadamard Transform (256-pt) in attention lane layout {64*i + 2*lane + b}.
+__device__ __forceinline__ void rht256_attn_inv(float* x, int lane, uint32_t seed) {
+    fwht256_attn(x, lane);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t d0 = static_cast<uint32_t>(64 * i + 2 * lane);
+        x[2 * i + 0] *= rht_sign(d0 + 0u, seed);
+        x[2 * i + 1] *= rht_sign(d0 + 1u, seed);
+    }
+}
+
+// Inline-scale INT8 256-dim row writer: [4 __half scales | 256 int8 codes] = 264 B.
+__device__ __forceinline__ void store_row256_int8(const float* __restrict__ src,
+                                                  uint8_t* __restrict__ dst_row, int lane) {
+    float x[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) x[i] = sat_f16_range(src[i * 32 + lane]);
+    auto* scales = reinterpret_cast<__half*>(dst_row);
+    auto* codes = reinterpret_cast<int8_t*>(dst_row + 8);
+#pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        float a = fmaxf(fabsf(x[2 * g]), fabsf(x[2 * g + 1]));
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor(a, o, 32));
+        const __half sb = __float2half(a / 127.0f);
+        const float sf = __half2float(sb);
+        if (lane == 0) scales[g] = sb;
+#pragma unroll
+        for (int s = 0; s < 2; ++s) {
+            int q = 0;
+            if (sf > 0.0f) {
+                q = __float2int_rn(x[2 * g + s] / sf);
+                q = q < -127 ? -127 : (q > 127 ? 127 : q);
+            }
+            codes[(2 * g + s) * 32 + lane] = static_cast<int8_t>(q);
+        }
+    }
+}
+
+// Inline-scale ggml Q4_0 256-dim row writer (optional FWHT-256 rotation): 8 x block_q4_0 = 144 B.
+__device__ __forceinline__ void store_row256_q4(const float* __restrict__ src,
+                                                uint8_t* __restrict__ dst_row, int lane,
+                                                bool rotate) {
+    float x[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) x[i] = sat_f16_range(src[i * 32 + lane]);
+    if (rotate) {
+#pragma unroll
+        for (int h = 1; h < 32; h *= 2) {
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const float val = x[j];
+                const float o = __shfl_xor(val, h, 32);
+                x[j] = ((lane & h) == 0) ? (val + o) : (o - val);
+            }
+        }
+#pragma unroll
+        for (int h = 32; h < 256; h *= 2) {
+            const int step = h / 32;
+#pragma unroll
+            for (int j = 0; j < 8; j += 2 * step) {
+#pragma unroll
+                for (int k = 0; k < step; ++k) {
+                    const float a = x[j + k], b = x[j + k + step];
+                    x[j + k] = a + b;
+                    x[j + k + step] = a - b;
+                }
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < 8; ++j) x[j] *= 0.0625f;
+    }
+    auto* blocks = reinterpret_cast<block_q4_0*>(dst_row);
+#pragma unroll
+    for (int b = 0; b < 8; ++b) {
+        const float v = x[b];
+        float amax = fabsf(v), mval = v;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const float a = __shfl_xor(amax, o, 32);
+            const float m = __shfl_xor(mval, o, 32);
+            if (a > amax || (a == amax && m > mval)) {
+                amax = a;
+                mval = m;
+            }
+        }
+        const __half db = __float2half(mval / -8.0f);
+        const float d = __half2float(db);
+        const float id = (d != 0.0f) ? (1.0f / d) : 0.0f;
+        int q = __float2int_rz(v * id + 8.5f);
+        const uint8_t qc = static_cast<uint8_t>(q < 0 ? 0 : (q > 15 ? 15 : q));
+        const int qhi = __shfl_down(static_cast<int>(qc), 16, 32);
+        if (lane == 0) blocks[b].d = db;
+        if (lane < 16) blocks[b].qs[lane] = static_cast<uint8_t>(qc | (qhi << 4));
+    }
+}
+
+// Inline-scale RHT-256 + Lloyd-Max 4-bit or 2-bit row writer:
+//   LM4: [4 __half RMS scales (8 B) | 128 B packed 4-bit codes] = 136 B
+//   LM2: [4 __half RMS scales (8 B) |  64 B packed 2-bit codes] =  72 B
+template <int BITS>
+__device__ __forceinline__ void store_row256_rht_lm(const float* __restrict__ src,
+                                                    uint8_t* __restrict__ dst_row, int lane,
+                                                    uint32_t seed) {
+    float x[8];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int d0 = 64 * i + 2 * lane;
+        x[2 * i + 0] = sat_f16_range(src[d0 + 0]);
+        x[2 * i + 1] = sat_f16_range(src[d0 + 1]);
+    }
+    rht256_attn_fwd(x, lane, seed);
+    auto* scales = reinterpret_cast<__half*>(dst_row);
+    uint8_t* codes = dst_row + 8;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float v0 = x[2 * i + 0];
+        const float v1 = x[2 * i + 1];
+        const float ss = wave32_sum_f(v0 * v0 + v1 * v1);
+        const float rms = sqrtf(ss * (1.0f / 64.0f));
+        const __half sb = __float2half(rms);
+        const float sf = __half2float(sb);
+        const float inv = (sf > 1e-8f) ? (1.0f / sf) : 0.0f;
+        if (lane == 0) scales[i] = sb;
+        if constexpr (BITS == 2) {
+            const uint32_t nib = static_cast<uint32_t>(lm2_quant(v0 * inv)) |
+                                 (static_cast<uint32_t>(lm2_quant(v1 * inv)) << 2);
+            const uint32_t partner = __shfl_xor(nib, 1, 32);
+            if ((lane & 1) == 0) {
+                codes[16 * i + (lane >> 1)] = static_cast<uint8_t>(nib | (partner << 4));
+            }
+        } else {
+            const uint8_t q0 = lm4_quant(v0 * inv);
+            const uint8_t q1 = lm4_quant(v1 * inv);
+            codes[32 * i + lane] = static_cast<uint8_t>((q0 & 0x0Fu) | (q1 << 4));
+        }
+    }
+}
+
+// Decode 2 elements at (64*i + 2*lane + {0,1}) from an inline-scale RHT-256 LM4/LM2 row.
+template <int BITS>
+__device__ __forceinline__ void load_row256_rht_lm_pair(const uint8_t* __restrict__ row,
+                                                        int group_i, int lane,
+                                                        float& v0, float& v1) {
+    const float sc = __half2float(reinterpret_cast<const __half*>(row)[group_i]);
+    const uint8_t* codes = row + 8;
+    if constexpr (BITS == 2) {
+        const uint8_t b = codes[16 * group_i + (lane >> 1)];
+        const uint8_t nib = (lane & 1) ? (b >> 4) : (b & 0x0Fu);
+        v0 = lm2_dequant(nib & 3u) * sc;
+        v1 = lm2_dequant(nib >> 2) * sc;
+    } else {
+        const uint8_t b = codes[32 * group_i + lane];
+        v0 = lm4_dequant(b & 0x0Fu) * sc;
+        v1 = lm4_dequant(b >> 4) * sc;
+    }
+}
+
 }  // namespace talus::kv

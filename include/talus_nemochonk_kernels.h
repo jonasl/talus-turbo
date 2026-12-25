@@ -35,10 +35,13 @@ extern "C" {
  *   TKN_KV_K8V4 : K as TKN_KV_INT8 + V as rotated TKN_KV_Q4_0        (qwen4's hybrid: exact int8 scores, 4-bit V)
  * Rotated formats store Ĥ·x (normalized 256-point Hadamard); attention rotates Q on the fly and
  * un-rotates the output once, so scores and values are exact up to quantization noise. */
-#define TKN_KV_F16  0
-#define TKN_KV_INT8 1
-#define TKN_KV_Q4_0 2
-#define TKN_KV_K8V4 3
+#define TKN_KV_F16      0
+#define TKN_KV_INT8     1
+#define TKN_KV_Q4_0     2
+#define TKN_KV_K8V4     3
+#define TKN_KV_RHT_K4V4 4
+#define TKN_KV_RHT_K4V2 5
+#define TKN_KV_RHT_K2V2 6
 
 /* Device-resident slot pointer view updated via one <1.5 KiB async H2D copy before B=1
  * hipGraphLaunch so a single set of captured B=1 graphs serves every slot and KV capacity. */

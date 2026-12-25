@@ -32,34 +32,25 @@ use crate::dspark::{DSparkRuntime, DSparkTargetVocab};
 use crate::inkling2::feag3::{is_feag3_weights, Feag3Runtime};
 use crate::inkling2::ffi::{
     check_tki, Tki, TkiAttnSlotDesc, TkiBlockPtrs12, TkiFPtr3, TkiMutFPtr3, TkiPtr3, TKI_KV_F16,
-    TKI_KV_INT8, TKI_KV_Q4, TKI_KV_RHT_K2V2, TKI_KV_RHT_K4V2, TKI_KV_RHT_K4V4,
 };
-
-/// Bytes per KV row for either K (`is_v == false`) or V (`is_v == true`).
-/// Supports symmetric formats (FP16/INT8/Q4/RHT-K4V4/RHT-K2V2) and asymmetric RHT-K4V2.
-#[inline]
-fn kv_row_bytes(kv_dim: usize, kv_fmt: i32, is_v: bool) -> usize {
-    match kv_fmt {
-        TKI_KV_Q4 | TKI_KV_RHT_K4V4 => kv_dim / 2,
-        TKI_KV_RHT_K4V2 => {
-            if is_v {
-                kv_dim / 4
-            } else {
-                kv_dim / 2
-            }
-        }
-        TKI_KV_RHT_K2V2 => kv_dim / 4,
-        TKI_KV_INT8 => kv_dim,
-        _ => kv_dim * 2,
-    }
-}
+use crate::kv_cache::{GpuKvBuffers, KvGeometry, ParkedKvBuffers};
+use talus_core_api::KvFormat;
 
 #[inline]
 fn kv_has_scales(kv_fmt: i32) -> bool {
-    matches!(
-        kv_fmt,
-        TKI_KV_INT8 | TKI_KV_Q4 | TKI_KV_RHT_K4V4 | TKI_KV_RHT_K4V2 | TKI_KV_RHT_K2V2
-    )
+    KvFormat::from_tki_abi(kv_fmt).has_split_scales()
+}
+
+#[inline]
+fn inkling2_kv_geometry(meta: &Inkling2Meta, swa_ring: usize, kv_fmt: i32) -> KvGeometry {
+    KvGeometry {
+        n_swa: meta.n_swa_visits,
+        n_global: meta.n_global_visits,
+        n_kv: meta.n_kv,
+        head_dim: meta.head_dim,
+        swa_ring,
+        format: KvFormat::from_tki_abi(kv_fmt),
+    }
 }
 use crate::inkling2::weights::{
     DevMatrix, Inkling2LayerProj, Inkling2Meta, Inkling2VocabWeights, Inkling2Weights,
@@ -195,12 +186,7 @@ impl Default for Inkling2Options {
 pub struct Inkling2ParkedState {
     pub n_seen: usize,
     pub kv_format: i32,
-    pub k_swa: Vec<Vec<u8>>,
-    pub v_swa: Vec<Vec<u8>>,
-    pub k_glob: Vec<Vec<u8>>,
-    pub v_glob: Vec<Vec<u8>>,
-    pub ks_glob: Vec<Vec<u8>>,
-    pub vs_glob: Vec<Vec<u8>>,
+    pub kv: ParkedKvBuffers,
     pub sc_k_hist: Vec<Vec<u8>>,
     pub sc_v_hist: Vec<Vec<u8>>,
     pub sc_attn_hist: Vec<Vec<u8>>,
@@ -210,12 +196,7 @@ pub struct Inkling2ParkedState {
 impl Inkling2ParkedState {
     pub fn byte_size(&self) -> usize {
         let sum = |v: &[Vec<u8>]| v.iter().map(Vec::len).sum::<usize>();
-        sum(&self.k_swa)
-            + sum(&self.v_swa)
-            + sum(&self.k_glob)
-            + sum(&self.v_glob)
-            + sum(&self.ks_glob)
-            + sum(&self.vs_glob)
+        self.kv.bytes()
             + sum(&self.sc_k_hist)
             + sum(&self.sc_v_hist)
             + sum(&self.sc_attn_hist)
@@ -246,12 +227,12 @@ fn encode_session_payload(tokens: &[i32], state: &Inkling2ParkedState) -> Vec<u8
     for &token in tokens {
         raw.extend_from_slice(&token.to_le_bytes());
     }
-    write_session_vecs(&mut raw, &state.k_swa);
-    write_session_vecs(&mut raw, &state.v_swa);
-    write_session_vecs(&mut raw, &state.k_glob);
-    write_session_vecs(&mut raw, &state.v_glob);
-    write_session_vecs(&mut raw, &state.ks_glob);
-    write_session_vecs(&mut raw, &state.vs_glob);
+    write_session_vecs(&mut raw, &state.kv.k_swa);
+    write_session_vecs(&mut raw, &state.kv.v_swa);
+    write_session_vecs(&mut raw, &state.kv.k_glob);
+    write_session_vecs(&mut raw, &state.kv.v_glob);
+    write_session_vecs(&mut raw, &state.kv.ks_glob);
+    write_session_vecs(&mut raw, &state.kv.vs_glob);
     write_session_vecs(&mut raw, &state.sc_k_hist);
     write_session_vecs(&mut raw, &state.sc_v_hist);
     write_session_vecs(&mut raw, &state.sc_attn_hist);
@@ -322,12 +303,14 @@ fn decode_session_payload(
     let state = Inkling2ParkedState {
         n_seen,
         kv_format,
-        k_swa: reader.vectors()?,
-        v_swa: reader.vectors()?,
-        k_glob: reader.vectors()?,
-        v_glob: reader.vectors()?,
-        ks_glob: reader.vectors()?,
-        vs_glob: reader.vectors()?,
+        kv: ParkedKvBuffers {
+            k_swa: reader.vectors()?,
+            v_swa: reader.vectors()?,
+            k_glob: reader.vectors()?,
+            v_glob: reader.vectors()?,
+            ks_glob: reader.vectors()?,
+            vs_glob: reader.vectors()?,
+        },
         sc_k_hist: reader.vectors()?,
         sc_v_hist: reader.vectors()?,
         sc_attn_hist: reader.vectors()?,
@@ -359,23 +342,16 @@ pub struct Inkling2Session {
     pub allocated: bool,
     pub n_seen: usize,
     pub seen_tokens: Vec<i32>,
-    pub global_cap: usize,
-    pub swa_ring: usize,
     pub last_used: Instant,
     pub pinned: bool,
-    // 40 virtual SWA-1024 rings: [swa_ring, kv_dim] f16
-    pub k_swa: Vec<DevBuf>,
-    pub v_swa: Vec<DevBuf>,
-    // 8 virtual global layers: [global_cap, kv_dim] f16 or i8 (+ optional [global_cap, n_kv * (head_dim/64)] f16 scales)
-    pub k_glob: Vec<DevBuf>,
-    pub v_glob: Vec<DevBuf>,
-    pub ks_glob: Vec<DevBuf>,
-    pub vs_glob: Vec<DevBuf>,
+    /// Unified SWA FP16 rings + lazily-growing global K/V (+ split scale) buffers.
+    pub kv: GpuKvBuffers,
     // 48-visit ShortConv-4 histories (F32, 3 lags per visit)
     pub sc_k_hist: Vec<DevBuf>,    // [48] of [3 * kv_dim] f32
     pub sc_v_hist: Vec<DevBuf>,    // [48] of [3 * kv_dim] f32
     pub sc_attn_hist: Vec<DevBuf>, // [48] of [3 * D] f32
     pub sc_mlp_hist: Vec<DevBuf>,  // [48] of [3 * D] f32
+    sc_bytes: usize,
     pub kv_bytes: usize,
 }
 
@@ -385,43 +361,28 @@ impl Inkling2Session {
             allocated: false,
             n_seen: 0,
             seen_tokens: Vec::new(),
-            global_cap: 0,
-            swa_ring,
             last_used: Instant::now(),
             pinned: false,
-            k_swa: Vec::new(),
-            v_swa: Vec::new(),
-            k_glob: Vec::new(),
-            v_glob: Vec::new(),
-            ks_glob: Vec::new(),
-            vs_glob: Vec::new(),
+            kv: GpuKvBuffers::empty(swa_ring),
             sc_k_hist: Vec::new(),
             sc_v_hist: Vec::new(),
             sc_attn_hist: Vec::new(),
             sc_mlp_hist: Vec::new(),
+            sc_bytes: 0,
             kv_bytes: 0,
         }
     }
 
-    fn alloc_base(&mut self, meta: &Inkling2Meta, init_global: usize, kv_fmt: i32) -> Result<()> {
+    fn alloc_base(&mut self, meta: &Inkling2Meta, init_global: usize, kv_fmt: i32) -> Result<bool> {
         if self.allocated {
-            return Ok(());
+            return Ok(false);
         }
+        let geom = inkling2_kv_geometry(meta, self.kv.swa_ring, kv_fmt);
+        let _ = self.kv.alloc_base(geom, init_global, INITIAL_KV_ROWS)?;
+
         let kv_dim = meta.kv_dim();
         let d = meta.hidden;
-        let swa_bytes = self.swa_ring * kv_dim * 2;
-        let mut bytes = 0usize;
-
-        self.k_swa.clear();
-        self.v_swa.clear();
-        for _ in 0..meta.n_swa_visits {
-            let kb = DevBuf::alloc_zeroed(swa_bytes)?;
-            let vb = DevBuf::alloc_zeroed(swa_bytes)?;
-            bytes += kb.bytes() + vb.bytes();
-            self.k_swa.push(kb);
-            self.v_swa.push(vb);
-        }
-
+        let mut sc_b = 0usize;
         self.sc_k_hist.clear();
         self.sc_v_hist.clear();
         self.sc_attn_hist.clear();
@@ -431,17 +392,17 @@ impl Inkling2Session {
             let vh = DevBuf::alloc_zeroed(3 * kv_dim * 4)?;
             let ah = DevBuf::alloc_zeroed(3 * d * 4)?;
             let mh = DevBuf::alloc_zeroed(3 * d * 4)?;
-            bytes += kh.bytes() + vh.bytes() + ah.bytes() + mh.bytes();
+            sc_b += kh.bytes() + vh.bytes() + ah.bytes() + mh.bytes();
             self.sc_k_hist.push(kh);
             self.sc_v_hist.push(vh);
             self.sc_attn_hist.push(ah);
             self.sc_mlp_hist.push(mh);
         }
 
-        self.kv_bytes = bytes;
-        self.global_cap = 0;
+        self.sc_bytes = sc_b;
+        self.kv_bytes = self.kv.kv_bytes + self.sc_bytes;
         self.allocated = true;
-        self.ensure_global_cap(meta, init_global, kv_fmt, std::ptr::null_mut())
+        Ok(true)
     }
 
     fn ensure_global_cap(
@@ -450,113 +411,13 @@ impl Inkling2Session {
         need: usize,
         kv_fmt: i32,
         stream: hipStream_t,
-    ) -> Result<()> {
-        if need <= self.global_cap {
-            return Ok(());
-        }
-        let mut new_cap = if self.global_cap == 0 {
-            INITIAL_KV_ROWS.max(need)
-        } else {
-            (self.global_cap * 2).max(need)
-        };
-        new_cap = (new_cap + 255) & !255;
-
-        let kv_dim = meta.kv_dim();
-        let n_grp = meta.n_kv * (meta.head_dim / 64);
-        let k_row_b = kv_row_bytes(kv_dim, kv_fmt, false);
-        let v_row_b = kv_row_bytes(kv_dim, kv_fmt, true);
-        let old_cap = self.global_cap;
-
-        let mut new_k = Vec::with_capacity(meta.n_global_visits);
-        let mut new_v = Vec::with_capacity(meta.n_global_visits);
-        let mut new_ks = Vec::new();
-        let mut new_vs = Vec::new();
-
-        for g in 0..meta.n_global_visits {
-            let kb = DevBuf::alloc(new_cap * k_row_b)?;
-            let vb = DevBuf::alloc(new_cap * v_row_b)?;
-            if old_cap > 0 && g < self.k_glob.len() {
-                let copy_kb = old_cap * k_row_b;
-                let copy_vb = old_cap * v_row_b;
-                unsafe {
-                    hip_ok(
-                        hipMemcpyAsync(
-                            kb.as_mut_ptr(),
-                            self.k_glob[g].as_ptr(),
-                            copy_kb,
-                            hipMemcpyDeviceToDevice,
-                            stream,
-                        ),
-                        "grow k_glob",
-                    )?;
-                    hip_ok(
-                        hipMemcpyAsync(
-                            vb.as_mut_ptr(),
-                            self.v_glob[g].as_ptr(),
-                            copy_vb,
-                            hipMemcpyDeviceToDevice,
-                            stream,
-                        ),
-                        "grow v_glob",
-                    )?;
-                }
-            }
-            new_k.push(kb);
-            new_v.push(vb);
-
-            if kv_has_scales(kv_fmt) {
-                let ksb = DevBuf::alloc(new_cap * n_grp * 2)?;
-                let vsb = DevBuf::alloc(new_cap * n_grp * 2)?;
-                if old_cap > 0 && g < self.ks_glob.len() {
-                    let copy_sb = old_cap * n_grp * 2;
-                    unsafe {
-                        hip_ok(
-                            hipMemcpyAsync(
-                                ksb.as_mut_ptr(),
-                                self.ks_glob[g].as_ptr(),
-                                copy_sb,
-                                hipMemcpyDeviceToDevice,
-                                stream,
-                            ),
-                            "grow ks_glob",
-                        )?;
-                        hip_ok(
-                            hipMemcpyAsync(
-                                vsb.as_mut_ptr(),
-                                self.vs_glob[g].as_ptr(),
-                                copy_sb,
-                                hipMemcpyDeviceToDevice,
-                                stream,
-                            ),
-                            "grow vs_glob",
-                        )?;
-                    }
-                }
-                new_ks.push(ksb);
-                new_vs.push(vsb);
-            }
-        }
-        if old_cap > 0 {
-            unsafe {
-                hip_ok(hipStreamSynchronize(stream), "sync grow kv")?;
-            }
-        }
-        // Recompute kv_bytes delta
-        let old_glob_b: usize = self.k_glob.iter().map(DevBuf::bytes).sum::<usize>()
-            + self.v_glob.iter().map(DevBuf::bytes).sum::<usize>()
-            + self.ks_glob.iter().map(DevBuf::bytes).sum::<usize>()
-            + self.vs_glob.iter().map(DevBuf::bytes).sum::<usize>();
-        let new_glob_b: usize = new_k.iter().map(DevBuf::bytes).sum::<usize>()
-            + new_v.iter().map(DevBuf::bytes).sum::<usize>()
-            + new_ks.iter().map(DevBuf::bytes).sum::<usize>()
-            + new_vs.iter().map(DevBuf::bytes).sum::<usize>();
-        self.kv_bytes = self.kv_bytes.saturating_sub(old_glob_b) + new_glob_b;
-        self.k_glob = new_k;
-        self.v_glob = new_v;
-        self.ks_glob = new_ks;
-        self.vs_glob = new_vs;
-        self.global_cap = new_cap;
-        Ok(())
+    ) -> Result<bool> {
+        let geom = inkling2_kv_geometry(meta, self.kv.swa_ring, kv_fmt);
+        let grew = self
+            .kv
+            .ensure_global_cap(geom, need, INITIAL_KV_ROWS, stream)?;
+        self.kv_bytes = self.kv.kv_bytes + self.sc_bytes;
+        Ok(grew)
     }
 
     fn reset_state(&mut self, stream: hipStream_t) -> Result<()> {
@@ -585,20 +446,15 @@ impl Inkling2Session {
     /// Release all GPU KV + ShortConv buffers back to the OS, returning exact freed bytes.
     pub fn release(&mut self) -> usize {
         let freed = self.kv_bytes;
-        self.k_swa.clear();
-        self.v_swa.clear();
-        self.k_glob.clear();
-        self.v_glob.clear();
-        self.ks_glob.clear();
-        self.vs_glob.clear();
+        let _ = self.kv.release();
         self.sc_k_hist.clear();
         self.sc_v_hist.clear();
         self.sc_attn_hist.clear();
         self.sc_mlp_hist.clear();
         self.allocated = false;
         self.n_seen = 0;
-        self.global_cap = 0;
         self.seen_tokens.clear();
+        self.sc_bytes = 0;
         self.kv_bytes = 0;
         freed
     }
@@ -1224,32 +1080,8 @@ impl Inkling2Engine {
             Ok(v)
         };
         let meta = &self.weights.meta;
-        let kv_dim = meta.kv_dim();
-        let n_grp = meta.n_kv * (meta.head_dim / 64);
-        let glob_kb = sess.n_seen * kv_row_bytes(kv_dim, self.opts.kv_format, false);
-        let glob_vb = sess.n_seen * kv_row_bytes(kv_dim, self.opts.kv_format, true);
-        let glob_sb = sess.n_seen * n_grp * 2;
-        let swa_rows = sess.n_seen.min(sess.swa_ring);
-        let swa_b = swa_rows * kv_dim * 2;
-
-        let mut k_swa = Vec::with_capacity(sess.k_swa.len());
-        let mut v_swa = Vec::with_capacity(sess.v_swa.len());
-        for (kb, vb) in sess.k_swa.iter().zip(sess.v_swa.iter()) {
-            k_swa.push(d2h(kb, swa_b)?);
-            v_swa.push(d2h(vb, swa_b)?);
-        }
-        let mut k_glob = Vec::with_capacity(sess.k_glob.len());
-        let mut v_glob = Vec::with_capacity(sess.v_glob.len());
-        for (kb, vb) in sess.k_glob.iter().zip(sess.v_glob.iter()) {
-            k_glob.push(d2h(kb, glob_kb)?);
-            v_glob.push(d2h(vb, glob_vb)?);
-        }
-        let mut ks_glob = Vec::with_capacity(sess.ks_glob.len());
-        let mut vs_glob = Vec::with_capacity(sess.vs_glob.len());
-        for (ksb, vsb) in sess.ks_glob.iter().zip(sess.vs_glob.iter()) {
-            ks_glob.push(d2h(ksb, glob_sb)?);
-            vs_glob.push(d2h(vsb, glob_sb)?);
-        }
+        let geom = inkling2_kv_geometry(meta, sess.kv.swa_ring, self.opts.kv_format);
+        let kv = sess.kv.snapshot_host(geom, sess.n_seen)?;
         let mut sc_k_hist = Vec::with_capacity(sess.sc_k_hist.len());
         let mut sc_v_hist = Vec::with_capacity(sess.sc_v_hist.len());
         let mut sc_attn_hist = Vec::with_capacity(sess.sc_attn_hist.len());
@@ -1265,12 +1097,7 @@ impl Inkling2Engine {
             Inkling2ParkedState {
                 n_seen: sess.n_seen,
                 kv_format: self.opts.kv_format,
-                k_swa,
-                v_swa,
-                k_glob,
-                v_glob,
-                ks_glob,
-                vs_glob,
+                kv,
                 sc_k_hist,
                 sc_v_hist,
                 sc_attn_hist,
@@ -1318,24 +1145,7 @@ impl Inkling2Engine {
             Ok(())
         };
         let sess = &mut self.sessions[slot];
-        for (dst, src) in sess.k_swa.iter().zip(st.k_swa.iter()) {
-            h2d(dst, src)?;
-        }
-        for (dst, src) in sess.v_swa.iter().zip(st.v_swa.iter()) {
-            h2d(dst, src)?;
-        }
-        for (dst, src) in sess.k_glob.iter().zip(st.k_glob.iter()) {
-            h2d(dst, src)?;
-        }
-        for (dst, src) in sess.v_glob.iter().zip(st.v_glob.iter()) {
-            h2d(dst, src)?;
-        }
-        for (dst, src) in sess.ks_glob.iter().zip(st.ks_glob.iter()) {
-            h2d(dst, src)?;
-        }
-        for (dst, src) in sess.vs_glob.iter().zip(st.vs_glob.iter()) {
-            h2d(dst, src)?;
-        }
+        sess.kv.restore_host(&st.kv, self.stream)?;
         for i in 0..sess.sc_k_hist.len().min(st.sc_k_hist.len()) {
             h2d(&sess.sc_k_hist[i], &st.sc_k_hist[i])?;
             h2d(&sess.sc_v_hist[i], &st.sc_v_hist[i])?;
@@ -1687,10 +1497,14 @@ impl Inkling2Engine {
                 self.opts.max_ctx
             )));
         }
-        let old_cap = self.sessions[slot].global_cap;
-        self.sessions[slot].alloc_base(&meta, end_pos, self.opts.kv_format)?;
-        self.sessions[slot].ensure_global_cap(&meta, end_pos, self.opts.kv_format, self.stream)?;
-        if self.sessions[slot].global_cap != old_cap {
+        let alloced = self.sessions[slot].alloc_base(&meta, end_pos, self.opts.kv_format)?;
+        let grew = self.sessions[slot].ensure_global_cap(
+            &meta,
+            end_pos,
+            self.opts.kv_format,
+            self.stream,
+        )?;
+        if alloced || grew {
             self.drop_graphs();
         }
         self.sessions[slot].last_used = Instant::now();
@@ -1801,13 +1615,13 @@ impl Inkling2Engine {
             for &si in slot_ids {
                 let sess = &self.sessions[si];
                 swa_descs.push(TkiAttnSlotDesc {
-                    k_buf: sess.k_swa[kv_slot].as_ptr() as *mut c_void,
-                    v_buf: sess.v_swa[kv_slot].as_ptr() as *mut c_void,
+                    k_buf: sess.kv.k_swa[kv_slot].as_ptr() as *mut c_void,
+                    v_buf: sess.kv.v_swa[kv_slot].as_ptr() as *mut c_void,
                     k_scale: std::ptr::null_mut(),
                     v_scale: std::ptr::null_mut(),
                     page_table: std::ptr::null(),
                     pos: sess.n_seen as i32,
-                    kv_cap: sess.swa_ring as i32,
+                    kv_cap: sess.kv.swa_ring as i32,
                 });
             }
         }
@@ -1816,21 +1630,21 @@ impl Inkling2Engine {
             for &si in slot_ids {
                 let sess = &self.sessions[si];
                 glob_descs.push(TkiAttnSlotDesc {
-                    k_buf: sess.k_glob[kv_slot].as_ptr() as *mut c_void,
-                    v_buf: sess.v_glob[kv_slot].as_ptr() as *mut c_void,
+                    k_buf: sess.kv.k_glob[kv_slot].as_ptr() as *mut c_void,
+                    v_buf: sess.kv.v_glob[kv_slot].as_ptr() as *mut c_void,
                     k_scale: if kv_has_scales(kv_fmt) {
-                        sess.ks_glob[kv_slot].as_ptr() as *mut c_void
+                        sess.kv.ks_glob[kv_slot].as_ptr() as *mut c_void
                     } else {
                         std::ptr::null_mut()
                     },
                     v_scale: if kv_has_scales(kv_fmt) {
-                        sess.vs_glob[kv_slot].as_ptr() as *mut c_void
+                        sess.kv.vs_glob[kv_slot].as_ptr() as *mut c_void
                     } else {
                         std::ptr::null_mut()
                     },
                     page_table: std::ptr::null(),
                     pos: sess.n_seen as i32,
-                    kv_cap: sess.global_cap as i32,
+                    kv_cap: sess.kv.global_cap as i32,
                 });
             }
         }
@@ -1932,10 +1746,14 @@ impl Inkling2Engine {
                     self.opts.max_ctx
                 )));
             }
-            let old_cap = self.sessions[s].global_cap;
-            self.sessions[s].alloc_base(&meta, pos + 1, self.opts.kv_format)?;
-            self.sessions[s].ensure_global_cap(&meta, pos + 1, self.opts.kv_format, self.stream)?;
-            if self.sessions[s].global_cap != old_cap {
+            if self.sessions[s].alloc_base(&meta, pos + 1, self.opts.kv_format)?
+                || self.sessions[s].ensure_global_cap(
+                    &meta,
+                    pos + 1,
+                    self.opts.kv_format,
+                    self.stream,
+                )?
+            {
                 grew = true;
             }
             self.sessions[s].last_used = Instant::now();
@@ -2306,10 +2124,14 @@ impl Inkling2Engine {
                 self.opts.max_ctx
             )));
         }
-        let old_cap = self.sessions[slot].global_cap;
-        self.sessions[slot].alloc_base(&meta, end_pos, self.opts.kv_format)?;
-        self.sessions[slot].ensure_global_cap(&meta, end_pos, self.opts.kv_format, self.stream)?;
-        if self.sessions[slot].global_cap != old_cap {
+        let alloced = self.sessions[slot].alloc_base(&meta, end_pos, self.opts.kv_format)?;
+        let grew = self.sessions[slot].ensure_global_cap(
+            &meta,
+            end_pos,
+            self.opts.kv_format,
+            self.stream,
+        )?;
+        if alloced || grew {
             self.drop_graphs();
         }
         self.sessions[slot].last_used = Instant::now();
@@ -3368,27 +3190,27 @@ impl Inkling2Engine {
                 let sess = &eng.sessions[pslot];
                 let (k_buf, v_buf, k_sc, v_sc, kv_cap) = if is_swa {
                     (
-                        sess.k_swa[kv_slot].as_ptr() as *mut c_void,
-                        sess.v_swa[kv_slot].as_ptr() as *mut c_void,
+                        sess.kv.k_swa[kv_slot].as_ptr() as *mut c_void,
+                        sess.kv.v_swa[kv_slot].as_ptr() as *mut c_void,
                         std::ptr::null_mut(),
                         std::ptr::null_mut(),
-                        sess.swa_ring as i32,
+                        sess.kv.swa_ring as i32,
                     )
                 } else {
                     (
-                        sess.k_glob[kv_slot].as_ptr() as *mut c_void,
-                        sess.v_glob[kv_slot].as_ptr() as *mut c_void,
+                        sess.kv.k_glob[kv_slot].as_ptr() as *mut c_void,
+                        sess.kv.v_glob[kv_slot].as_ptr() as *mut c_void,
                         if kv_has_scales(kv_fmt) {
-                            sess.ks_glob[kv_slot].as_ptr() as *mut c_void
+                            sess.kv.ks_glob[kv_slot].as_ptr() as *mut c_void
                         } else {
                             std::ptr::null_mut()
                         },
                         if kv_has_scales(kv_fmt) {
-                            sess.vs_glob[kv_slot].as_ptr() as *mut c_void
+                            sess.kv.vs_glob[kv_slot].as_ptr() as *mut c_void
                         } else {
                             std::ptr::null_mut()
                         },
-                        sess.global_cap as i32,
+                        sess.kv.global_cap as i32,
                     )
                 };
                 unsafe {
@@ -5020,12 +4842,14 @@ mod session_payload_tests {
         Inkling2ParkedState {
             n_seen: 3,
             kv_format: TKI_KV_F16,
-            k_swa: vec![vec![1, 2, 3]],
-            v_swa: vec![vec![4, 5]],
-            k_glob: Vec::new(),
-            v_glob: Vec::new(),
-            ks_glob: Vec::new(),
-            vs_glob: Vec::new(),
+            kv: ParkedKvBuffers {
+                k_swa: vec![vec![1, 2, 3]],
+                v_swa: vec![vec![4, 5]],
+                k_glob: Vec::new(),
+                v_glob: Vec::new(),
+                ks_glob: Vec::new(),
+                vs_glob: Vec::new(),
+            },
             sc_k_hist: vec![vec![6, 7, 8, 9]],
             sc_v_hist: Vec::new(),
             sc_attn_hist: Vec::new(),
@@ -5042,8 +4866,8 @@ mod session_payload_tests {
         assert_eq!(decoded_tokens, tokens);
         assert_eq!(decoded.n_seen, state.n_seen);
         assert_eq!(decoded.kv_format, state.kv_format);
-        assert_eq!(decoded.k_swa, state.k_swa);
-        assert_eq!(decoded.v_swa, state.v_swa);
+        assert_eq!(decoded.kv.k_swa, state.kv.k_swa);
+        assert_eq!(decoded.kv.v_swa, state.kv.v_swa);
         assert_eq!(decoded.sc_k_hist, state.sc_k_hist);
 
         let mut with_trailing = raw;

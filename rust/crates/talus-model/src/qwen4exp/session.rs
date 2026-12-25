@@ -216,6 +216,13 @@ pub fn kv_pool_bytes(
         KvFormat::Int8 | KvFormat::Hybrid => {
             p * ps * kv_q8_bytes_per_cell(cfg.n_head_kv, cfg.head_dim) + 64
         }
+        KvFormat::RhtK4V4 | KvFormat::RhtK4V2 | KvFormat::RhtK2V2 => {
+            let rows = p * ps * n_kv;
+            let k_b = opts.kv_format.split_row_bytes(hd as usize, false) as u64;
+            let v_b = opts.kv_format.split_row_bytes(hd as usize, true) as u64;
+            let sc_b = (hd / KV_Q8_GROUP) * 2 * 2;
+            rows * (k_b + v_b + sc_b) + 64
+        }
         KvFormat::F16 | KvFormat::None => p * n_kv * ps * hd * 2 * 2,
     }
 }

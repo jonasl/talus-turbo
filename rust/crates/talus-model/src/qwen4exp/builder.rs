@@ -435,12 +435,12 @@ impl Q4EnginePlan {
         Ok(Some(table))
     }
 
-    /// Step 3q: map `--kv` to `talus_mem::kv_vmm::KvFormat`.
+    /// Step 3q: map `--kv` to canonical [`KvFormat`].
     pub fn kv_format(&self) -> KvFormat {
-        match self.opts.kv.as_str() {
-            "int8" => KvFormat::Int8,
-            "q4_0" => KvFormat::Q4,
-            "k8v4" => KvFormat::Hybrid,
+        match KvFormat::parse(&self.opts.kv).unwrap_or(KvFormat::F16) {
+            KvFormat::Int8 => KvFormat::Int8,
+            KvFormat::Q4 => KvFormat::Q4,
+            KvFormat::Hybrid => KvFormat::Hybrid,
             _ => KvFormat::F16,
         }
     }

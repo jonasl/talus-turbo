@@ -25,21 +25,7 @@ use crate::kv_pool::{KvChunkMap, LaneId};
 /// 1024 blocks per chunk (`KvPool::kChunkShift`).
 pub const CHUNK_SHIFT: u32 = 10;
 
-/// The QSA K/V format of one layer, as `QsaState`'s flags select it (the C++ `assign_vram_ptrs` arms).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum KvFormat {
-    /// Plain fp16 K/V pools.
-    #[default]
-    F16,
-    /// No pool storage for this layer (`kv_mode != 0`: kept whole in VRAM or streamed).
-    None,
-    /// Int8-quantised K/V with per-group scales.
-    Int8,
-    /// Q4-quantised K and V.
-    Q4,
-    /// Hybrid: int8 K with scales, Q4 V.
-    Hybrid,
-}
+pub use talus_core_api::KvFormat;
 
 /// The pool's sizing inputs (the C++ `qsa_shapes(g)` slice this code reads).
 #[derive(Debug, Clone, Copy)]
@@ -66,6 +52,24 @@ pub fn per_chunk_bytes(s: Shapes, fmt: KvFormat) -> Vec<u64> {
         KvFormat::Int8 => vec![
             rows * s.head_dim as u64,
             rows * s.head_dim as u64,
+            rows * scale_row,
+            rows * scale_row,
+        ],
+        KvFormat::RhtK4V4 => vec![
+            rows * (s.head_dim as u64 / 2),
+            rows * (s.head_dim as u64 / 2),
+            rows * scale_row,
+            rows * scale_row,
+        ],
+        KvFormat::RhtK4V2 => vec![
+            rows * (s.head_dim as u64 / 2),
+            rows * (s.head_dim as u64 / 4),
+            rows * scale_row,
+            rows * scale_row,
+        ],
+        KvFormat::RhtK2V2 => vec![
+            rows * (s.head_dim as u64 / 4),
+            rows * (s.head_dim as u64 / 4),
             rows * scale_row,
             rows * scale_row,
         ],
@@ -111,7 +115,7 @@ impl LayerPool {
                 out[6] = base + self.off[0] as usize; // k_q4
                 out[7] = base + self.off[1] as usize; // v_q4
             }
-            KvFormat::Int8 => {
+            KvFormat::Int8 | KvFormat::RhtK4V4 | KvFormat::RhtK4V2 | KvFormat::RhtK2V2 => {
                 out[2] = base + self.off[0] as usize; // k_q
                 out[3] = base + self.off[1] as usize; // v_q
                 out[4] = base + self.off[2] as usize; // k_scale
