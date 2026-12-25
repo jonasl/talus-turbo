@@ -64,7 +64,7 @@ if [ -z "${BUILD:-}" ] && [ -z "${STRATA_GEOMETRY:-}" ] && { [ "${BUILD_Q4LITE:-
     exit "$RC"
   fi
   echo "build.sh: OK" > build/build-repo.result
-  OUT="build/libtalus_kernels_{common,qwen4,qwen4_flashnext,qwen4_q4lite,qwen35,laguna,glm,gemma4}.so"
+  OUT="build/libtalus_kernels_{common,qwen4,qwen4_flashnext,qwen4_q4lite,qwen35,laguna,glm,gemma4,inkling2}.so"
   [ "${BUILD_NEMOCHONK:-1}" != 0 ] && OUT="$OUT + build-nemochonk/libtalus_kernels_nemochonk.so"
   echo "build.sh: hybrid build OK ($OUT)"
   exit 0
