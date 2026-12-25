@@ -14,8 +14,8 @@ pub mod tuning;
 pub mod w32;
 
 pub use backend::{
-    AttnDecodeArgs, AttnPrefillArgs, GdnSeqArgs, GdnStepArgs, KernelBackend, MmvqIdsArgs,
-    PrefillGemmArgs, PrefillMmqArgs,
+    AttnBidirArgs, AttnDecodeArgs, AttnPrefillArgs, GdnSeqArgs, GdnStepArgs, KernelBackend,
+    MmvqIdsArgs, PrefillGemmArgs, PrefillMmqArgs,
 };
 pub use cpu_mock::{CpuMockBackend, ROUTER_MIN_DENOM};
 pub use ffi::{

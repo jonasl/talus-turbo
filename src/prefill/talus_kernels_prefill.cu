@@ -2111,6 +2111,60 @@ extern "C" tk_status tk_attn_prefill_fa(
     }
 }
 
+extern "C" tk_status tk_attn_prefill_fa_bidir(
+    tk_ctx* ctx,
+    const float* q,
+    const void* k_pool,
+    const void* v_pool,
+    float* out,
+    int32_t n_tok,
+    int32_t n_head,
+    int32_t n_kv,
+    int32_t head_dim,
+    int64_t kv_stride,
+    int64_t n_kv_valid,
+    float scale,
+    void* mask,
+    tk_stream stream) TK_NOEXCEPT {
+    if (ctx == nullptr || q == nullptr || k_pool == nullptr || v_pool == nullptr ||
+        out == nullptr || mask == nullptr) {
+        record_error(ctx, "tk_attn_prefill_fa_bidir: NULL pointer argument");
+        return TK_ERR_NULL_PTR;
+    }
+    if (n_tok < 0 || n_head <= 0 || n_kv <= 0 || head_dim <= 0 ||
+        kv_stride <= 0 || n_kv_valid <= 0 || kv_stride < n_kv_valid || !std::isfinite(scale)) {
+        record_error(ctx, "tk_attn_prefill_fa_bidir: invalid dimensions, kv_stride, or scale");
+        return TK_ERR_INVALID_ARG;
+    }
+    if (n_tok == 0) {
+        return TK_OK;
+    }
+    if (!strata::prefill::fattn::supported(head_dim) ||
+        (n_head % n_kv) != 0 ||
+        ((n_head / n_kv) % 2) != 0) {
+        record_error(ctx, "tk_attn_prefill_fa_bidir: unsupported flash-attention head configuration");
+        return TK_ERR_UNSUPPORTED;
+    }
+
+    try {
+        tk_status st = TK_OK;
+        tk_prefill_state* state = ensure_state(ctx, &st);
+        if (!state) {
+            return st;
+        }
+        if (!state->has_gpu) {
+            record_error(ctx, "tk_attn_prefill_fa_bidir: no HIP GPU device initialized on context");
+            return TK_ERR_HIP;
+        }
+
+        strata::prefill::fattn::attend_bidir(
+            q, k_pool, v_pool, out, n_tok, n_head, n_kv, head_dim, kv_stride, n_kv_valid, scale, mask, stream);
+        return TK_OK;
+    } catch (...) {
+        return translate_current_exception(ctx, "tk_attn_prefill_fa_bidir");
+    }
+}
+
 // glm-mem (#81): contexts whose engine never calls the BLAS paths (GLM: MMQ / tp_moe / w16 only) skip the hipBLAS
 // and hipBLASLt handles and their 32 MiB workspace, as STRATA_PREFILL_NO_BLAS=1 does process-wide. Call before the
 // context's first prefill call; a BLAS path on such a context returns TK_ERR_HIPBLAS (fails loudly, never silently).

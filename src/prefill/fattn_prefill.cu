@@ -51,6 +51,14 @@ __global__ void causal_mask_kernel(half* __restrict__ m, int64_t n_pad, int64_t 
         m[t * n_pad + j] = j <= p0 + t ? zero : ninf;
 }
 
+// Bidirectional mask: mask[t][j] = 0 for j < n_kv_valid, -inf after.
+__global__ void bidir_mask_kernel(half* __restrict__ m, int64_t n_pad, int64_t n_kv_valid) {
+    const int64_t t = blockIdx.y;
+    const half ninf = __float2half(-INFINITY), zero = __float2half(0.0f);
+    for (int64_t j = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; j < n_pad; j += (int64_t) gridDim.x * blockDim.x)
+        m[t * n_pad + j] = j < n_kv_valid ? zero : ninf;
+}
+
 struct Ctx {
     std::unique_ptr<ggml_backend_cuda_context> c;
     Ctx() {
@@ -124,6 +132,50 @@ void attend(const float* q, const void* k, const void* v, float* out, int T, int
     dst.src[3] = &tm;
     dst.src[4] = nullptr;
     const float params[4] = {scale, 0.0f, 0.0f, 0.0f};   // scale, max_bias, logit_softcap; prec (default) = 0
+    std::memcpy(dst.op_params, params, sizeof params);
+
+    Ctx& c = ctx();
+    c.c->streams[c.c->device][0] = s;
+    c.c->curr_stream_no = 0;
+    static const bool f32acc = [] { const char* e = std::getenv("STRATA_FA_F32ACC"); return e && e[0] == '1'; }();
+    if (f32acc) strata_fa_f32acc_launch(*c.c, &dst, T);
+    else if (T <= 16) ggml_cuda_flash_attn_ext_mma_f16_case<256, 256, 16, 2>(*c.c, &dst);
+    else ggml_cuda_flash_attn_ext_mma_f16_case<256, 256, 32, 2>(*c.c, &dst);
+}
+
+void attend_bidir(const float* q, const void* k, const void* v, float* out, int T, int H, int HKV, int D,
+                  int64_t kv_stride, int64_t n_kv_valid, float scale, void* mask, void* stream) {
+    if (D != 256 || H % HKV != 0 || (H / HKV) % 2 != 0) {
+        std::fprintf(stderr, "fattn_prefill: unsupported shape D %d H %d HKV %d\n", D, H, HKV);
+        std::exit(1);
+    }
+    const cudaStream_t s = (cudaStream_t) stream;
+    const int64_t n_kv = kv_padded(n_kv_valid);
+    bidir_mask_kernel<<<dim3((unsigned) std::min<int64_t>((n_kv + 255) / 256, 64), (unsigned) T), 256, 0, s>>>(
+        (half*) mask, n_kv, n_kv_valid);
+    if (n_kv > n_kv_valid) {
+        const int64_t c0 = n_kv_valid, c1 = std::min<int64_t>(n_kv, kv_stride);
+        for (const void* kv : {k, v}) {
+            char* base = (char*) kv;
+            for (int h = 0; c1 > c0 && h < HKV - 1; ++h)
+                cudaMemsetAsync(base + ((size_t) h * kv_stride + c0) * D * 2, 0, (size_t) (c1 - c0) * D * 2, s);
+            cudaMemsetAsync(base + ((size_t) (HKV - 1) * kv_stride + c0) * D * 2, 0, (size_t) (n_kv - c0) * D * 2, s);
+        }
+    }
+
+    ggml_tensor tq, tk, tv, tm, dst;
+    set_tensor(tq, GGML_TYPE_F32, q, D, T, H, (size_t) H * D * 4, (size_t) D * 4);
+    set_tensor(tk, GGML_TYPE_F16, k, D, n_kv, HKV, (size_t) D * 2, (size_t) kv_stride * D * 2);
+    set_tensor(tv, GGML_TYPE_F16, v, D, n_kv, HKV, (size_t) D * 2, (size_t) kv_stride * D * 2);
+    set_tensor(tm, GGML_TYPE_F16, mask, n_kv, T, 1, (size_t) n_kv * 2, (size_t) n_kv * T * 2);
+    set_tensor(dst, GGML_TYPE_F32, out, D, H, T, (size_t) D * 4, (size_t) H * D * 4);
+    dst.op = GGML_OP_FLASH_ATTN_EXT;
+    dst.src[0] = &tq;
+    dst.src[1] = &tk;
+    dst.src[2] = &tv;
+    dst.src[3] = &tm;
+    dst.src[4] = nullptr;
+    const float params[4] = {scale, 0.0f, 0.0f, 0.0f};
     std::memcpy(dst.op_params, params, sizeof params);
 
     Ctx& c = ctx();

@@ -223,13 +223,16 @@ long tk_vision_encode_dev(tk_vision_t* v, const uint8_t* rgb, long w, long h, fl
     return (long) n;
 }
 
-long tk_vision_encode_raw_dev(tk_vision_t* v, const uint8_t* data, long n,
-                              tk_vision_alloc_dev_fn alloc_dev, void* alloc_ctx, long* nfloats,
-                              long* nx, long* ny, char* err, size_t errlen) {
+long tk_vision_encode_raw_dev_bounded(tk_vision_t* v, const uint8_t* data, long n,
+                                      long min_tokens, long max_tokens,
+                                      tk_vision_alloc_dev_fn alloc_dev, void* alloc_ctx,
+                                      long* nfloats, long* nx, long* ny, char* err, size_t errlen) {
     if (!v || !data || n <= 0 || !alloc_dev || !nfloats) {
         say(err, errlen, "vision: bad encode_raw_dev arguments");
         return -1;
     }
+    const int min_t = min_tokens > 0 ? (int) min_tokens : v->geo.min_tokens;
+    const int max_t = max_tokens > 0 ? (int) max_tokens : v->geo.max_tokens;
     v->last_prep_ms = v->last_tower_ms = -1.0;
     const auto t_prep = std::chrono::steady_clock::now();
     strata_vit::ImageU8 src;
@@ -240,7 +243,7 @@ long tk_vision_encode_raw_dev(tk_vision_t* v, const uint8_t* data, long n,
         return -1;
     }
     strata_vit::PreparedImage prep;
-    if (!prepare_image(src, v->geo, v->geo.min_tokens, v->geo.max_tokens, prep, e)) {
+    if (!prepare_image(src, v->geo, min_t, max_t, prep, e)) {
         v->last_prep_ms = ms_since(t_prep);
         say(err, errlen, "vision: prepare failed: " + e);
         return -1;
@@ -271,6 +274,56 @@ long tk_vision_encode_raw_dev(tk_vision_t* v, const uint8_t* data, long n,
     if (nx) *nx = gx;
     if (ny) *ny = gy;
     return (long) rows_n;
+}
+
+long tk_vision_encode_raw_dev(tk_vision_t* v, const uint8_t* data, long n,
+                              tk_vision_alloc_dev_fn alloc_dev, void* alloc_ctx, long* nfloats,
+                              long* nx, long* ny, char* err, size_t errlen) {
+    return tk_vision_encode_raw_dev_bounded(v, data, n, 0, 0, alloc_dev, alloc_ctx, nfloats, nx, ny, err, errlen);
+}
+
+long tk_vision_encode_pair_dev(tk_vision_t* v, const uint8_t* rgb_a, const uint8_t* rgb_b,
+                               long w, long h, float* dst_dev, long* nx, long* ny,
+                               char* err, size_t errlen) {
+    if (!v || !rgb_a || !rgb_b || !dst_dev || w <= 0 || h <= 0) {
+        say(err, errlen, "vision: bad encode_pair_dev arguments");
+        return -1;
+    }
+    const int align = v->geo.align();
+    if (w % align || h % align) {
+        say(err, errlen, "vision: the video frame is not a multiple of the align grid");
+        return -1;
+    }
+    v->last_prep_ms = v->last_tower_ms = -1.0;
+    const auto t_prep = std::chrono::steady_clock::now();
+    const size_t nbytes = (size_t) w * (size_t) h * 3;
+    strata_vit::ImageU8 src_a, src_b;
+    src_a.w = src_b.w = (int) w;
+    src_a.h = src_b.h = (int) h;
+    src_a.rgb.assign(rgb_a, rgb_a + nbytes);
+    src_b.rgb.assign(rgb_b, rgb_b + nbytes);
+    strata_vit::PreparedImage prep_a, prep_b;
+    std::string e;
+    // Pass (0, 0) bounds so aligned pre-resized frames undergo identity resize + channel normalization.
+    if (!prepare_image(src_a, v->geo, 0, 0, prep_a, e) ||
+        !prepare_image(src_b, v->geo, 0, 0, prep_b, e)) {
+        v->last_prep_ms = ms_since(t_prep);
+        say(err, errlen, "vision: prepare pair failed: " + e);
+        return -1;
+    }
+    v->last_prep_ms = ms_since(t_prep);
+    int gx = 0, gy = 0;
+    const auto t_tower = std::chrono::steady_clock::now();
+    if (!v->gpu.encode_pair_to_dev(prep_a, prep_b, dst_dev, gx, gy, e)) {
+        v->last_tower_ms = ms_since(t_tower);
+        say(err, errlen, "vision: encode pair failed: " + e);
+        return -1;
+    }
+    v->last_tower_ms = ms_since(t_tower);
+    const size_t n = (size_t) gx * (size_t) gy;
+    if (nx) *nx = gx;
+    if (ny) *ny = gy;
+    return (long) n;
 }
 
 void tk_vision_last_phase_ms(const tk_vision_t* v, double* prep_ms, double* tower_ms) {

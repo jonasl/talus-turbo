@@ -64,6 +64,22 @@ long tk_vision_encode_raw_dev(tk_vision_t* v, const uint8_t* data, long n,
                               tk_vision_alloc_dev_fn alloc_dev, void* alloc_ctx, long* nfloats,
                               long* nx, long* ny, char* err, size_t errlen);
 
+// Bounded variant of `tk_vision_encode_raw_dev`: overrides the tower's default `(min_tokens, max_tokens)`
+// for `smart_resize` (0 keeps the tower default). Used by models with custom still-image token budgets
+// (e.g. SenseNova-Decision: min_tokens=64, max_tokens=1600).
+long tk_vision_encode_raw_dev_bounded(tk_vision_t* v, const uint8_t* data, long n,
+                                      long min_tokens, long max_tokens,
+                                      tk_vision_alloc_dev_fn alloc_dev, void* alloc_ctx,
+                                      long* nfloats, long* nx, long* ny, char* err, size_t errlen);
+
+// 2-frame temporal patch variant of `tk_vision_encode_dev` (video): takes two already-resized RGB8 frames
+// (`rgb_a`, `rgb_b`, each `w * h * 3` bytes, `w` and `h` multiples of `align`), computes the temporal
+// conv3d patch embedding `pm_a * w0 + pm_b * w1` when `patch_taps == 2`, and writes the final
+// `(w/align) * (h/align) * out_dim` floats straight into `dst_dev`.
+long tk_vision_encode_pair_dev(tk_vision_t* v, const uint8_t* rgb_a, const uint8_t* rgb_b,
+                               long w, long h, float* dst_dev, long* nx, long* ny,
+                               char* err, size_t errlen);
+
 // The phase split of the last encode on this handle: the picture preparation (the stb decode,
 // the smart_resize / pad / normalise, i.e. everything before the tower's first kernel) and the
 // tower's own matrix products, both in milliseconds, written to the caller's doubles when those

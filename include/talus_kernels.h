@@ -1046,6 +1046,28 @@ tk_status tk_attn_prefill_fa(
     tk_stream stream) TK_NOEXCEPT;
 
 /**
+ * Bidirectional (non-causal) prompt chunk flash attention on WMMA (`strata::prefill::fattn::attend_bidir`).
+ * Every query row in `q[0..n_tok)` attends to ALL `n_kv_valid` keys `0..n_kv_valid - 1` (mask = 0 for
+ * `j < n_kv_valid`, `-inf` for `j >= n_kv_valid`). Padding cells `[n_kv_valid, kv_padded(n_kv_valid))`
+ * are zeroed on `stream` before launch.
+ */
+tk_status tk_attn_prefill_fa_bidir(
+    tk_ctx* ctx,
+    const float* q,
+    const void* k_pool,
+    const void* v_pool,
+    float* out,
+    int32_t n_tok,
+    int32_t n_head,
+    int32_t n_kv,
+    int32_t head_dim,
+    int64_t kv_stride,
+    int64_t n_kv_valid,
+    float scale,
+    void* mask,
+    tk_stream stream) TK_NOEXCEPT;
+
+/**
  * Laguna prompt/decode causal attention (`strata::laguna::prompt_attn`).
  * When `q_pos0_dev != NULL`, replaces host scalar `q_pos0` with `*q_pos0_dev` for graph replay.
  * [CAPTURABLE when `q_pos0_dev != NULL`]
@@ -2171,6 +2193,37 @@ tk_status tk_q36_attn_prep(
     int32_t hd,
     int32_t n_rot,
     const int32_t* pos0,
+    int32_t ctx_len,
+    float base,
+    float eps,
+    void* vt,
+    int32_t vt_ctx,
+    tk_stream stream) TK_NOEXCEPT;
+
+/**
+ * Interleaved M-RoPE variant of `tk_q36_attn_prep` (sections `[11, 11, 10]`, `pair % 3`).
+ * When `mrope_tab != NULL` (`[ctx_len][3]` `(t, h, w)` device array), pair `p` of cell `pos` rotates by
+ * `mrope_tab[pos * 3 + (p % 3)]`; when `NULL`, behaves identically to `tk_q36_attn_prep`.
+ * Either `qg`/`q`/`gate` or `kx`/`vx`/`kc`/`vc` may be NULL to run Q-only or KV-only prep.
+ */
+tk_status tk_q36_attn_prep_mrope(
+    tk_ctx* ctx,
+    int32_t n_tok,
+    const float* qg,
+    const float* kx,
+    const float* vx,
+    const float* qw,
+    const float* kw,
+    float* q,
+    float* gate,
+    void* kc,
+    void* vc,
+    int32_t h,
+    int32_t hkv,
+    int32_t hd,
+    int32_t n_rot,
+    const int32_t* pos0,
+    const int32_t* mrope_tab,
     int32_t ctx_len,
     float base,
     float eps,

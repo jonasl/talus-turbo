@@ -13,8 +13,8 @@
 use talus_core_api::{GpuArch, QuantType, Result};
 
 use crate::backend::{
-    AttnDecodeArgs, AttnPrefillArgs, GdnSeqArgs, GdnStepArgs, KernelBackend, MmvqIdsArgs,
-    PrefillGemmArgs, PrefillMmqArgs,
+    AttnBidirArgs, AttnDecodeArgs, AttnPrefillArgs, GdnSeqArgs, GdnStepArgs, KernelBackend,
+    MmvqIdsArgs, PrefillGemmArgs, PrefillMmqArgs,
 };
 use crate::invalid_arg;
 use crate::quant::{
@@ -899,6 +899,69 @@ impl KernelBackend for CpuMockBackend {
             args.sinks,
             args.q_gate,
         )
+    }
+
+    fn attn_prefill_bidir(&self, args: AttnBidirArgs<'_>) -> Result<()> {
+        if args.n_head == 0
+            || args.n_kv == 0
+            || !args.n_head.is_multiple_of(args.n_kv)
+            || args.head_dim == 0
+            || args.head_dim_v == 0
+            || args.n_kv_valid == 0
+            || args.kv_stride < args.n_kv_valid
+        {
+            return Err(invalid_arg("attn_prefill_bidir: invalid dimensions"));
+        }
+        let gqa = args.n_head / args.n_kv;
+        let elem_bytes = if args.kv_f16 { 2 } else { 4 };
+        let read_val = |buf: &[u8], idx: usize| -> f32 {
+            let off = idx * elem_bytes;
+            if args.kv_f16 {
+                crate::quant::f16_to_f32(u16::from_le_bytes([buf[off], buf[off + 1]]))
+            } else {
+                f32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+            }
+        };
+        let mut scores = vec![0.0f32; args.n_kv_valid];
+        for t in 0..args.n_tok {
+            for h in 0..args.n_head {
+                let kh = h / gqa;
+                let q_off = (t * args.n_head + h) * args.head_dim;
+                let mut max_s = f32::NEG_INFINITY;
+                for (j, score_slot) in scores.iter_mut().enumerate().take(args.n_kv_valid) {
+                    let k_off = (j * args.n_kv + kh) * args.head_dim;
+                    let mut dot = 0.0f32;
+                    for d in 0..args.head_dim {
+                        dot += args.q[q_off + d] * read_val(args.k_pool, k_off + d);
+                    }
+                    let s = dot * args.scale;
+                    *score_slot = s;
+                    if s > max_s {
+                        max_s = s;
+                    }
+                }
+                let mut sum = 0.0f32;
+                for s in &mut scores {
+                    *s = (*s - max_s).exp();
+                    sum += *s;
+                }
+                let inv_sum = if sum > 0.0 { 1.0 / sum } else { 0.0 };
+                let o_off = (t * args.n_head + h) * args.head_dim_v;
+                for d in 0..args.head_dim_v {
+                    let mut acc = 0.0f32;
+                    for (j, &sc) in scores.iter().enumerate().take(args.n_kv_valid) {
+                        let v_off = (j * args.n_kv + kh) * args.head_dim_v;
+                        acc += (sc * inv_sum) * read_val(args.v_pool, v_off + d);
+                    }
+                    if let Some(gate) = args.q_gate {
+                        let g = gate[o_off + d];
+                        acc *= 1.0 / (1.0 + (-g).exp());
+                    }
+                    args.out[o_off + d] = acc;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn gdn_step(&self, args: GdnStepArgs<'_>) -> Result<()> {

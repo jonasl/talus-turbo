@@ -277,6 +277,18 @@ impl QuantType {
     }
 }
 
+/// Attention causality mode for full-attention layers.
+///
+/// Autoregressive LLMs use [`AttentionKind::Causal`]; encoder / decision models such as
+/// SenseNova-Decision-4B use [`AttentionKind::Bidirectional`] on full-attention layers while
+/// retaining causal updates on recurrent (GDN) layers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum AttentionKind {
+    #[default]
+    Causal,
+    Bidirectional,
+}
+
 /// Token-mixer kind for a single transformer block (`strata::core::LayerKind` + GLM/NemoChonk extensions).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LayerKind {

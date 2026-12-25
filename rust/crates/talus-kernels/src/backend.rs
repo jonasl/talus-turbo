@@ -117,6 +117,41 @@ pub struct AttnPrefillArgs<'a> {
     pub q_gate: Option<&'a [f32]>,
 }
 
+/// Arguments for bidirectional (non-causal) GQA attention (`attn_prefill_bidir`).
+///
+/// Every query row in `q[0..n_tok)` attends to ALL `n_kv_valid` keys `0..n_kv_valid`.
+#[derive(Debug)]
+pub struct AttnBidirArgs<'a> {
+    /// Query tensor (`[n_tok, n_head, head_dim]`).
+    pub q: &'a [f32],
+    /// Key buffer (`[n_kv, kv_stride, head_dim]` in FP16 on GPU, or `[kv_stride, n_kv, head_dim]` on CPU).
+    pub k_pool: &'a [u8],
+    /// Value buffer (`[n_kv, kv_stride, head_dim_v]` in FP16 on GPU, or `[kv_stride, n_kv, head_dim_v]` on CPU).
+    pub v_pool: &'a [u8],
+    /// Whether `k_pool` and `v_pool` store `f16` (2 bytes/elem) instead of `f32` (4 bytes/elem) on CPU.
+    pub kv_f16: bool,
+    /// Output tensor (`[n_tok, n_head, head_dim_v]`).
+    pub out: &'a mut [f32],
+    /// Number of query tokens in this chunk (`n_tok`).
+    pub n_tok: usize,
+    /// Number of query attention heads (`n_head`).
+    pub n_head: usize,
+    /// Number of KV attention heads (`n_kv`; `n_head % n_kv == 0`).
+    pub n_kv: usize,
+    /// Query/Key head dimension (`head_dim`).
+    pub head_dim: usize,
+    /// Value/Output head dimension (`head_dim_v`).
+    pub head_dim_v: usize,
+    /// KV buffer stride in tokens (`kv_stride >= n_kv_valid`).
+    pub kv_stride: usize,
+    /// Number of valid keys/values (`0..n_kv_valid`) every query attends to.
+    pub n_kv_valid: usize,
+    /// Softmax scale factor (`1.0 / (head_dim as f32).sqrt()`).
+    pub scale: f32,
+    /// Optional elementwise sigmoid query gate (`[n_tok, n_head, head_dim_v]`).
+    pub q_gate: Option<&'a [f32]>,
+}
+
 /// Arguments for a single-token Gated DeltaNet recurrent step (`gdn_step`).
 #[derive(Debug)]
 pub struct GdnStepArgs<'a> {
@@ -383,6 +418,9 @@ pub trait KernelBackend: Send + Sync {
 
     /// Multi-token prompt causal GQA flash attention with optional sliding window, sinks, and query gate.
     fn attn_prefill(&self, args: AttnPrefillArgs<'_>) -> Result<()>;
+
+    /// Multi-token bidirectional (non-causal) GQA attention (`tk_attn_prefill_fa_bidir`).
+    fn attn_prefill_bidir(&self, args: AttnBidirArgs<'_>) -> Result<()>;
 
     /// Single-token Gated DeltaNet recurrent step updating `state` (`[S, h_v, S]`) in-place.
     fn gdn_step(&self, args: GdnStepArgs<'_>) -> Result<()>;

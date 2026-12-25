@@ -70,6 +70,12 @@ public:
     // e.g. hipHostGetDevicePointer of a hipHostMallocMapped cache entry) instead of D2H into a host vector.
     bool encode_to_dev(const PreparedImage& img, float* dst_dev, int& nx, int& ny, std::string& err);
 
+    // 2-frame temporal patch variant (video): computes `pm(img_a) * patch_w0 + pm(img_b) * patch_w1`
+    // before `k_patch_post` when `patch_taps == 2` (falls back to `img_a` if `patch_taps == 1`),
+    // writing final embeddings straight into `dst_dev`. Both frames must have identical `(w, h)`.
+    bool encode_pair_to_dev(const PreparedImage& img_a, const PreparedImage& img_b, float* dst_dev,
+                            int& nx, int& ny, std::string& err);
+
     // Bytes of device memory held now (weights + work buffers).
     size_t device_bytes() const;
 

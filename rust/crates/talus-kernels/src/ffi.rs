@@ -21,8 +21,8 @@ use talus_kernels_sys::{
 };
 
 use crate::backend::{
-    AttnDecodeArgs, AttnPrefillArgs, GdnSeqArgs, GdnStepArgs, KernelBackend, MmvqIdsArgs,
-    PrefillGemmArgs, PrefillMmqArgs,
+    AttnBidirArgs, AttnDecodeArgs, AttnPrefillArgs, GdnSeqArgs, GdnStepArgs, KernelBackend,
+    MmvqIdsArgs, PrefillGemmArgs, PrefillMmqArgs,
 };
 use crate::quant::{q8_1_bytes, row_bytes};
 use crate::{invalid_arg, io_err};
@@ -1201,6 +1201,34 @@ impl KernelBackend for FfiKernelBackend {
                 args.head_dim as i32,
                 args.kv_stride as i64,
                 args.p0 as i64,
+                args.scale,
+                core::ptr::null_mut(),
+                self.raw_stream(),
+            )
+        };
+        self.check_status(st)
+    }
+
+    fn attn_prefill_bidir(&self, args: AttnBidirArgs<'_>) -> Result<()> {
+        let Some(f) = self.lib.tk_attn_prefill_fa_bidir else {
+            return Err(CoreError::KernelError {
+                code: TK_ERR_UNSUPPORTED,
+                message: "libtalus_kernels lacks tk_attn_prefill_fa_bidir".to_string(),
+            });
+        };
+        let st = unsafe {
+            f(
+                self.ctx,
+                args.q.as_ptr(),
+                args.k_pool.as_ptr().cast::<c_void>(),
+                args.v_pool.as_ptr().cast::<c_void>(),
+                args.out.as_mut_ptr(),
+                args.n_tok as i32,
+                args.n_head as i32,
+                args.n_kv as i32,
+                args.head_dim as i32,
+                args.kv_stride as i64,
+                args.n_kv_valid as i64,
                 args.scale,
                 core::ptr::null_mut(),
                 self.raw_stream(),

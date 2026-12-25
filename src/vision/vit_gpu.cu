@@ -473,7 +473,7 @@ struct VitGpuImpl {
     std::vector<void*> work;        // the work buffers (a prefix of allocs is weights, the rest are these)
     size_t n_weight_allocs = 0;
 
-    float *patch_w = nullptr, *patch_b = nullptr, *pos = nullptr, *post_w = nullptr, *post_b = nullptr, *mm0_b = nullptr, *mm2_b = nullptr;
+    float *patch_w = nullptr, *patch_w0 = nullptr, *patch_w1 = nullptr, *patch_b = nullptr, *pos = nullptr, *post_w = nullptr, *post_b = nullptr, *mm0_b = nullptr, *mm2_b = nullptr;
     DevW mm0, mm2;
     std::vector<DevLayer> layers;
 
@@ -926,14 +926,15 @@ struct VitGpuImpl {
         if (h_pm_fallback.size() < need) h_pm_fallback.resize(need);
         return h_pm_fallback.data();
     }
-    bool encode_impl(const PreparedImage& img, float* dst_dev, std::vector<float>* rows_out, int& nx, int& ny, std::string& err);
+    bool encode_impl(const PreparedImage& img, const PreparedImage* img_b, float* dst_dev, std::vector<float>* rows_out, int& nx, int& ny, std::string& err);
 };
 
-bool VitGpuImpl::encode_impl(const PreparedImage& img, float* dst_dev, std::vector<float>* rows_out, int& nx, int& ny, std::string& err) {
+bool VitGpuImpl::encode_impl(const PreparedImage& img, const PreparedImage* img_b, float* dst_dev, std::vector<float>* rows_out, int& nx, int& ny, std::string& err) {
     VitGpuImpl& m = *this;
     const VitGeometry& g = m.g;
     if (m.layers.empty()) { err = "the tower is not loaded"; return false; }
     if (img.w <= 0 || img.h <= 0 || img.w % g.align() != 0 || img.h % g.align() != 0) { err = "the picture size is not a multiple of patch * merge"; return false; }
+    if (img_b != nullptr && (img_b->w != img.w || img_b->h != img.h)) { err = "video pair frames must have identical dimensions"; return false; }
     if (g.head_dim > 96 || g.head_dim % 4 != 0) { err = "this head size is not handled by the GPU attention kernel"; return false; }
     const int P = g.patch, D = g.width, H = g.heads, HD = g.head_dim, F = g.ffn;
     const int pw = img.w / P, ph = img.h / P, N = pw * ph, nbx = pw / 2;
@@ -959,29 +960,50 @@ bool VitGpuImpl::encode_impl(const PreparedImage& img, float* dst_dev, std::vect
         pmark = now;
     };
     const int K0 = 3 * P * P;
-    {   // the patch matrix [N][K0], channel-major per patch, tokens in 2x2-merge order, built on the host; it lives in the context buffer (free until the first attention)
+    auto upload_patches = [&](const PreparedImage& src_img) -> bool {
         const size_t pm_elems = (size_t) N * K0;
         float* const pm = m.ensure_h_pm(pm_elems);
         const bool pm_pinned = (pm == m.h_pm);
-        const size_t plane = (size_t) img.w * img.h;
+        const size_t plane = (size_t) src_img.w * src_img.h;
         for (int t = 0; t < N; ++t) {
             const int b = t / 4, r = t % 4, py = 2 * (b / nbx) + r / 2, px = 2 * (b % nbx) + r % 2;
             float* a = &pm[(size_t) t * K0];
             for (int c = 0; c < 3; ++c)
                 for (int ky = 0; ky < P; ++ky)
-                    std::memcpy(a + (size_t) c * P * P + (size_t) ky * P, &img.chw[c * plane + (size_t) (py * P + ky) * img.w + (size_t) px * P], (size_t) P * sizeof(float));
+                    std::memcpy(a + (size_t) c * P * P + (size_t) ky * P,
+                                &src_img.chw[c * plane + (size_t) (py * P + ky) * src_img.w + (size_t) px * P],
+                                (size_t) P * sizeof(float));
         }
         if (cudaMemcpyAsync(m.d_ctx, pm, pm_elems * 4, cudaMemcpyHostToDevice, m.stream) != cudaSuccess ||
             (!pm_pinned && cudaStreamSynchronize(m.stream) != cudaSuccess)) {
             err = "GPU copy failed";
             return false;
         }
-    }
+        return true;
+    };
+    if (!upload_patches(img)) return false;
     stage(0);
     // patch embedding (float32 GEMM), then bias + position
-    DevW pw_w;
-    pw_w.p = m.patch_w; pw_w.kind = K_F32; pw_w.rows = D; pw_w.cols = K0;
-    if (!m.gemm(pw_w, m.d_ctx, N, m.d_x, CUDA_R_32F, err)) return false;
+    if (img_b != nullptr && m.patch_w0 != nullptr && m.patch_w1 != nullptr) {
+        DevW pw0;
+        pw0.p = m.patch_w0; pw0.kind = K_F32; pw0.rows = D; pw0.cols = K0;
+        if (!m.gemm(pw0, m.d_ctx, N, m.d_x, CUDA_R_32F, err)) return false;
+        // Ensure first H2D + GEMM finished reading h_pm / d_ctx before overwriting with frame B.
+        if (cudaStreamSynchronize(m.stream) != cudaSuccess) { err = "GPU sync failed"; return false; }
+        if (!upload_patches(*img_b)) return false;
+        const float alpha = 1.0f, beta = 1.0f;
+        const cublasStatus_t s = cublasGemmEx(m.blas, CUBLAS_OP_T, CUBLAS_OP_N, D, N, K0, &alpha, m.patch_w1,
+                                              CUDA_R_32F, K0, m.d_ctx, CUDA_R_32F, K0, &beta, m.d_x,
+                                              CUDA_R_32F, D, VIT_COMPUTE_32F, VIT_GEMM_DEFAULT);
+        if (s != CUBLAS_STATUS_SUCCESS) {
+            err = "the BLAS temporal patch product failed (status " + std::to_string((int) s) + ")";
+            return false;
+        }
+    } else {
+        DevW pw_w;
+        pw_w.p = m.patch_w; pw_w.kind = K_F32; pw_w.rows = D; pw_w.cols = K0;
+        if (!m.gemm(pw_w, m.d_ctx, N, m.d_x, CUDA_R_32F, err)) return false;
+    }
     k_patch_post<<<N, 256, 0, m.stream>>>(m.d_x, m.patch_b, m.pos, g.pos_grid, pw, ph, nbx, D);
     if (!sync_err("patch embedding")) return false;
     stage(1);
@@ -1135,11 +1157,16 @@ bool VitGpuImpl::encode_impl(const PreparedImage& img, float* dst_dev, std::vect
 }
 
 bool VitGpu::encode(const PreparedImage& img, std::vector<float>& rows, int& nx, int& ny, std::string& err) {
-    return impl_->encode_impl(img, nullptr, &rows, nx, ny, err);
+    return impl_->encode_impl(img, nullptr, nullptr, &rows, nx, ny, err);
 }
 
 bool VitGpu::encode_to_dev(const PreparedImage& img, float* dst_dev, int& nx, int& ny, std::string& err) {
-    return impl_->encode_impl(img, dst_dev, nullptr, nx, ny, err);
+    return impl_->encode_impl(img, nullptr, dst_dev, nullptr, nx, ny, err);
+}
+
+bool VitGpu::encode_pair_to_dev(const PreparedImage& img_a, const PreparedImage& img_b, float* dst_dev,
+                                int& nx, int& ny, std::string& err) {
+    return impl_->encode_impl(img_a, &img_b, dst_dev, nullptr, nx, ny, err);
 }
 
 // cudaSetDevice, which makes the context.  On an integrated GPU in a Linux CUDA build a "out of memory" is tried again (vit_gpu.h, vit_gpu_retry_context); anywhere
@@ -1275,6 +1302,12 @@ bool VitGpu::load(const Gguf& gg, const VitGeometry& g, int device, int max_patc
             const GgufTensorInfo* t1 = gg.tensor("v.patch_embd.weight.1");
             w1.resize(w0.size());
             if (!t1 || !gg.read_f32(*t1, w1.data(), err)) { if (err.empty()) err = "the mmproj file lacks v.patch_embd.weight.1"; return false; }
+            if (!m.alloc(m.patch_w0, w0.size(), err, true) || !m.alloc(m.patch_w1, w1.size(), err, true)) return false;
+            if (cudaMemcpy(m.patch_w0, w0.data(), w0.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess ||
+                cudaMemcpy(m.patch_w1, w1.data(), w1.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
+                err = "GPU copy failed";
+                return false;
+            }
             for (size_t i = 0; i < w0.size(); ++i) w0[i] += w1[i];
         }
         if (!m.alloc(m.patch_w, w0.size(), err, true)) return false;

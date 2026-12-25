@@ -22,4 +22,9 @@ size_t mask_bytes(int64_t T, int64_t n_kv);
 void attend(const float* q, const void* k, const void* v, float* out, int T, int H, int HKV, int D,
             int64_t kv_stride, int64_t p0, float scale, void* mask, void* stream);
 
+/// Bidirectional (non-causal) variant: every query row in `q[0..T)` attends to ALL `n_kv_valid` keys `0..n_kv_valid-1`
+/// (mask = 0 for j < n_kv_valid, -inf for j >= n_kv_valid). `mask` is scratch of mask_bytes(T, n_kv_valid).
+void attend_bidir(const float* q, const void* k, const void* v, float* out, int T, int H, int HKV, int D,
+                  int64_t kv_stride, int64_t n_kv_valid, float scale, void* mask, void* stream);
+
 }  // namespace strata::prefill::fattn
