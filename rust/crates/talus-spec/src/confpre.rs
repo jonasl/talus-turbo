@@ -59,6 +59,7 @@ pub fn default_greedy_threshold(model: &str) -> f32 {
     match model.to_ascii_uppercase().as_str() {
         "MIMO" => 0.6,
         "LAGUNA" => 0.45,
+        "INKLING2" => 0.35,
         _ => 0.0,
     }
 }

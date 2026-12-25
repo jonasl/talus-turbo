@@ -162,6 +162,13 @@ int tki_kv_store_seq(const float* k_in, const float* v_in,
                      int pos0, int T, int n_kv, int head_dim, int kv_cap,
                      int is_swa, int kv_fmt, int chunk_shift, void* stream);
 
+/* Device-pos variant of tki_kv_store_seq (reads pos_dev[t] on GPU; 100% HIP-graph capturable). */
+int tki_kv_store_seq_dev(const float* k_in, const float* v_in,
+                         void* k_buf, void* v_buf, void* k_scale, void* v_scale,
+                         const int32_t* page_table,
+                         const int32_t* pos_dev, int T, int n_kv, int head_dim, int kv_cap,
+                         int is_swa, int kv_fmt, int chunk_shift, void* stream);
+
 /* Decode / batched-slots RelPos Sink GQA attention with fused sigmoid(gate_a) output gating.
  * rel_proj_t: [rel_extent, d_rel] float (row-major by distance d=0..rel_extent-1).
  * sinks: [B, n_head] float; gate_a: [B, n_head * head_dim] float; out: [B, n_head * head_dim] float. */
@@ -196,6 +203,17 @@ int tki_attn_prefill_seq(const float* q, const float* r, const float* sinks, con
                          int pos0, int T, int n_head, int n_kv, int head_dim,
                          int d_rel, int rel_extent, int swa_win, int kv_cap,
                          int is_swa, int kv_fmt, int chunk_shift, void* stream);
+
+/* Device-pos variant of tki_attn_prefill_seq (reads pos_dev[t] on GPU; 100% HIP-graph capturable). */
+int tki_attn_prefill_seq_dev(const float* q, const float* r, const float* sinks, const float* gate_a,
+                             const float* rel_proj_t,
+                             const void* k_buf, const void* v_buf,
+                             const void* k_scale, const void* v_scale,
+                             const int32_t* page_table,
+                             float* out,
+                             const int32_t* pos_dev, int T, int n_head, int n_kv, int head_dim,
+                             int d_rel, int rel_extent, int swa_win, int kv_cap,
+                             int is_swa, int kv_fmt, int chunk_shift, void* stream);
 
 /* ---- 6. MoE Routing (Sigmoid + Bias + Top-K + Route Scale) & SITU Activation ---- */
 
@@ -266,6 +284,25 @@ int tki_nvfp4_mmvq_ids(const void* w_exps, size_t expert_bytes,
 /* Dequantize one NVFP4 matrix [n_out, n_in] to FP16 [n_out, n_in] with scalar `scale`. */
 int tki_nvfp4_dequant_f16(const void* w_nvfp4, float scale,
                           void* out_f16, int n_in, int n_out, void* stream);
+
+/* On-GPU MoE routing bucket sort (zero host sync, 100% HIP-graph capturable):
+ * Groups route_ids[n_tok * top_k] + route_w[n_tok * top_k] by expert e in 0..n_experts-1 into:
+ *   exp_offsets[n_experts + 1] (prefix sums),
+ *   exp_tok_idx[n_tok * top_k] (source token index t in 0..n_tok-1),
+ *   exp_weights[n_tok * top_k] (route weight w). */
+int tki_moe_group_tokens(const int32_t* route_ids, const float* route_w,
+                         int32_t* exp_offsets, int32_t* exp_tok_idx, float* exp_weights,
+                         int n_tok, int top_k, int n_experts, void* stream);
+
+/* Single-launch GPU grouped NVFP4 MoE GEMM (reads each active expert row once per 8 tokens!):
+ *   - If gather_x == 1 (gate_up): reads x[exp_tok_idx[pos], :] -> writes y[pos, :]
+ *   - If gather_x == 0 (down):    reads x[pos, :] -> atomicAdds exp_weights[pos] * dot into y[exp_tok_idx[pos], :] */
+int tki_nvfp4_grouped_mm(const void* w_exps, size_t expert_bytes,
+                         const float* expert_scales,
+                         const int32_t* exp_offsets, const int32_t* exp_tok_idx,
+                         const float* exp_weights,
+                         const float* x, float* y,
+                         int n_experts, int n_in, int n_out, int gather_x, void* stream);
 
 /* Small BF16 weight matrix multiply: y[M, N] = x[M, K] @ W_bf16[N, K]^T (for sink_proj, dyn_conv_proj). */
 int tki_bf16_matmul(const float* x, const uint16_t* w_bf16, float* y,

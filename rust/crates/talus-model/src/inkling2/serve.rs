@@ -17,6 +17,7 @@ use talus_sched::{
     write_slot_err_line, write_token_line, DecodeInterleaver, DoneStats, InputQueue, PrefillCand,
     PrefillScheduler,
 };
+use talus_spec::confpre::ConfPrefix;
 use talus_spec::sampling::{sample_from_logits, Mt19937_64, SampCfg};
 use talus_spec::{copy_cfg_from_env, copy_enabled, CopyProposer};
 use talus_state::session_file::{format_restored_line, format_saved_line};
@@ -938,9 +939,11 @@ impl BatchedEngineBackend for Inkling2Backend {
             };
             let used_copy = maybe_copy.is_some() && drafts.len() >= 2;
             if !used_copy && greedy_ok && max_d >= 1 && self.eng.dspark.is_some() {
-                if let Ok(Some((ds_ids, _confs))) = self.eng.draft_dspark(s, anchor, pos0) {
+                if let Ok(Some((ds_ids, confs))) = self.eng.draft_dspark(s, anchor, pos0) {
+                    let k = ds_ids.len().min(max_d);
+                    let keep = ConfPrefix::from_env("INKLING2").keep(&confs, k, false);
                     drafts.clear();
-                    drafts.extend(ds_ids.into_iter().take(max_d));
+                    drafts.extend(ds_ids.into_iter().take(keep));
                 }
             }
             if !drafts.is_empty() {
@@ -1262,7 +1265,7 @@ pub fn run(argv: &[String], parse_ids: fn(&str) -> std::result::Result<Vec<i32>,
             .min(eng.opts.max_ctx.saturating_sub(pos0 + 1))
             .min(MAX_BATCH_SLOTS - 1);
         if eng.dspark.is_some() && max_d >= 1 {
-            let (ds_ids, _) = match eng.draft_dspark(0, anchor, pos0) {
+            let (ds_ids, confs) = match eng.draft_dspark(0, anchor, pos0) {
                 Ok(Some(v)) => v,
                 Ok(None) => (Vec::new(), Vec::new()),
                 Err(e) => {
@@ -1270,7 +1273,9 @@ pub fn run(argv: &[String], parse_ids: fn(&str) -> std::result::Result<Vec<i32>,
                     return 1;
                 }
             };
-            let drafts: Vec<i32> = ds_ids.into_iter().take(max_d).collect();
+            let k = ds_ids.len().min(max_d);
+            let keep = ConfPrefix::from_env("INKLING2").keep(&confs, k, false);
+            let drafts: Vec<i32> = ds_ids.into_iter().take(keep).collect();
             let mut window = Vec::with_capacity(1 + drafts.len());
             window.push(anchor);
             window.extend_from_slice(&drafts);

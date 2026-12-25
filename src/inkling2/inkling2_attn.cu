@@ -115,6 +115,7 @@ __global__ void __launch_bounds__(32) k_kv_store_seq(
     void* __restrict__ k_scale,
     void* __restrict__ v_scale,
     const int32_t* __restrict__ page_table,
+    const int32_t* __restrict__ pos_dev,
     int pos0, int T, int n_kv, int head_dim, int kv_cap,
     int is_swa, int kv_fmt, int chunk_shift) {
     const int kh = blockIdx.x;
@@ -122,7 +123,7 @@ __global__ void __launch_bounds__(32) k_kv_store_seq(
     if (kh >= n_kv || t >= T) return;
     const int lane = threadIdx.x;
 
-    const int pos = pos0 + t;
+    const int pos = pos_dev ? pos_dev[t] : (pos0 + t);
     const size_t row = phys_row_of(pos, kv_cap, is_swa, page_table, chunk_shift);
     const int fmt = is_swa ? TKI_KV_F16 : kv_fmt;
 
@@ -441,6 +442,7 @@ __global__ void __launch_bounds__(32) k_attn_prefill_seq(
     const void* __restrict__ v_scale,
     const int32_t* __restrict__ page_table,
     float* __restrict__ out,
+    const int32_t* __restrict__ pos_dev,
     int pos0, int T, int n_head, int n_kv, int head_dim,
     int d_rel, int rel_extent, int swa_win, int kv_cap,
     int is_swa, int kv_fmt, int chunk_shift) {
@@ -449,6 +451,7 @@ __global__ void __launch_bounds__(32) k_attn_prefill_seq(
     if (h >= n_head || t >= T) return;
     const int lane = threadIdx.x;
     const int kvh = h / (n_head / n_kv);
+    const int pos = pos_dev ? pos_dev[t] : (pos0 + t);
 
     attn_head_wave32(
         q + (static_cast<size_t>(t) * n_head + h) * head_dim,
@@ -458,7 +461,7 @@ __global__ void __launch_bounds__(32) k_attn_prefill_seq(
         rel_proj_t,
         k_buf, v_buf, k_scale, v_scale, page_table,
         out + (static_cast<size_t>(t) * n_head + h) * head_dim,
-        pos0 + t, kvh, n_kv, head_dim, d_rel, rel_extent, swa_win, kv_cap,
+        pos, kvh, n_kv, head_dim, d_rel, rel_extent, swa_win, kv_cap,
         is_swa, kv_fmt, chunk_shift, lane);
 }
 
@@ -488,7 +491,21 @@ int tki_kv_store_seq(const float* k_in, const float* v_in,
     dim3 grid(static_cast<unsigned>(n_kv), static_cast<unsigned>(T));
     hipLaunchKernelGGL(k_kv_store_seq, grid, dim3(32), 0, s,
                        k_in, v_in, k_buf, v_buf, k_scale, v_scale, page_table,
-                       pos0, T, n_kv, head_dim, kv_cap, is_swa, kv_fmt, chunk_shift);
+                       nullptr, pos0, T, n_kv, head_dim, kv_cap, is_swa, kv_fmt, chunk_shift);
+    return static_cast<int>(hipGetLastError());
+}
+
+int tki_kv_store_seq_dev(const float* k_in, const float* v_in,
+                         void* k_buf, void* v_buf, void* k_scale, void* v_scale,
+                         const int32_t* page_table,
+                         const int32_t* pos_dev, int T, int n_kv, int head_dim, int kv_cap,
+                         int is_swa, int kv_fmt, int chunk_shift, void* stream) {
+    if (T <= 0) return 0;
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    dim3 grid(static_cast<unsigned>(n_kv), static_cast<unsigned>(T));
+    hipLaunchKernelGGL(k_kv_store_seq, grid, dim3(32), 0, s,
+                       k_in, v_in, k_buf, v_buf, k_scale, v_scale, page_table,
+                       pos_dev, 0, T, n_kv, head_dim, kv_cap, is_swa, kv_fmt, chunk_shift);
     return static_cast<int>(hipGetLastError());
 }
 
@@ -550,7 +567,27 @@ int tki_attn_prefill_seq(const float* q, const float* r, const float* sinks, con
     hipLaunchKernelGGL(k_attn_prefill_seq, grid, dim3(32), 0, s,
                        q, r, sinks, gate_a, rel_proj_t,
                        k_buf, v_buf, k_scale, v_scale, page_table, out,
-                       pos0, T, n_head, n_kv, head_dim, d_rel, rel_extent, swa_win, kv_cap,
+                       nullptr, pos0, T, n_head, n_kv, head_dim, d_rel, rel_extent, swa_win, kv_cap,
+                       is_swa, kv_fmt, chunk_shift);
+    return static_cast<int>(hipGetLastError());
+}
+
+int tki_attn_prefill_seq_dev(const float* q, const float* r, const float* sinks, const float* gate_a,
+                             const float* rel_proj_t,
+                             const void* k_buf, const void* v_buf,
+                             const void* k_scale, const void* v_scale,
+                             const int32_t* page_table,
+                             float* out,
+                             const int32_t* pos_dev, int T, int n_head, int n_kv, int head_dim,
+                             int d_rel, int rel_extent, int swa_win, int kv_cap,
+                             int is_swa, int kv_fmt, int chunk_shift, void* stream) {
+    if (T <= 0) return 0;
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    dim3 grid(static_cast<unsigned>(n_head), static_cast<unsigned>(T));
+    hipLaunchKernelGGL(k_attn_prefill_seq, grid, dim3(32), 0, s,
+                       q, r, sinks, gate_a, rel_proj_t,
+                       k_buf, v_buf, k_scale, v_scale, page_table, out,
+                       pos_dev, 0, T, n_head, n_kv, head_dim, d_rel, rel_extent, swa_win, kv_cap,
                        is_swa, kv_fmt, chunk_shift);
     return static_cast<int>(hipGetLastError());
 }

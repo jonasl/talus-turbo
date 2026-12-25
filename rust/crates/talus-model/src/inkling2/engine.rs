@@ -420,13 +420,13 @@ struct Inkling2Scratch {
     sc_a_ptrs_all: DevBuf,  // [n_visits * MAX_BATCH_SLOTS] *mut f32
     sc_m_ptrs_all: DevBuf,  // [n_visits * MAX_BATCH_SLOTS] *mut f32
     // FP16 WMMA prefill scratch (Q8_0 trunk + grouped NVFP4 MoE)
-    pf_w_f16: DevBuf,      // [max(3072*2304, 2304*2304)] f16 (~14 MiB)
-    pf_x_f16: DevBuf,      // [max_T * 3072] f16
-    pf_moe_x: DevBuf,      // [max_T * D] f32 gathered expert inputs
-    pf_moe_idx: DevBuf,    // [max_T * top_k] i32 packed token indices for all active experts
-    pf_moe_w: DevBuf,      // [max_T * top_k] f32 packed route weights for all active experts
-    attn_split_sc: DevBuf, // [MAX_BATCH_SLOTS * n_head * 16 * (head_dim + 2)] f32 split-KV scratch
-    taps: [DevBuf; 4],     // [4] of [max_T * D] f32 for DSpark taps [5, 23, 41, 48]
+    pf_w_f16: DevBuf,       // [max(3072*2304, 2304*2304)] f16 (~14 MiB)
+    pf_x_f16: DevBuf,       // [max_T * 3072] f16
+    pf_moe_idx: DevBuf,     // [max_T * top_k] i32 packed token indices for all active experts
+    pf_moe_w: DevBuf,       // [max_T * top_k] f32 packed route weights for all active experts
+    pf_moe_offsets: DevBuf, // [n_experts + 1] i32 GPU bucket prefix sums for grouped NVFP4 MoE
+    attn_split_sc: DevBuf,  // [MAX_BATCH_SLOTS * n_head * 16 * (head_dim + 2)] f32 split-KV scratch
+    taps: [DevBuf; 4],      // [4] of [max_T * D] f32 for DSpark taps [5, 23, 41, 48]
     // Per-step ShortConv-4 history trace for zero-recompute speculative verify rollback
     sc_k_trace: DevBuf, // [n_visits * MAX_BATCH_SLOTS * 3 * kv_dim] f32
     sc_v_trace: DevBuf, // [n_visits * MAX_BATCH_SLOTS * 3 * kv_dim] f32
@@ -503,9 +503,9 @@ impl Inkling2Scratch {
             sc_m_ptrs_all: mk(meta.n_visits * MAX_BATCH_SLOTS * std::mem::size_of::<*mut f32>())?,
             pf_w_f16: mk(q_dim.max(2 * meta.inter) * d.max(q_dim) * 2)?,
             pf_x_f16: mk(max_t * q_dim.max(d) * 2)?,
-            pf_moe_x: mk(max_t * d * 4)?,
             pf_moe_idx: mk(max_t * meta.top_k * 4)?,
             pf_moe_w: mk(max_t * meta.top_k * 4)?,
+            pf_moe_offsets: mk((meta.n_experts + 1) * 4)?,
             attn_split_sc: mk(MAX_BATCH_SLOTS * meta.n_head * 16 * (meta.head_dim + 2) * 4)?,
             taps: [
                 mk(max_t * d * 4)?,
@@ -530,6 +530,7 @@ pub struct Inkling2Engine {
     pub stream: hipStream_t,
     blas_handle: *mut c_void,
     decode_graphs: HashMap<usize, hipGraphExec_t>,
+    verify_graphs: HashMap<(usize, usize), hipGraphExec_t>,
     use_graphs: bool,
     pub sessions: Vec<Inkling2Session>,
     pub pool_ctrl: SessionPoolController,
@@ -627,6 +628,7 @@ impl Inkling2Engine {
             stream,
             blas_handle,
             decode_graphs: HashMap::new(),
+            verify_graphs: HashMap::new(),
             use_graphs,
             sessions,
             pool_ctrl,
@@ -638,6 +640,13 @@ impl Inkling2Engine {
 
     pub fn drop_graphs(&mut self) {
         for (_, exec) in self.decode_graphs.drain() {
+            if !exec.is_null() {
+                unsafe {
+                    let _ = hipGraphExecDestroy(exec);
+                }
+            }
+        }
+        for (_, exec) in self.verify_graphs.drain() {
             if !exec.is_null() {
                 unsafe {
                     let _ = hipGraphExecDestroy(exec);
@@ -700,6 +709,9 @@ impl Inkling2Engine {
                 evicted.push(idx);
             }
         }
+        if !evicted.is_empty() {
+            self.drop_graphs();
+        }
         (evicted, freed)
     }
 
@@ -720,6 +732,9 @@ impl Inkling2Engine {
                 s.release();
                 evicted.push(i);
             }
+        }
+        if !evicted.is_empty() {
+            self.drop_graphs();
         }
         evicted
     }
@@ -1172,8 +1187,12 @@ impl Inkling2Engine {
                 self.opts.max_ctx
             )));
         }
+        let old_cap = self.sessions[slot].global_cap;
         self.sessions[slot].alloc_base(&meta, end_pos, self.opts.kv_format)?;
         self.sessions[slot].ensure_global_cap(&meta, end_pos, self.opts.kv_format, self.stream)?;
+        if self.sessions[slot].global_cap != old_cap {
+            self.drop_graphs();
+        }
         self.sessions[slot].last_used = Instant::now();
 
         let pos_host: Vec<i32> = (0..t_len).map(|i| (pos0 + i) as i32).collect();
@@ -1381,6 +1400,7 @@ impl Inkling2Engine {
         }
         let meta = self.weights.meta.clone();
         let mut pos_host = Vec::with_capacity(b_len);
+        let mut grew = false;
         for &s in slot_ids {
             let pos = self.sessions[s].n_seen;
             if pos + 1 > self.opts.max_ctx {
@@ -1390,10 +1410,17 @@ impl Inkling2Engine {
                     self.opts.max_ctx
                 )));
             }
+            let old_cap = self.sessions[s].global_cap;
             self.sessions[s].alloc_base(&meta, pos + 1, self.opts.kv_format)?;
             self.sessions[s].ensure_global_cap(&meta, pos + 1, self.opts.kv_format, self.stream)?;
+            if self.sessions[s].global_cap != old_cap {
+                grew = true;
+            }
             self.sessions[s].last_used = Instant::now();
             pos_host.push(pos as i32);
+        }
+        if grew {
+            self.drop_graphs();
         }
 
         unsafe {
@@ -1727,8 +1754,12 @@ impl Inkling2Engine {
                 self.opts.max_ctx
             )));
         }
+        let old_cap = self.sessions[slot].global_cap;
         self.sessions[slot].alloc_base(&meta, end_pos, self.opts.kv_format)?;
         self.sessions[slot].ensure_global_cap(&meta, end_pos, self.opts.kv_format, self.stream)?;
+        if self.sessions[slot].global_cap != old_cap {
+            self.drop_graphs();
+        }
         self.sessions[slot].last_used = Instant::now();
 
         let pos_host: Vec<i32> = (0..m).map(|i| (pos0 + i) as i32).collect();
@@ -1754,8 +1785,68 @@ impl Inkling2Engine {
                 "h2d verify pos_dev",
             )?;
         }
-        let mut no_cb: Option<&mut dyn FnMut(usize)> = None;
-        self.run_48_visits(&[slot], Some((slot, pos0)), m, true, true, &mut no_cb)?;
+        if self.use_graphs {
+            let key = (slot, m);
+            if let Some(&exec) = self.verify_graphs.get(&key) {
+                unsafe {
+                    hip_ok(hipGraphLaunch(exec, self.stream), "hipGraphLaunch verify")?;
+                }
+            } else {
+                let mut graph: hipGraph_t = std::ptr::null_mut();
+                let mut exec: hipGraphExec_t = std::ptr::null_mut();
+                unsafe {
+                    hip_ok(
+                        hipStreamBeginCapture(
+                            self.stream,
+                            hipStreamCaptureMode::hipStreamCaptureModeThreadLocal,
+                        ),
+                        "hipStreamBeginCapture verify",
+                    )?;
+                }
+                let mut no_cb: Option<&mut dyn FnMut(usize)> = None;
+                let cap_res =
+                    self.run_48_visits(&[slot], Some((slot, pos0)), m, true, true, &mut no_cb);
+                unsafe {
+                    let end_rc = hipStreamEndCapture(self.stream, &mut graph);
+                    if cap_res.is_err() || !end_rc.is_success() || graph.is_null() {
+                        if !graph.is_null() {
+                            let _ = hipGraphDestroy(graph);
+                        }
+                        self.use_graphs = false;
+                        self.run_48_visits(&[slot], Some((slot, pos0)), m, true, true, &mut no_cb)?;
+                    } else {
+                        let inst_rc = hipGraphInstantiate(
+                            &mut exec,
+                            graph,
+                            std::ptr::null_mut(),
+                            std::ptr::null_mut(),
+                            0,
+                        );
+                        let _ = hipGraphDestroy(graph);
+                        if !inst_rc.is_success() || exec.is_null() {
+                            self.use_graphs = false;
+                            self.run_48_visits(
+                                &[slot],
+                                Some((slot, pos0)),
+                                m,
+                                true,
+                                true,
+                                &mut no_cb,
+                            )?;
+                        } else {
+                            self.verify_graphs.insert(key, exec);
+                            hip_ok(
+                                hipGraphLaunch(exec, self.stream),
+                                "hipGraphLaunch verify (first)",
+                            )?;
+                        }
+                    }
+                }
+            }
+        } else {
+            let mut no_cb: Option<&mut dyn FnMut(usize)> = None;
+            self.run_48_visits(&[slot], Some((slot, pos0)), m, true, true, &mut no_cb)?;
+        }
 
         self.sessions[slot].n_seen = end_pos;
         self.sessions[slot].seen_tokens.extend_from_slice(tokens);
@@ -2353,7 +2444,7 @@ impl Inkling2Engine {
 
             // KV store + RelPos Sink GQA Attention + sigmoid(gate_a)
             let kv_fmt = eng.opts.kv_format;
-            if let Some((pslot, pos0)) = prefill_seq {
+            if let Some((pslot, _pos0)) = prefill_seq {
                 let sess = &eng.sessions[pslot];
                 let (k_buf, v_buf, k_sc, v_sc, kv_cap) = if is_swa {
                     (
@@ -2382,7 +2473,7 @@ impl Inkling2Engine {
                 };
                 unsafe {
                     check_tki(
-                        (eng.tki.tki_kv_store_seq)(
+                        (eng.tki.tki_kv_store_seq_dev)(
                             eng.sc.k_conv.as_ptr() as *const f32,
                             eng.sc.v_conv.as_ptr() as *const f32,
                             k_buf,
@@ -2390,7 +2481,7 @@ impl Inkling2Engine {
                             k_sc,
                             v_sc,
                             std::ptr::null(),
-                            pos0 as i32,
+                            eng.sc.pos_dev.as_ptr() as *const i32,
                             n_tok as i32,
                             meta.n_kv as i32,
                             meta.head_dim as i32,
@@ -2400,10 +2491,10 @@ impl Inkling2Engine {
                             0,
                             s as *mut c_void,
                         ),
-                        "kv_store_seq",
+                        "kv_store_seq_dev",
                     )?;
                     check_tki(
-                        (eng.tki.tki_attn_prefill_seq)(
+                        (eng.tki.tki_attn_prefill_seq_dev)(
                             eng.sc.q.as_ptr() as *const f32,
                             eng.sc.r_raw.as_ptr() as *const f32,
                             eng.sc.sinks.as_ptr() as *const f32,
@@ -2415,7 +2506,7 @@ impl Inkling2Engine {
                             v_sc,
                             std::ptr::null(),
                             eng.sc.attn_out.as_mut_ptr() as *mut f32,
-                            pos0 as i32,
+                            eng.sc.pos_dev.as_ptr() as *const i32,
                             n_tok as i32,
                             meta.n_head as i32,
                             meta.n_kv as i32,
@@ -2429,7 +2520,7 @@ impl Inkling2Engine {
                             0,
                             s as *mut c_void,
                         ),
-                        "attn_prefill_seq",
+                        "attn_prefill_seq_dev",
                     )?;
                 }
             } else {
@@ -2778,170 +2869,87 @@ impl Inkling2Engine {
                 )?;
             }
 
-            // MoE Experts: grouped FP16 WMMA for prefill (n_tok >= 16, NVFP4) or indirect MMVQ for decode/verify
+            // MoE Experts: 100% on-GPU grouped NVFP4 kernel (zero host sync, HIP-graph safe!)
+            // for all multi-token NVFP4 prefill/verify (n_tok >= 2), or indirect MMVQ for solo decode / Coda.
             let n_ids = n_tok * meta.top_k;
-            let use_grouped_pf =
-                prefill_seq.is_some() && n_tok >= 16 && layer.exp_gu.qtype == QuantType::NVFP4;
+            let use_grouped_nvfp4 = n_tok >= 2 && layer.exp_gu.qtype == QuantType::NVFP4;
 
-            if use_grouped_pf {
-                // D2H routing table (tiny: n_tok * 8 * 4 bytes = 16 KB at T=512), group by expert
-                let mut h_ids = vec![0i32; n_ids];
-                let mut h_w = vec![0.0f32; n_ids];
+            if use_grouped_nvfp4 {
+                let gu_scale_ptr = layer
+                    .exp_gu_scale
+                    .as_ref()
+                    .map_or(std::ptr::null(), |b| b.as_ptr() as *const f32);
+                let dn_scale_ptr = layer
+                    .exp_dn_scale
+                    .as_ref()
+                    .map_or(std::ptr::null(), |b| b.as_ptr() as *const f32);
                 unsafe {
-                    hip_ok(
-                        hipMemcpyAsync(
-                            h_ids.as_mut_ptr() as *mut c_void,
-                            eng.sc.route_ids.as_ptr(),
-                            n_ids * 4,
-                            hipMemcpyDeviceToHost,
-                            s,
+                    check_tki(
+                        (eng.tki.tki_moe_group_tokens)(
+                            eng.sc.route_ids.as_ptr() as *const i32,
+                            eng.sc.route_w.as_ptr() as *const f32,
+                            eng.sc.pf_moe_offsets.as_mut_ptr() as *mut i32,
+                            eng.sc.pf_moe_idx.as_mut_ptr() as *mut i32,
+                            eng.sc.pf_moe_w.as_mut_ptr() as *mut f32,
+                            n_tok as i32,
+                            meta.top_k as i32,
+                            meta.n_experts as i32,
+                            s as *mut c_void,
                         ),
-                        "d2h route_ids",
+                        "moe_group_tokens",
                     )?;
-                    hip_ok(
-                        hipMemcpyAsync(
-                            h_w.as_mut_ptr() as *mut c_void,
-                            eng.sc.route_w.as_ptr(),
-                            n_ids * 4,
-                            hipMemcpyDeviceToHost,
-                            s,
+                    check_tki(
+                        (eng.tki.tki_nvfp4_grouped_mm)(
+                            layer.exp_gu.buf.as_ptr(),
+                            layer.exp_gu.expert_bytes,
+                            gu_scale_ptr,
+                            eng.sc.pf_moe_offsets.as_ptr() as *const i32,
+                            eng.sc.pf_moe_idx.as_ptr() as *const i32,
+                            std::ptr::null(),
+                            eng.sc.mlp_in.as_ptr() as *const f32,
+                            eng.sc.moe_gu.as_mut_ptr() as *mut f32,
+                            meta.n_experts as i32,
+                            d as i32,
+                            (2 * meta.inter) as i32,
+                            1,
+                            s as *mut c_void,
                         ),
-                        "d2h route_w",
+                        "nvfp4_grouped_mm gu",
+                    )?;
+                    check_tki(
+                        (eng.tki.tki_situ_concat)(
+                            eng.sc.moe_gu.as_ptr() as *const f32,
+                            eng.sc.moe_act.as_mut_ptr() as *mut f32,
+                            n_ids as i32,
+                            meta.inter as i32,
+                            meta.situ_beta,
+                            meta.situ_lb,
+                            s as *mut c_void,
+                        ),
+                        "situ_concat grouped",
                     )?;
                     hip_ok(
                         hipMemsetAsync(eng.sc.moe_out.as_mut_ptr(), 0, bytes_td, s),
-                        "zero moe_out",
+                        "zero moe_out grouped",
                     )?;
-                    hip_ok(hipStreamSynchronize(s), "sync route table")?;
-                }
-                let mut groups: Vec<Vec<(i32, f32)>> = vec![Vec::new(); meta.n_experts];
-                for t in 0..n_tok {
-                    for k in 0..meta.top_k {
-                        let e = h_ids[t * meta.top_k + k] as usize;
-                        if e < meta.n_experts {
-                            groups[e].push((t as i32, h_w[t * meta.top_k + k]));
-                        }
-                    }
-                }
-                // Pack all active experts' indices & weights into ONE H2D copy per visit!
-                let mut flat_idx = Vec::with_capacity(n_ids);
-                let mut flat_w = Vec::with_capacity(n_ids);
-                let mut active_ranges: Vec<(usize, usize, usize)> = Vec::new();
-                for (eid, pairs) in groups.iter().enumerate() {
-                    if pairs.is_empty() {
-                        continue;
-                    }
-                    let start = flat_idx.len();
-                    for &(t, w) in pairs {
-                        flat_idx.push(t);
-                        flat_w.push(w);
-                    }
-                    active_ranges.push((eid, start, pairs.len()));
-                }
-                if !flat_idx.is_empty() {
-                    unsafe {
-                        hip_ok(
-                            hipMemcpyAsync(
-                                eng.sc.pf_moe_idx.as_mut_ptr(),
-                                flat_idx.as_ptr() as *const c_void,
-                                flat_idx.len() * 4,
-                                hipMemcpyHostToDevice,
-                                s,
-                            ),
-                            "h2d pf_moe_idx all",
-                        )?;
-                        hip_ok(
-                            hipMemcpyAsync(
-                                eng.sc.pf_moe_w.as_mut_ptr(),
-                                flat_w.as_ptr() as *const c_void,
-                                flat_w.len() * 4,
-                                hipMemcpyHostToDevice,
-                                s,
-                            ),
-                            "h2d pf_moe_w all",
-                        )?;
-                    }
-                }
-                for (eid, start, m) in active_ranges {
-                    let gu_sc = layer.exp_gu_scale_host[eid];
-                    let dn_sc = layer.exp_dn_scale_host[eid];
-                    unsafe {
-                        let w_gu_e = (layer.exp_gu.buf.as_ptr() as *const u8)
-                            .add(eid * layer.exp_gu.expert_bytes)
-                            as *const c_void;
-                        let w_dn_e = (layer.exp_dn.buf.as_ptr() as *const u8)
-                            .add(eid * layer.exp_dn.expert_bytes)
-                            as *const c_void;
-                        let idx_ptr = (eng.sc.pf_moe_idx.as_ptr() as *const i32).add(start);
-                        let w_ptr = (eng.sc.pf_moe_w.as_ptr() as *const f32).add(start);
-                        check_tki(
-                            (eng.tki.tki_gather_f32)(
-                                eng.sc.mlp_in.as_ptr() as *const f32,
-                                idx_ptr,
-                                eng.sc.pf_moe_x.as_mut_ptr() as *mut f32,
-                                m as i32,
-                                d as i32,
-                                s as *mut c_void,
-                            ),
-                            "gather moe x",
-                        )?;
-                        check_tki(
-                            (eng.tki.tki_nvfp4_gemm_f16)(
-                                eng.blas_handle,
-                                w_gu_e,
-                                gu_sc,
-                                eng.sc.pf_moe_x.as_ptr() as *const f32,
-                                eng.sc.moe_gu.as_mut_ptr() as *mut f32,
-                                eng.sc.pf_w_f16.as_mut_ptr(),
-                                eng.sc.pf_x_f16.as_mut_ptr(),
-                                m as i32,
-                                d as i32,
-                                (2 * meta.inter) as i32,
-                                s as *mut c_void,
-                            ),
-                            "nvfp4_gemm_f16 gu",
-                        )?;
-                        check_tki(
-                            (eng.tki.tki_situ_concat)(
-                                eng.sc.moe_gu.as_ptr() as *const f32,
-                                eng.sc.moe_act.as_mut_ptr() as *mut f32,
-                                m as i32,
-                                meta.inter as i32,
-                                meta.situ_beta,
-                                meta.situ_lb,
-                                s as *mut c_void,
-                            ),
-                            "situ_concat pf",
-                        )?;
-                        check_tki(
-                            (eng.tki.tki_nvfp4_gemm_f16)(
-                                eng.blas_handle,
-                                w_dn_e,
-                                dn_sc,
-                                eng.sc.moe_act.as_ptr() as *const f32,
-                                eng.sc.moe_dn.as_mut_ptr() as *mut f32,
-                                eng.sc.pf_w_f16.as_mut_ptr(),
-                                eng.sc.pf_x_f16.as_mut_ptr(),
-                                m as i32,
-                                meta.inter as i32,
-                                d as i32,
-                                s as *mut c_void,
-                            ),
-                            "nvfp4_gemm_f16 dn",
-                        )?;
-                        check_tki(
-                            (eng.tki.tki_scatter_add_f32)(
-                                eng.sc.moe_dn.as_ptr() as *const f32,
-                                idx_ptr,
-                                w_ptr,
-                                eng.sc.moe_out.as_mut_ptr() as *mut f32,
-                                m as i32,
-                                d as i32,
-                                s as *mut c_void,
-                            ),
-                            "scatter_add moe",
-                        )?;
-                    }
+                    check_tki(
+                        (eng.tki.tki_nvfp4_grouped_mm)(
+                            layer.exp_dn.buf.as_ptr(),
+                            layer.exp_dn.expert_bytes,
+                            dn_scale_ptr,
+                            eng.sc.pf_moe_offsets.as_ptr() as *const i32,
+                            eng.sc.pf_moe_idx.as_ptr() as *const i32,
+                            eng.sc.pf_moe_w.as_ptr() as *const f32,
+                            eng.sc.moe_act.as_ptr() as *const f32,
+                            eng.sc.moe_out.as_mut_ptr() as *mut f32,
+                            meta.n_experts as i32,
+                            meta.inter as i32,
+                            d as i32,
+                            0,
+                            s as *mut c_void,
+                        ),
+                        "nvfp4_grouped_mm dn",
+                    )?;
                 }
             } else {
                 let gu_scale_ptr = layer
