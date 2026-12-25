@@ -65,7 +65,7 @@ __device__ __forceinline__ size_t phys_row_of(
     return static_cast<size_t>(logical_pos);
 }
 
-// Store one [head_dim] vector (per head kh, 32 lanes, head_dim == 128 -> 4 elems/lane) into F16 or Int8 (g64)
+// Store one [head_dim] vector (per head kh, 32 lanes, head_dim == 128 -> 4 elems/lane) into F16, Int8 (g64), or Q4 (g64)
 __device__ __forceinline__ void store_vec_head(
     const float* __restrict__ src,
     void* __restrict__ dst_buf,
@@ -86,6 +86,27 @@ __device__ __forceinline__ void store_vec_head(
         out_q[1] = static_cast<int8_t>(rintf(fmaxf(-127.0f, fminf(127.0f, v1 * inv))));
         out_q[2] = static_cast<int8_t>(rintf(fmaxf(-127.0f, fminf(127.0f, v2 * inv))));
         out_q[3] = static_cast<int8_t>(rintf(fmaxf(-127.0f, fminf(127.0f, v3 * inv))));
+        if ((lane & 15) == 0) {
+            const int n_grp = head_dim >> 6;
+            const size_t sidx = (row * static_cast<size_t>(n_kv) + static_cast<size_t>(kh)) * static_cast<size_t>(n_grp) + grp;
+            static_cast<__half*>(dst_scale)[sidx] = __float2half(sc);
+        }
+    } else if (kv_fmt == TKI_KV_Q4 && dst_scale != nullptr) {
+        // 64-element symmetric 4-bit quantization (q in [-7..7], stored offset +8 as 2 nibbles/byte -> head_dim/2 bytes!)
+        const int grp = lane >> 4;
+        const int d0 = lane * 4;
+        float v0 = src[d0 + 0], v1 = src[d0 + 1], v2 = src[d0 + 2], v3 = src[d0 + 3];
+        float amax = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
+        amax = wave16_max(amax);
+        const float sc = (amax > 0.0f) ? (amax * (1.0f / 7.0f)) : 0.0f;
+        const float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+        const uint8_t q0 = static_cast<uint8_t>(static_cast<int>(rintf(fmaxf(-7.0f, fminf(7.0f, v0 * inv)))) + 8);
+        const uint8_t q1 = static_cast<uint8_t>(static_cast<int>(rintf(fmaxf(-7.0f, fminf(7.0f, v1 * inv)))) + 8);
+        const uint8_t q2 = static_cast<uint8_t>(static_cast<int>(rintf(fmaxf(-7.0f, fminf(7.0f, v2 * inv)))) + 8);
+        const uint8_t q3 = static_cast<uint8_t>(static_cast<int>(rintf(fmaxf(-7.0f, fminf(7.0f, v3 * inv)))) + 8);
+        uint8_t* out_q = static_cast<uint8_t*>(dst_buf) + (base >> 1) + (d0 >> 1);
+        out_q[0] = static_cast<uint8_t>((q0 & 0x0Fu) | (q1 << 4));
+        out_q[1] = static_cast<uint8_t>((q2 & 0x0Fu) | (q3 << 4));
         if ((lane & 15) == 0) {
             const int n_grp = head_dim >> 6;
             const size_t sidx = (row * static_cast<size_t>(n_kv) + static_cast<size_t>(kh)) * static_cast<size_t>(n_grp) + grp;
@@ -145,6 +166,104 @@ __global__ void __launch_bounds__(32) k_kv_store_seq(
     store_vec_head(vs, v_buf, v_scale, row, kh, n_kv, head_dim, fmt, lane);
 }
 
+// Load 4 K and 4 V elements for (row, kvh, d0 = lane*4) into floats (supports F16, INT8 g64, Q4 g64).
+__device__ __forceinline__ void load_kv4_f32(
+    const void* __restrict__ k_buf, const void* __restrict__ v_buf,
+    const void* __restrict__ k_scale, const void* __restrict__ v_scale,
+    size_t row, int kvh, int n_kv, int head_dim, int fmt, int lane,
+    float& k0, float& k1, float& k2, float& k3,
+    float& v0, float& v1, float& v2, float& v3) {
+    const int d0 = lane * 4;
+    const int n_grp = head_dim >> 6;
+    const int grp = lane >> 4;
+    const size_t base = (row * static_cast<size_t>(n_kv) + static_cast<size_t>(kvh)) * static_cast<size_t>(head_dim);
+    if (fmt == TKI_KV_INT8 && k_scale != nullptr && v_scale != nullptr) {
+        const size_t sidx = (row * static_cast<size_t>(n_kv) + static_cast<size_t>(kvh)) * static_cast<size_t>(n_grp) + grp;
+        const float ksc = __half2float(static_cast<const __half*>(k_scale)[sidx]);
+        const float vsc = __half2float(static_cast<const __half*>(v_scale)[sidx]);
+        const char4 kq = *reinterpret_cast<const char4*>(static_cast<const int8_t*>(k_buf) + base + d0);
+        const char4 vq = *reinterpret_cast<const char4*>(static_cast<const int8_t*>(v_buf) + base + d0);
+        k0 = static_cast<float>(kq.x) * ksc; k1 = static_cast<float>(kq.y) * ksc;
+        k2 = static_cast<float>(kq.z) * ksc; k3 = static_cast<float>(kq.w) * ksc;
+        v0 = static_cast<float>(vq.x) * vsc; v1 = static_cast<float>(vq.y) * vsc;
+        v2 = static_cast<float>(vq.z) * vsc; v3 = static_cast<float>(vq.w) * vsc;
+    } else if (fmt == TKI_KV_Q4 && k_scale != nullptr && v_scale != nullptr) {
+        const size_t sidx = (row * static_cast<size_t>(n_kv) + static_cast<size_t>(kvh)) * static_cast<size_t>(n_grp) + grp;
+        const float ksc = __half2float(static_cast<const __half*>(k_scale)[sidx]);
+        const float vsc = __half2float(static_cast<const __half*>(v_scale)[sidx]);
+        const size_t bq = (base >> 1) + (static_cast<size_t>(d0) >> 1);
+        const uint8_t kp0 = static_cast<const uint8_t*>(k_buf)[bq + 0];
+        const uint8_t kp1 = static_cast<const uint8_t*>(k_buf)[bq + 1];
+        const uint8_t vp0 = static_cast<const uint8_t*>(v_buf)[bq + 0];
+        const uint8_t vp1 = static_cast<const uint8_t*>(v_buf)[bq + 1];
+        k0 = static_cast<float>(static_cast<int>(kp0 & 0x0Fu) - 8) * ksc;
+        k1 = static_cast<float>(static_cast<int>(kp0 >> 4) - 8) * ksc;
+        k2 = static_cast<float>(static_cast<int>(kp1 & 0x0Fu) - 8) * ksc;
+        k3 = static_cast<float>(static_cast<int>(kp1 >> 4) - 8) * ksc;
+        v0 = static_cast<float>(static_cast<int>(vp0 & 0x0Fu) - 8) * vsc;
+        v1 = static_cast<float>(static_cast<int>(vp0 >> 4) - 8) * vsc;
+        v2 = static_cast<float>(static_cast<int>(vp1 & 0x0Fu) - 8) * vsc;
+        v3 = static_cast<float>(static_cast<int>(vp1 >> 4) - 8) * vsc;
+    } else {
+        const uint2 kh2 = *reinterpret_cast<const uint2*>(static_cast<const __half*>(k_buf) + base + d0);
+        const uint2 vh2 = *reinterpret_cast<const uint2*>(static_cast<const __half*>(v_buf) + base + d0);
+        const __half2 ka = *reinterpret_cast<const __half2*>(&kh2.x);
+        const __half2 kb = *reinterpret_cast<const __half2*>(&kh2.y);
+        const __half2 va = *reinterpret_cast<const __half2*>(&vh2.x);
+        const __half2 vb = *reinterpret_cast<const __half2*>(&vh2.y);
+        k0 = __low2float(ka);  k1 = __high2float(ka);
+        k2 = __low2float(kb);  k3 = __high2float(kb);
+        v0 = __low2float(va);  v1 = __high2float(va);
+        v2 = __low2float(vb);  v3 = __high2float(vb);
+    }
+}
+
+// Cooperatively load 4 K and 4 V elements (head_dim == 128) into FP16 LDS [j][l*4..l*4+3].
+__device__ __forceinline__ void load_kv4_lds128(
+    const void* __restrict__ k_buf, const void* __restrict__ v_buf,
+    const void* __restrict__ k_scale, const void* __restrict__ v_scale,
+    size_t row, int kvh, int n_kv, int fmt, int l,
+    __half* dst_k4, __half* dst_v4) {
+    const size_t base = (row * static_cast<size_t>(n_kv) + static_cast<size_t>(kvh)) * 128u + static_cast<size_t>(l) * 4u;
+    if (fmt == TKI_KV_INT8 && k_scale != nullptr && v_scale != nullptr) {
+        const int grp = l >> 4;
+        const size_t sidx = (row * static_cast<size_t>(n_kv) + static_cast<size_t>(kvh)) * 2u + grp;
+        const float ksc = __half2float(static_cast<const __half*>(k_scale)[sidx]);
+        const float vsc = __half2float(static_cast<const __half*>(v_scale)[sidx]);
+        const char4 kq = *reinterpret_cast<const char4*>(static_cast<const int8_t*>(k_buf) + base);
+        const char4 vq = *reinterpret_cast<const char4*>(static_cast<const int8_t*>(v_buf) + base);
+        dst_k4[0] = __float2half(static_cast<float>(kq.x) * ksc);
+        dst_k4[1] = __float2half(static_cast<float>(kq.y) * ksc);
+        dst_k4[2] = __float2half(static_cast<float>(kq.z) * ksc);
+        dst_k4[3] = __float2half(static_cast<float>(kq.w) * ksc);
+        dst_v4[0] = __float2half(static_cast<float>(vq.x) * vsc);
+        dst_v4[1] = __float2half(static_cast<float>(vq.y) * vsc);
+        dst_v4[2] = __float2half(static_cast<float>(vq.z) * vsc);
+        dst_v4[3] = __float2half(static_cast<float>(vq.w) * vsc);
+    } else if (fmt == TKI_KV_Q4 && k_scale != nullptr && v_scale != nullptr) {
+        const int grp = l >> 4;
+        const size_t sidx = (row * static_cast<size_t>(n_kv) + static_cast<size_t>(kvh)) * 2u + grp;
+        const float ksc = __half2float(static_cast<const __half*>(k_scale)[sidx]);
+        const float vsc = __half2float(static_cast<const __half*>(v_scale)[sidx]);
+        const size_t bq = base >> 1;
+        const uint8_t kp0 = static_cast<const uint8_t*>(k_buf)[bq + 0];
+        const uint8_t kp1 = static_cast<const uint8_t*>(k_buf)[bq + 1];
+        const uint8_t vp0 = static_cast<const uint8_t*>(v_buf)[bq + 0];
+        const uint8_t vp1 = static_cast<const uint8_t*>(v_buf)[bq + 1];
+        dst_k4[0] = __float2half(static_cast<float>(static_cast<int>(kp0 & 0x0Fu) - 8) * ksc);
+        dst_k4[1] = __float2half(static_cast<float>(static_cast<int>(kp0 >> 4) - 8) * ksc);
+        dst_k4[2] = __float2half(static_cast<float>(static_cast<int>(kp1 & 0x0Fu) - 8) * ksc);
+        dst_k4[3] = __float2half(static_cast<float>(static_cast<int>(kp1 >> 4) - 8) * ksc);
+        dst_v4[0] = __float2half(static_cast<float>(static_cast<int>(vp0 & 0x0Fu) - 8) * vsc);
+        dst_v4[1] = __float2half(static_cast<float>(static_cast<int>(vp0 >> 4) - 8) * vsc);
+        dst_v4[2] = __float2half(static_cast<float>(static_cast<int>(vp1 & 0x0Fu) - 8) * vsc);
+        dst_v4[3] = __float2half(static_cast<float>(static_cast<int>(vp1 >> 4) - 8) * vsc);
+    } else {
+        *reinterpret_cast<uint2*>(dst_k4) = *reinterpret_cast<const uint2*>(static_cast<const __half*>(k_buf) + base);
+        *reinterpret_cast<uint2*>(dst_v4) = *reinterpret_cast<const uint2*>(static_cast<const __half*>(v_buf) + base);
+    }
+}
+
 // Single-wave-per-head exact online-softmax RelPos Sink GQA kernel (head_dim == 128, d_rel <= 16).
 // 32 lanes hold 4 Q elements and 4 O accumulators each in registers -> zero LDS!
 __device__ __forceinline__ void attn_head_wave32(
@@ -177,32 +296,9 @@ __device__ __forceinline__ void attn_head_wave32(
     const int k_start = is_swa ? max(0, pos - swa_win + 1) : 0;
     for (int kp = k_start; kp <= pos; ++kp) {
         const size_t row = phys_row_of(kp, kv_cap, is_swa, page_table, chunk_shift);
-        const size_t base = (row * static_cast<size_t>(n_kv) + static_cast<size_t>(kvh)) * static_cast<size_t>(head_dim);
-
-        float k0, k1, k2, k3;
-        float v0, v1, v2, v3;
-        if (fmt == TKI_KV_INT8 && k_scale != nullptr && v_scale != nullptr) {
-            const size_t sidx = (row * static_cast<size_t>(n_kv) + static_cast<size_t>(kvh)) * static_cast<size_t>(n_grp) + grp;
-            const float ksc = __half2float(static_cast<const __half*>(k_scale)[sidx]);
-            const float vsc = __half2float(static_cast<const __half*>(v_scale)[sidx]);
-            const char4 kq = *reinterpret_cast<const char4*>(static_cast<const int8_t*>(k_buf) + base + d0);
-            const char4 vq = *reinterpret_cast<const char4*>(static_cast<const int8_t*>(v_buf) + base + d0);
-            k0 = static_cast<float>(kq.x) * ksc; k1 = static_cast<float>(kq.y) * ksc;
-            k2 = static_cast<float>(kq.z) * ksc; k3 = static_cast<float>(kq.w) * ksc;
-            v0 = static_cast<float>(vq.x) * vsc; v1 = static_cast<float>(vq.y) * vsc;
-            v2 = static_cast<float>(vq.z) * vsc; v3 = static_cast<float>(vq.w) * vsc;
-        } else {
-            const uint2 kh2 = *reinterpret_cast<const uint2*>(static_cast<const __half*>(k_buf) + base + d0);
-            const uint2 vh2 = *reinterpret_cast<const uint2*>(static_cast<const __half*>(v_buf) + base + d0);
-            const __half2 ka = *reinterpret_cast<const __half2*>(&kh2.x);
-            const __half2 kb = *reinterpret_cast<const __half2*>(&kh2.y);
-            const __half2 va = *reinterpret_cast<const __half2*>(&vh2.x);
-            const __half2 vb = *reinterpret_cast<const __half2*>(&vh2.y);
-            k0 = __low2float(ka);  k1 = __high2float(ka);
-            k2 = __low2float(kb);  k3 = __high2float(kb);
-            v0 = __low2float(va);  v1 = __high2float(va);
-            v2 = __low2float(vb);  v3 = __high2float(vb);
-        }
+        float k0, k1, k2, k3, v0, v1, v2, v3;
+        load_kv4_f32(k_buf, v_buf, k_scale, v_scale, row, kvh, n_kv, head_dim, fmt, lane,
+                     k0, k1, k2, k3, v0, v1, v2, v3);
 
         float dot = fmaf(qv.x, k0, fmaf(qv.y, k1, fmaf(qv.z, k2, qv.w * k3)));
         dot = wave32_sum(dot);
@@ -328,32 +424,9 @@ __global__ void __launch_bounds__(32) k_attn_decode_split_p1(
 
     for (int kp = kp0; kp < kp1; ++kp) {
         const size_t row = phys_row_of(kp, sl.kv_cap, is_swa, sl.page_table, chunk_shift);
-        const size_t base = (row * static_cast<size_t>(n_kv) + static_cast<size_t>(kvh)) * static_cast<size_t>(head_dim);
-
-        float k0, k1, k2, k3;
-        float v0, v1, v2, v3;
-        if (fmt == TKI_KV_INT8 && sl.k_scale != nullptr && sl.v_scale != nullptr) {
-            const size_t sidx = (row * static_cast<size_t>(n_kv) + static_cast<size_t>(kvh)) * static_cast<size_t>(n_grp) + grp;
-            const float ksc = __half2float(static_cast<const __half*>(sl.k_scale)[sidx]);
-            const float vsc = __half2float(static_cast<const __half*>(sl.v_scale)[sidx]);
-            const char4 kq = *reinterpret_cast<const char4*>(static_cast<const int8_t*>(sl.k_buf) + base + d0);
-            const char4 vq = *reinterpret_cast<const char4*>(static_cast<const int8_t*>(sl.v_buf) + base + d0);
-            k0 = static_cast<float>(kq.x) * ksc; k1 = static_cast<float>(kq.y) * ksc;
-            k2 = static_cast<float>(kq.z) * ksc; k3 = static_cast<float>(kq.w) * ksc;
-            v0 = static_cast<float>(vq.x) * vsc; v1 = static_cast<float>(vq.y) * vsc;
-            v2 = static_cast<float>(vq.z) * vsc; v3 = static_cast<float>(vq.w) * vsc;
-        } else {
-            const uint2 kh2 = *reinterpret_cast<const uint2*>(static_cast<const __half*>(sl.k_buf) + base + d0);
-            const uint2 vh2 = *reinterpret_cast<const uint2*>(static_cast<const __half*>(sl.v_buf) + base + d0);
-            const __half2 ka = *reinterpret_cast<const __half2*>(&kh2.x);
-            const __half2 kb = *reinterpret_cast<const __half2*>(&kh2.y);
-            const __half2 va = *reinterpret_cast<const __half2*>(&vh2.x);
-            const __half2 vb = *reinterpret_cast<const __half2*>(&vh2.y);
-            k0 = __low2float(ka);  k1 = __high2float(ka);
-            k2 = __low2float(kb);  k3 = __high2float(kb);
-            v0 = __low2float(va);  v1 = __high2float(va);
-            v2 = __low2float(vb);  v3 = __high2float(vb);
-        }
+        float k0, k1, k2, k3, v0, v1, v2, v3;
+        load_kv4_f32(sl.k_buf, sl.v_buf, sl.k_scale, sl.v_scale, row, kvh, n_kv, head_dim, fmt, lane,
+                     k0, k1, k2, k3, v0, v1, v2, v3);
 
         float dot = fmaf(qv.x, k0, fmaf(qv.y, k1, fmaf(qv.z, k2, qv.w * k3)));
         dot = wave32_sum(dot);
@@ -463,30 +536,9 @@ __global__ void __launch_bounds__(96, 6) k_attn_decode_gqa3_split_p1(
         for (int idx = tid; idx < n_tile * 32; idx += 96) {
             const int j = idx >> 5;
             const int l = idx & 31;
-            const int kp = kp_tile + j;
-            const size_t row = phys_row_of(kp, sl.kv_cap, is_swa, sl.page_table, chunk_shift);
-            const size_t base = (row * static_cast<size_t>(n_kv) + static_cast<size_t>(kvh)) * 128u + l * 4;
-            if (fmt == TKI_KV_INT8 && sl.k_scale != nullptr && sl.v_scale != nullptr) {
-                const int grp = l >> 4;
-                const size_t sidx = (row * static_cast<size_t>(n_kv) + static_cast<size_t>(kvh)) * n_grp + grp;
-                const float ksc = __half2float(static_cast<const __half*>(sl.k_scale)[sidx]);
-                const float vsc = __half2float(static_cast<const __half*>(sl.v_scale)[sidx]);
-                const char4 kq = *reinterpret_cast<const char4*>(static_cast<const int8_t*>(sl.k_buf) + base);
-                const char4 vq = *reinterpret_cast<const char4*>(static_cast<const int8_t*>(sl.v_buf) + base);
-                s_k[j][l * 4 + 0] = __float2half(static_cast<float>(kq.x) * ksc);
-                s_k[j][l * 4 + 1] = __float2half(static_cast<float>(kq.y) * ksc);
-                s_k[j][l * 4 + 2] = __float2half(static_cast<float>(kq.z) * ksc);
-                s_k[j][l * 4 + 3] = __float2half(static_cast<float>(kq.w) * ksc);
-                s_v[j][l * 4 + 0] = __float2half(static_cast<float>(vq.x) * vsc);
-                s_v[j][l * 4 + 1] = __float2half(static_cast<float>(vq.y) * vsc);
-                s_v[j][l * 4 + 2] = __float2half(static_cast<float>(vq.z) * vsc);
-                s_v[j][l * 4 + 3] = __float2half(static_cast<float>(vq.w) * vsc);
-            } else {
-                *reinterpret_cast<uint2*>(&s_k[j][l * 4]) =
-                    *reinterpret_cast<const uint2*>(static_cast<const __half*>(sl.k_buf) + base);
-                *reinterpret_cast<uint2*>(&s_v[j][l * 4]) =
-                    *reinterpret_cast<const uint2*>(static_cast<const __half*>(sl.v_buf) + base);
-            }
+            const size_t row = phys_row_of(kp_tile + j, sl.kv_cap, is_swa, sl.page_table, chunk_shift);
+            load_kv4_lds128(sl.k_buf, sl.v_buf, sl.k_scale, sl.v_scale, row, kvh, n_kv, fmt, l,
+                            &s_k[j][l * 4], &s_v[j][l * 4]);
         }
         __syncthreads();
 
@@ -641,30 +693,9 @@ __global__ void __launch_bounds__(384, 2) k_attn_verify_gqa3_split_p1(
         for (int idx = tid; idx < n_tile * 32; idx += 384) {
             const int j = idx >> 5;
             const int l = idx & 31;
-            const int kp = kp_tile + j;
-            const size_t row = phys_row_of(kp, kv_cap, is_swa, page_table, chunk_shift);
-            const size_t base = (row * static_cast<size_t>(n_kv) + static_cast<size_t>(kvh)) * 128u + l * 4;
-            if (fmt == TKI_KV_INT8 && k_scale != nullptr && v_scale != nullptr) {
-                const int grp = l >> 4;
-                const size_t sidx = (row * static_cast<size_t>(n_kv) + static_cast<size_t>(kvh)) * n_grp + grp;
-                const float ksc = __half2float(static_cast<const __half*>(k_scale)[sidx]);
-                const float vsc = __half2float(static_cast<const __half*>(v_scale)[sidx]);
-                const char4 kq = *reinterpret_cast<const char4*>(static_cast<const int8_t*>(k_buf) + base);
-                const char4 vq = *reinterpret_cast<const char4*>(static_cast<const int8_t*>(v_buf) + base);
-                s_k[j][l * 4 + 0] = __float2half(static_cast<float>(kq.x) * ksc);
-                s_k[j][l * 4 + 1] = __float2half(static_cast<float>(kq.y) * ksc);
-                s_k[j][l * 4 + 2] = __float2half(static_cast<float>(kq.z) * ksc);
-                s_k[j][l * 4 + 3] = __float2half(static_cast<float>(kq.w) * ksc);
-                s_v[j][l * 4 + 0] = __float2half(static_cast<float>(vq.x) * vsc);
-                s_v[j][l * 4 + 1] = __float2half(static_cast<float>(vq.y) * vsc);
-                s_v[j][l * 4 + 2] = __float2half(static_cast<float>(vq.z) * vsc);
-                s_v[j][l * 4 + 3] = __float2half(static_cast<float>(vq.w) * vsc);
-            } else {
-                *reinterpret_cast<uint2*>(&s_k[j][l * 4]) =
-                    *reinterpret_cast<const uint2*>(static_cast<const __half*>(k_buf) + base);
-                *reinterpret_cast<uint2*>(&s_v[j][l * 4]) =
-                    *reinterpret_cast<const uint2*>(static_cast<const __half*>(v_buf) + base);
-            }
+            const size_t row = phys_row_of(kp_tile + j, kv_cap, is_swa, page_table, chunk_shift);
+            load_kv4_lds128(k_buf, v_buf, k_scale, v_scale, row, kvh, n_kv, fmt, l,
+                            &s_k[j][l * 4], &s_v[j][l * 4]);
         }
         __syncthreads();
 
@@ -889,30 +920,9 @@ __global__ void __launch_bounds__(384) k_attn_prefill_tiled_gqa3_128(
         for (int idx = tid; idx < n_tile * 32; idx += 384) {
             const int j = idx >> 5;
             const int l = idx & 31;
-            const int kp = kp0 + j;
-            const size_t row = phys_row_of(kp, kv_cap, is_swa, page_table, chunk_shift);
-            const size_t base = (row * static_cast<size_t>(n_kv) + static_cast<size_t>(kvh)) * 128u + l * 4;
-            if (fmt == TKI_KV_INT8 && k_scale != nullptr && v_scale != nullptr) {
-                const int grp = l >> 4;
-                const size_t sidx = (row * static_cast<size_t>(n_kv) + static_cast<size_t>(kvh)) * n_grp + grp;
-                const float ksc = __half2float(static_cast<const __half*>(k_scale)[sidx]);
-                const float vsc = __half2float(static_cast<const __half*>(v_scale)[sidx]);
-                const char4 kq = *reinterpret_cast<const char4*>(static_cast<const int8_t*>(k_buf) + base);
-                const char4 vq = *reinterpret_cast<const char4*>(static_cast<const int8_t*>(v_buf) + base);
-                s_k[j][l * 4 + 0] = __float2half(static_cast<float>(kq.x) * ksc);
-                s_k[j][l * 4 + 1] = __float2half(static_cast<float>(kq.y) * ksc);
-                s_k[j][l * 4 + 2] = __float2half(static_cast<float>(kq.z) * ksc);
-                s_k[j][l * 4 + 3] = __float2half(static_cast<float>(kq.w) * ksc);
-                s_v[j][l * 4 + 0] = __float2half(static_cast<float>(vq.x) * vsc);
-                s_v[j][l * 4 + 1] = __float2half(static_cast<float>(vq.y) * vsc);
-                s_v[j][l * 4 + 2] = __float2half(static_cast<float>(vq.z) * vsc);
-                s_v[j][l * 4 + 3] = __float2half(static_cast<float>(vq.w) * vsc);
-            } else {
-                *reinterpret_cast<uint2*>(&s_k[j][l * 4]) =
-                    *reinterpret_cast<const uint2*>(static_cast<const __half*>(k_buf) + base);
-                *reinterpret_cast<uint2*>(&s_v[j][l * 4]) =
-                    *reinterpret_cast<const uint2*>(static_cast<const __half*>(v_buf) + base);
-            }
+            const size_t row = phys_row_of(kp0 + j, kv_cap, is_swa, page_table, chunk_shift);
+            load_kv4_lds128(k_buf, v_buf, k_scale, v_scale, row, kvh, n_kv, fmt, l,
+                            &s_k[j][l * 4], &s_v[j][l * 4]);
         }
         __syncthreads();
 
@@ -1097,6 +1107,32 @@ __global__ void __launch_bounds__(32) k_attn_prefill_wmma_128(
                         if (hi == 0) {
                             s_vt[db * 16 + j][l16] =
                                 static_cast<_Float16>(static_cast<float>(vp_i8[db * 16 + j]) * vsc);
+                        }
+                    }
+                }
+            } else if (fmt == TKI_KV_Q4 && k_scale != nullptr && v_scale != nullptr) {
+                const size_t sbase = (row * static_cast<size_t>(n_kv) + static_cast<size_t>(kvh)) * n_grp;
+                const float ksc0 = __half2float(static_cast<const __half*>(k_scale)[sbase + 0]);
+                const float ksc1 = __half2float(static_cast<const __half*>(k_scale)[sbase + 1]);
+                const float vsc0 = __half2float(static_cast<const __half*>(v_scale)[sbase + 0]);
+                const float vsc1 = __half2float(static_cast<const __half*>(v_scale)[sbase + 1]);
+                const uint8_t* kp_q4 = static_cast<const uint8_t*>(k_buf) + (base >> 1);
+                const uint8_t* vp_q4 = static_cast<const uint8_t*>(v_buf) + (base >> 1);
+#pragma unroll
+                for (int db = 0; db < 8; ++db) {
+                    const float ksc = (db < 4) ? ksc0 : ksc1;
+                    const float vsc = (db < 4) ? vsc0 : vsc1;
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        const uint8_t kb = kp_q4[db * 8 + j];
+                        const uint8_t vb = vp_q4[db * 8 + j];
+                        k_frag[db][j * 2 + 0] = static_cast<_Float16>(static_cast<float>(static_cast<int>(kb & 0x0Fu) - 8) * ksc);
+                        k_frag[db][j * 2 + 1] = static_cast<_Float16>(static_cast<float>(static_cast<int>(kb >> 4) - 8) * ksc);
+                        if (hi == 0) {
+                            s_vt[db * 16 + j * 2 + 0][l16] =
+                                static_cast<_Float16>(static_cast<float>(static_cast<int>(vb & 0x0Fu) - 8) * vsc);
+                            s_vt[db * 16 + j * 2 + 1][l16] =
+                                static_cast<_Float16>(static_cast<float>(static_cast<int>(vb >> 4) - 8) * vsc);
                         }
                     }
                 }

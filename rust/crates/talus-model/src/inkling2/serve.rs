@@ -30,7 +30,7 @@ use crate::grammar::{self, GrammarCtx};
 use crate::inkling2::engine::{
     Inkling2Engine, Inkling2Options, MAX_BATCH_SLOTS, MAX_VERIFY_TOKENS,
 };
-use crate::inkling2::ffi::{TKI_KV_F16, TKI_KV_INT8};
+use crate::inkling2::ffi::{TKI_KV_F16, TKI_KV_INT8, TKI_KV_Q4};
 use crate::inkling2::vision::Inkling2Vision;
 
 #[derive(Debug, Clone)]
@@ -134,6 +134,7 @@ fn parse_args(argv: &[String]) -> Result<Inkling2Cli, String> {
                 let v = next(&mut i, a)?.trim().to_ascii_lowercase();
                 kv_format = match v.as_str() {
                     "int8" | "q8" | "q8_0" => TKI_KV_INT8,
+                    "q4" | "q4_0" | "int4" => TKI_KV_Q4,
                     _ => TKI_KV_F16,
                 };
             }
@@ -1320,10 +1321,10 @@ pub fn run(argv: &[String], parse_ids: fn(&str) -> std::result::Result<Vec<i32>,
             .as_deref()
             .and_then(|p| Inkling2Vision::open(p, 512 * 1024 * 1024).ok());
         let vrow = vision.as_ref().map(Inkling2Vision::vrow_line);
-        let kv_str = if cli.kv_format == TKI_KV_INT8 {
-            "int8"
-        } else {
-            "f16"
+        let kv_str = match cli.kv_format {
+            TKI_KV_INT8 => "int8",
+            TKI_KV_Q4 => "q4",
+            _ => "f16",
         };
         let info = format!(
             "INFO engine=inkling2 arch={} visits={} batch_slots={} slot_cache=1 slot_prefill=1 kv={} dspark={} grammar={}",

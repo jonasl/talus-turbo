@@ -1800,6 +1800,9 @@ __global__ void __launch_bounds__(256) k_fv51_lmhead_t3_mask(
 // 7. Trellis MoE (1-route fast decode + 8-token Expert-Grouped Prefill/Verify)
 // ============================================================================
 
+// Persistent 3-row_blk Trellis MoE Gate+Up decode (n_tok==1): loads 8 KB sh_lut ONCE per 3 row_blks
+// (3x fewer LDS LUT reloads -> 24 x 8 = 192 WGs across 40 CUs = 19.2 waves/CU!).
+// Grid: (24, n_routes), Block: 128 (4 waves x 32 lanes).
 __global__ void __launch_bounds__(128, 6) k_fv51_moe_gu(
     const uint8_t* __restrict__ gu_pay,
     const __half* __restrict__ gu_al,
@@ -1809,7 +1812,7 @@ __global__ void __launch_bounds__(128, 6) k_fv51_moe_gu(
     const half4_t* __restrict__ exp_cb128k,
     float* __restrict__ gu_out,
     int n_tok, int top_k) {
-    const uint32_t row_blk = blockIdx.x;
+    const uint32_t rb_base = blockIdx.x * 3u;
     const uint32_t route = blockIdx.y;
     const uint32_t n_routes = static_cast<uint32_t>(n_tok * top_k);
     if (route >= n_routes) return;
@@ -1825,18 +1828,24 @@ __global__ void __launch_bounds__(128, 6) k_fv51_moe_gu(
     const uint4 m = meta[expert];
     const uint32_t r = m.x;
     const size_t off = static_cast<size_t>(m.z);
-    const size_t chunk_idx = static_cast<size_t>(row_blk) * 4u + wave;
-    const uint8_t* chunk = gu_pay + off + chunk_idx * static_cast<size_t>(r * 576u);
     const half4_t* x_chunk = x_rot + static_cast<size_t>(row) * 576u + wave * 144u;
+    const size_t chunk_stride = static_cast<size_t>(r * 576u);
 
     __shared__ float red[4][32];
-    red[wave][lane] = trellis_chunk_576_1r(chunk, r, lane, x_chunk, sh_lut);
-    __syncthreads();
-    if (tid < 32u) {
-        const float sum = red[0][lane] + red[1][lane] + red[2][lane] + red[3][lane];
-        const uint32_t col = row_blk * 32u + lane;
-        const float scale = __half2float(gu_al[static_cast<size_t>(expert) * 2304u + col]) * kTrellisScale;
-        gu_out[static_cast<size_t>(route) * 2304u + col] = sum * scale;
+#pragma nounroll
+    for (uint32_t k = 0u; k < 3u; ++k) {
+        const uint32_t row_blk = rb_base + k;
+        const size_t chunk_idx = static_cast<size_t>(row_blk) * 4u + wave;
+        const uint8_t* chunk = gu_pay + off + chunk_idx * chunk_stride;
+        red[wave][lane] = trellis_chunk_576_1r(chunk, r, lane, x_chunk, sh_lut);
+        __syncthreads();
+        if (tid < 32u) {
+            const float sum = red[0][lane] + red[1][lane] + red[2][lane] + red[3][lane];
+            const uint32_t col = row_blk * 32u + lane;
+            const float scale = __half2float(gu_al[static_cast<size_t>(expert) * 2304u + col]) * kTrellisScale;
+            gu_out[static_cast<size_t>(route) * 2304u + col] = sum * scale;
+        }
+        __syncthreads();
     }
 }
 
@@ -1934,6 +1943,9 @@ __global__ void __launch_bounds__(128) k_fv51_moe_situ_r51(
     dn_rot[static_cast<size_t>(route) * 1152u + blk * 128u + tid] = __float2half(out_v);
 }
 
+// Persistent 2-row_blk Trellis MoE Down decode (n_tok==1): loads 8 KB sh_lut ONCE per 2 row_blks
+// (2x fewer LDS LUT reloads -> 36 x 8 = 288 WGs across 40 CUs = 14.4 waves/CU!).
+// Grid: (36, n_routes), Block: 64 (2 waves x 32 lanes).
 __global__ void __launch_bounds__(64, 6) k_fv51_moe_dn(
     const uint8_t* __restrict__ dn_pay,
     const __half* __restrict__ dn_al,
@@ -1943,7 +1955,7 @@ __global__ void __launch_bounds__(64, 6) k_fv51_moe_dn(
     const half4_t* __restrict__ exp_cb128k,
     float* __restrict__ dn_out,
     int n_routes) {
-    const uint32_t row_blk = blockIdx.x;
+    const uint32_t rb_base = blockIdx.x * 2u;
     const uint32_t route = blockIdx.y;
     if (static_cast<int>(route) >= n_routes) return;
 
@@ -1957,18 +1969,24 @@ __global__ void __launch_bounds__(64, 6) k_fv51_moe_dn(
     const uint4 m = meta[expert];
     const uint32_t r = m.y;
     const size_t off = static_cast<size_t>(m.w);
-    const size_t chunk_idx = static_cast<size_t>(row_blk) * 2u + wave;
-    const uint8_t* chunk = dn_pay + off + chunk_idx * static_cast<size_t>(r * 576u);
     const half4_t* x_chunk = dn_rot + static_cast<size_t>(route) * 288u + wave * 144u;
+    const size_t chunk_stride = static_cast<size_t>(r * 576u);
 
     __shared__ float red[2][32];
-    red[wave][lane] = trellis_chunk_576_1r(chunk, r, lane, x_chunk, sh_lut);
-    __syncthreads();
-    if (tid < 32u) {
-        const float sum = red[0][lane] + red[1][lane];
-        const uint32_t col = row_blk * 32u + lane;
-        const float scale = __half2float(dn_al[static_cast<size_t>(expert) * 2304u + col]) * kTrellisScale;
-        dn_out[static_cast<size_t>(route) * 2304u + col] = sum * scale;
+#pragma nounroll
+    for (uint32_t k = 0u; k < 2u; ++k) {
+        const uint32_t row_blk = rb_base + k;
+        const size_t chunk_idx = static_cast<size_t>(row_blk) * 2u + wave;
+        const uint8_t* chunk = dn_pay + off + chunk_idx * chunk_stride;
+        red[wave][lane] = trellis_chunk_576_1r(chunk, r, lane, x_chunk, sh_lut);
+        __syncthreads();
+        if (tid < 32u) {
+            const float sum = red[0][lane] + red[1][lane];
+            const uint32_t col = row_blk * 32u + lane;
+            const float scale = __half2float(dn_al[static_cast<size_t>(expert) * 2304u + col]) * kTrellisScale;
+            dn_out[static_cast<size_t>(route) * 2304u + col] = sum * scale;
+        }
+        __syncthreads();
     }
 }
 
@@ -3299,7 +3317,7 @@ int tki_fv51_moe_gu(const void* gu_pay, const void* gu_al_f16, const void* meta_
                     int n_tok, int top_k, void* stream) {
     const int n_routes = n_tok * top_k;
     if (n_routes <= 0) return 0;
-    hipLaunchKernelGGL(k_fv51_moe_gu, dim3(72, n_routes), dim3(128), 0,
+    hipLaunchKernelGGL(k_fv51_moe_gu, dim3(24, n_routes), dim3(128), 0,
                        static_cast<hipStream_t>(stream),
                        static_cast<const uint8_t*>(gu_pay), static_cast<const __half*>(gu_al_f16),
                        static_cast<const uint4*>(meta_u4), route_ids,
@@ -3342,7 +3360,7 @@ int tki_fv51_moe_dn(const void* dn_pay, const void* dn_al_f16, const void* meta_
                     float* dn_out,
                     int n_routes, void* stream) {
     if (n_routes <= 0) return 0;
-    hipLaunchKernelGGL(k_fv51_moe_dn, dim3(72, n_routes), dim3(64), 0,
+    hipLaunchKernelGGL(k_fv51_moe_dn, dim3(36, n_routes), dim3(64), 0,
                        static_cast<hipStream_t>(stream),
                        static_cast<const uint8_t*>(dn_pay), static_cast<const __half*>(dn_al_f16),
                        static_cast<const uint4*>(meta_u4), route_ids,

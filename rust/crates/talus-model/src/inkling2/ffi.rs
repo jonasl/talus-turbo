@@ -12,6 +12,7 @@ pub const KERNELS_LIB_INKLING2: &str = "libtalus_kernels_inkling2.so";
 
 pub const TKI_KV_F16: i32 = 0;
 pub const TKI_KV_INT8: i32 = 1;
+pub const TKI_KV_Q4: i32 = 2;
 
 #[repr(C)]
 #[derive(Clone, Copy)]

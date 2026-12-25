@@ -285,6 +285,39 @@ static void test_shortconv_and_attn() {
     float addiff = max_abs_diff(ref_dec, got_dec);
     std::printf("attn_decode_gqa3_split:max_diff=%.3e\n", addiff);
     if (addiff > 1e-3f) std::exit(7);
+
+    // 4-bit symmetric g64 global KV (TKI_KV_Q4) parity check on verify & decode GQA-3 split-KV!
+    void *dkq4 = nullptr, *dvq4 = nullptr, *dks4 = nullptr, *dvs4 = nullptr;
+    const int n_grp = head_dim / 64;
+    CHECK_HIP(hipMalloc(&dkq4, T * kv_dim / 2));
+    CHECK_HIP(hipMalloc(&dvq4, T * kv_dim / 2));
+    CHECK_HIP(hipMalloc(&dks4, T * n_kv * n_grp * 2));
+    CHECK_HIP(hipMalloc(&dvs4, T * n_kv * n_grp * 2));
+    CHECK_HIP(hipError_t(tki_kv_store_seq(dk, dv, dkq4, dvq4, dks4, dvs4, nullptr,
+                                          0, T, n_kv, head_dim, T, 0, TKI_KV_Q4, 0, nullptr)));
+    CHECK_HIP(hipMemset(dao, 0, ref_ao.size() * 4));
+    CHECK_HIP(hipError_t(tki_attn_prefill_seq_dev_split(
+        dq, dr, dsink, dgate, drel, dkq4, dvq4, dks4, dvs4, nullptr, dsplit, dao,
+        dpos, T, n_head, n_kv, head_dim, d_rel, rel_extent, swa_win, T, 0, TKI_KV_Q4, 0, 8, nullptr)));
+    CHECK_HIP(hipDeviceSynchronize());
+    CHECK_HIP(hipMemcpy(got_ao.data(), dao, got_ao.size() * 4, hipMemcpyDeviceToHost));
+    float aq4v = max_abs_diff(ref_ao, got_ao);
+    std::printf("attn_verify_q4_gqa3:   max_diff=%.3e\n", aq4v);
+    if (aq4v > 0.08f) std::exit(8);
+
+    hdesc.k_buf = dkq4; hdesc.v_buf = dvq4; hdesc.k_scale = dks4; hdesc.v_scale = dvs4;
+    CHECK_HIP(hipMemcpy(ddesc, &hdesc, sizeof(hdesc), hipMemcpyHostToDevice));
+    CHECK_HIP(hipMemset(dao, 0, q_dim * 4));
+    CHECK_HIP(hipError_t(tki_attn_decode_slots_split(
+        dq + (T - 1) * q_dim, dr + (T - 1) * n_head * d_rel, dsink + (T - 1) * n_head,
+        dgate + (T - 1) * q_dim, drel, ddesc, dsplit, dao,
+        1, n_head, n_kv, head_dim, d_rel, rel_extent, swa_win, 0, TKI_KV_Q4, 0, 8, nullptr)));
+    CHECK_HIP(hipDeviceSynchronize());
+    CHECK_HIP(hipMemcpy(got_dec.data(), dao, q_dim * 4, hipMemcpyDeviceToHost));
+    float aq4d = max_abs_diff(ref_dec, got_dec);
+    std::printf("attn_decode_q4_gqa3:   max_diff=%.3e\n", aq4d);
+    if (aq4d > 0.08f) std::exit(9);
+    CHECK_HIP(hipFree(dkq4)); CHECK_HIP(hipFree(dvq4)); CHECK_HIP(hipFree(dks4)); CHECK_HIP(hipFree(dvs4));
     CHECK_HIP(hipFree(dsplit)); CHECK_HIP(hipFree(dpos)); CHECK_HIP(hipFree(ddesc));
 
     CHECK_HIP(hipFree(dcur)); CHECK_HIP(hipFree(dsw)); CHECK_HIP(hipFree(ddyn));

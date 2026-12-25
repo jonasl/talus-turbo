@@ -32,8 +32,22 @@ use crate::dspark::{DSparkRuntime, DSparkTargetVocab};
 use crate::inkling2::feag3::{is_feag3_weights, Feag3Runtime};
 use crate::inkling2::ffi::{
     check_tki, Tki, TkiAttnSlotDesc, TkiBlockPtrs12, TkiFPtr3, TkiMutFPtr3, TkiPtr3, TKI_KV_F16,
-    TKI_KV_INT8,
+    TKI_KV_INT8, TKI_KV_Q4,
 };
+
+#[inline]
+fn kv_row_bytes(kv_dim: usize, kv_fmt: i32) -> usize {
+    match kv_fmt {
+        TKI_KV_Q4 => kv_dim / 2,
+        TKI_KV_INT8 => kv_dim,
+        _ => kv_dim * 2,
+    }
+}
+
+#[inline]
+fn kv_has_scales(kv_fmt: i32) -> bool {
+    kv_fmt == TKI_KV_INT8 || kv_fmt == TKI_KV_Q4
+}
 use crate::inkling2::weights::{
     DevMatrix, Inkling2LayerProj, Inkling2Meta, Inkling2VocabWeights, Inkling2Weights,
 };
@@ -429,7 +443,7 @@ impl Inkling2Session {
 
         let kv_dim = meta.kv_dim();
         let n_grp = meta.n_kv * (meta.head_dim / 64);
-        let elem_b = if kv_fmt == TKI_KV_INT8 { 1 } else { 2 };
+        let row_b = kv_row_bytes(kv_dim, kv_fmt);
         let old_cap = self.global_cap;
 
         let mut new_k = Vec::with_capacity(meta.n_global_visits);
@@ -438,10 +452,10 @@ impl Inkling2Session {
         let mut new_vs = Vec::new();
 
         for g in 0..meta.n_global_visits {
-            let kb = DevBuf::alloc(new_cap * kv_dim * elem_b)?;
-            let vb = DevBuf::alloc(new_cap * kv_dim * elem_b)?;
+            let kb = DevBuf::alloc(new_cap * row_b)?;
+            let vb = DevBuf::alloc(new_cap * row_b)?;
             if old_cap > 0 && g < self.k_glob.len() {
-                let copy_b = old_cap * kv_dim * elem_b;
+                let copy_b = old_cap * row_b;
                 unsafe {
                     hip_ok(
                         hipMemcpyAsync(
@@ -468,7 +482,7 @@ impl Inkling2Session {
             new_k.push(kb);
             new_v.push(vb);
 
-            if kv_fmt == TKI_KV_INT8 {
+            if kv_has_scales(kv_fmt) {
                 let ksb = DevBuf::alloc(new_cap * n_grp * 2)?;
                 let vsb = DevBuf::alloc(new_cap * n_grp * 2)?;
                 if old_cap > 0 && g < self.ks_glob.len() {
@@ -572,7 +586,6 @@ struct Inkling2Scratch {
     tok_ids: DevBuf,        // [max_T] i32
     pos_dev: DevBuf,        // [max_T] i32
     cur: DevBuf,            // [max_T, D] f32
-    residual: DevBuf,       // [max_T, D] f32
     blocks: Vec<DevBuf>,    // 6 x [max_T, D] f32 (depth bank)
     prelude: DevBuf,        // [max_T, D] f32
     bank_b: DevBuf,         // [max_T, D] f32 (cross-pass bank block)
@@ -654,7 +667,6 @@ impl Inkling2Scratch {
             tok_ids: mk(max_t * 4)?,
             pos_dev: mk(max_t * 4)?,
             cur: mk(max_t * d * 4)?,
-            residual: mk(max_t * d * 4)?,
             blocks,
             prelude: mk(max_t * d * 4)?,
             bank_b: mk(max_t * d * 4)?,
@@ -1178,12 +1190,7 @@ impl Inkling2Engine {
         let meta = &self.weights.meta;
         let kv_dim = meta.kv_dim();
         let n_grp = meta.n_kv * (meta.head_dim / 64);
-        let elem_b = if self.opts.kv_format == TKI_KV_INT8 {
-            1
-        } else {
-            2
-        };
-        let glob_b = sess.n_seen * kv_dim * elem_b;
+        let glob_b = sess.n_seen * kv_row_bytes(kv_dim, self.opts.kv_format);
         let glob_sb = sess.n_seen * n_grp * 2;
         let swa_rows = sess.n_seen.min(sess.swa_ring);
         let swa_b = swa_rows * kv_dim * 2;
@@ -1851,12 +1858,12 @@ impl Inkling2Engine {
                 glob_descs.push(TkiAttnSlotDesc {
                     k_buf: sess.k_glob[kv_slot].as_ptr() as *mut c_void,
                     v_buf: sess.v_glob[kv_slot].as_ptr() as *mut c_void,
-                    k_scale: if kv_fmt == TKI_KV_INT8 {
+                    k_scale: if kv_has_scales(kv_fmt) {
                         sess.ks_glob[kv_slot].as_ptr() as *mut c_void
                     } else {
                         std::ptr::null_mut()
                     },
-                    v_scale: if kv_fmt == TKI_KV_INT8 {
+                    v_scale: if kv_has_scales(kv_fmt) {
                         sess.vs_glob[kv_slot].as_ptr() as *mut c_void
                     } else {
                         std::ptr::null_mut()
@@ -2638,21 +2645,8 @@ impl Inkling2Engine {
             } else {
                 Instant::now()
             };
-            // residual = cur
-            unsafe {
-                hip_ok(
-                    hipMemcpyAsync(
-                        eng.sc.residual.as_mut_ptr(),
-                        eng.sc.cur.as_ptr(),
-                        bytes_td,
-                        hipMemcpyDeviceToDevice,
-                        s,
-                    ),
-                    "save residual",
-                )?;
-            }
-
             // k1: AttnRes depth mix -> in0, in1, in2 (fused with attn_norm on SWA non-msg visits!)
+            // Note: `cur` is never overwritten until post-sconv residual add, so no `residual` copy needed.
             let swa_fused_norm = is_swa && !has_msgs && ip > 0;
             if ip > 0 {
                 let bp = make_bp(active_blocks, &eng.sc);
@@ -3424,12 +3418,12 @@ impl Inkling2Engine {
                     (
                         sess.k_glob[kv_slot].as_ptr() as *mut c_void,
                         sess.v_glob[kv_slot].as_ptr() as *mut c_void,
-                        if kv_fmt == TKI_KV_INT8 {
+                        if kv_has_scales(kv_fmt) {
                             sess.ks_glob[kv_slot].as_ptr() as *mut c_void
                         } else {
                             std::ptr::null_mut()
                         },
-                        if kv_fmt == TKI_KV_INT8 {
+                        if kv_has_scales(kv_fmt) {
                             sess.vs_glob[kv_slot].as_ptr() as *mut c_void
                         } else {
                             std::ptr::null_mut()
@@ -3847,14 +3841,14 @@ impl Inkling2Engine {
                 }
             }
 
-            // Attention-Residual block boundary rule
+            // Attention-Residual block boundary rule (`cur` holds the unmodified pre-sublayer residual!)
             if ip % meta.block_size == 0 {
                 let blk_slot = active_blocks.len();
                 unsafe {
                     hip_ok(
                         hipMemcpyAsync(
                             eng.sc.blocks[blk_slot].as_mut_ptr(),
-                            eng.sc.residual.as_ptr(),
+                            eng.sc.cur.as_ptr(),
                             bytes_td,
                             hipMemcpyDeviceToDevice,
                             s,
@@ -3877,34 +3871,24 @@ impl Inkling2Engine {
                 unsafe {
                     check_tki(
                         (eng.tki.tki_add)(
-                            eng.sc.residual.as_ptr() as *const f32,
+                            eng.sc.cur.as_ptr() as *const f32,
                             eng.sc.sconv_out.as_ptr() as *const f32,
                             eng.sc.cur.as_mut_ptr() as *mut f32,
                             (n_tok * d) as i32,
                             s as *mut c_void,
                         ),
-                        "cur = residual + a_sconv",
+                        "cur += a_sconv",
                     )?;
                 }
             }
 
-            // MoE sublayer: residual = cur -> AttnRes mix -> optional FFN loop controller -> ffn_norm
+            // MoE sublayer: AttnRes mix -> optional FFN loop controller -> ffn_norm
+            // (`cur` stays unmodified until post-sconv `cur += m_sconv`, eliminating 48 more D2D copies!)
             if prof {
                 t_wo += sync_ms(s, tp_wo);
             }
             let tp_mp = Instant::now();
-            // Save residual for MLP (pre-MLP residual = cur)
             unsafe {
-                hip_ok(
-                    hipMemcpyAsync(
-                        eng.sc.residual.as_mut_ptr(),
-                        eng.sc.cur.as_ptr(),
-                        bytes_td,
-                        hipMemcpyDeviceToDevice,
-                        s,
-                    ),
-                    "save mlp residual",
-                )?;
                 let bp = make_bp(active_blocks, &eng.sc);
                 if !has_msgs {
                     check_tki(
@@ -4741,13 +4725,13 @@ impl Inkling2Engine {
             unsafe {
                 check_tki(
                     (eng.tki.tki_add)(
-                        eng.sc.residual.as_ptr() as *const f32,
+                        eng.sc.cur.as_ptr() as *const f32,
                         eng.sc.sconv_out.as_ptr() as *const f32,
                         eng.sc.cur.as_mut_ptr() as *mut f32,
                         (n_tok * d) as i32,
                         s as *mut c_void,
                     ),
-                    "cur = residual + m_sconv",
+                    "cur += m_sconv",
                 )?;
             }
             if prof {
