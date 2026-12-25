@@ -32,10 +32,10 @@ pub use interleave::{
     MIN_LAYER_YIELD_TOKENS,
 };
 pub use telemetry::{
-    format_pool_slots, format_vms_line, format_vrow_line, write_bdone_line, write_bevict_line,
-    write_bpdone_line, write_bpp_line, write_bresume_line, write_bt_line, write_evict_reply,
-    write_mem_line, write_pool_line, write_shrunk_line, write_slot_err_line, write_vms_line,
-    write_vrow_line,
+    format_pool_slots, format_vms_line, format_vrow_line, write_badm_line, write_bdone_line,
+    write_bevict_line, write_bpdone_line, write_bpp_line, write_bresume_line, write_bt_line,
+    write_evict_reply, write_mem_line, write_pool_line, write_shrunk_line, write_slot_err_line,
+    write_vms_line, write_vrow_line,
 };
 pub use vision_worker::{AsyncVisionWorker, LruRowCache, RowBuf};
 

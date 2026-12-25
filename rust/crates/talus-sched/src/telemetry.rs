@@ -99,6 +99,17 @@ pub fn write_shrunk_line(
     out.flush()
 }
 
+/// Emits a `BADM <slot> <cont>` batch-admission handoff line (`cont = 1` when the slot continues
+/// into `BT`/`BDONE` decode, `cont = 0` when the leg closed on the control lines) and flushes.
+pub fn write_badm_line(
+    out: &mut (impl Write + ?Sized),
+    slot: usize,
+    cont: bool,
+) -> std::io::Result<()> {
+    writeln!(out, "BADM {slot} {}", usize::from(cont))?;
+    out.flush()
+}
+
 /// Emits a `BPP <slot> <done> <total> <ms> <tps>` prefill progress line (drives TUI live prefill
 /// rate and ETA) and flushes `out`.
 pub fn write_bpp_line(

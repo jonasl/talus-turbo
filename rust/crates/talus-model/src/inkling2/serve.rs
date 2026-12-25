@@ -11,10 +11,11 @@ use std::time::Instant;
 use talus_mem::probe::{parse_meminfo, probe_mem_figures};
 use talus_sched::{
     batch::{serve_batched_stdio, BatchedEngineBackend, LoopTimers, ServeStartup, SlotCommand},
-    parse_gen_line, write_bdone_line, write_bevict_line, write_bpdone_line, write_bpp_line,
-    write_bresume_line, write_bt_line, write_done_line, write_evict_reply, write_mem_line,
-    write_pool_line, write_pp_line, write_resume_line, write_shrunk_line, write_slot_err_line,
-    write_token_line, DecodeInterleaver, DoneStats, InputQueue, PrefillCand, PrefillScheduler,
+    parse_gen_line, write_badm_line, write_bdone_line, write_bevict_line, write_bpdone_line,
+    write_bpp_line, write_bresume_line, write_bt_line, write_done_line, write_evict_reply,
+    write_mem_line, write_pool_line, write_pp_line, write_resume_line, write_shrunk_line,
+    write_slot_err_line, write_token_line, DecodeInterleaver, DoneStats, InputQueue, PrefillCand,
+    PrefillScheduler,
 };
 use talus_spec::sampling::{sample_from_logits, Mt19937_64, SampCfg};
 use talus_spec::{copy_cfg_from_env, copy_enabled, CopyProposer};
@@ -403,15 +404,32 @@ impl Inkling2Backend {
             None
         };
 
+        let mut prompt = parsed.prompt_ids;
+        // For BPREFILL, prefill all but the final token so the subsequent BGEN with the same
+        // prompt gets an exact (N-1) prefix hit and computes logits from the final 1 token
+        // without triggering a ConversationCache park/reset/re-prefill.
+        if is_prefill_only && prompt.len() > 1 {
+            prompt.pop();
+        }
+        let max_new = if is_prefill_only {
+            0
+        } else {
+            parsed.max_new.max(0) as usize
+        };
+        if is_prefill_only && reuse >= prompt.len() {
+            write_bpdone_line(out, slot, prompt.len() + 1, 0.0)?;
+            return Ok(());
+        }
+
         self.slots[slot] = Some(ActiveSlot {
             is_batch,
             is_prefill_only,
-            prompt: parsed.prompt_ids,
+            prompt,
             prefill_pos: reuse,
             prefill_t0: Instant::now(),
             admit_t0: Instant::now(),
             decode_t0: None,
-            max_new: parsed.max_new.max(0) as usize,
+            max_new,
             generated: Vec::new(),
             next_tok: None,
             samp,
@@ -730,7 +748,7 @@ impl BatchedEngineBackend for Inkling2Backend {
                         let a = self.slots[s].as_mut().unwrap();
                         a.prefill_pos += slice.len();
                         let ms = a.prefill_t0.elapsed().as_secs_f64() * 1000.0;
-                        if a.is_batch {
+                        if a.is_prefill_only {
                             write_bpp_line(out, s, a.prefill_pos, total_prompt, ms)?;
                         } else {
                             write_pp_line(out, a.prefill_pos as i64, total_prompt as i64, ms)?;
@@ -739,7 +757,25 @@ impl BatchedEngineBackend for Inkling2Backend {
                             a.prefill_ms = ms;
                             a.decode_t0 = Some(Instant::now());
                             if a.max_new == 0 {
-                                self.finish_slot(s, "length", out)?;
+                                if a.is_batch && !a.is_prefill_only {
+                                    let stats = DoneStats {
+                                        produced: 0,
+                                        prompt_tokens: total_prompt,
+                                        prompt_ms: ms,
+                                        decode_ms: 0.0,
+                                        finish: "length",
+                                        accepted: 0,
+                                        offered: 0,
+                                        reuse: 0,
+                                        fresh: total_prompt as i64,
+                                    };
+                                    write_done_line(out, &stats)?;
+                                    write_badm_line(out, s, false)?;
+                                    self.slots[s] = None;
+                                    self.mem_dirty = true;
+                                } else {
+                                    self.finish_slot(s, "length", out)?;
+                                }
                                 return Ok(());
                             }
                             if let Some(logits) = maybe_logits {
@@ -752,11 +788,49 @@ impl BatchedEngineBackend for Inkling2Backend {
                                 );
                                 match tok {
                                     None => {
-                                        self.finish_slot(s, "stop", out)?;
+                                        if a.is_batch {
+                                            let stats = DoneStats {
+                                                produced: 0,
+                                                prompt_tokens: total_prompt,
+                                                prompt_ms: ms,
+                                                decode_ms: 0.0,
+                                                finish: "stop",
+                                                accepted: 0,
+                                                offered: 0,
+                                                reuse: 0,
+                                                fresh: total_prompt as i64,
+                                            };
+                                            write_done_line(out, &stats)?;
+                                            write_badm_line(out, s, false)?;
+                                            self.slots[s] = None;
+                                            self.mem_dirty = true;
+                                        } else {
+                                            self.finish_slot(s, "stop", out)?;
+                                        }
                                     }
                                     Some(t) => {
-                                        if !a.ignore_eos && a.eos_ids.contains(&t) {
-                                            self.finish_slot(s, "stop", out)?;
+                                        let hit_eos = !a.ignore_eos && a.eos_ids.contains(&t);
+                                        if hit_eos {
+                                            if a.is_batch {
+                                                write_token_line(out, t)?;
+                                                let stats = DoneStats {
+                                                    produced: 1,
+                                                    prompt_tokens: total_prompt,
+                                                    prompt_ms: ms,
+                                                    decode_ms: 0.0,
+                                                    finish: "stop",
+                                                    accepted: 0,
+                                                    offered: 0,
+                                                    reuse: 0,
+                                                    fresh: total_prompt as i64,
+                                                };
+                                                write_done_line(out, &stats)?;
+                                                write_badm_line(out, s, false)?;
+                                                self.slots[s] = None;
+                                                self.mem_dirty = true;
+                                            } else {
+                                                self.finish_slot(s, "stop", out)?;
+                                            }
                                         } else {
                                             if let Some(m) = a.matcher.as_mut() {
                                                 let _ = m.advance(t as u32);
@@ -765,12 +839,29 @@ impl BatchedEngineBackend for Inkling2Backend {
                                                 cp.push(t);
                                             }
                                             a.generated.push(t);
+                                            write_token_line(out, t)?;
                                             if a.is_batch {
-                                                write_bt_line(out, s, t)?;
-                                            } else {
-                                                write_token_line(out, t)?;
-                                            }
-                                            if a.generated.len() >= a.max_new {
+                                                let cont = a.generated.len() < a.max_new;
+                                                let stats = DoneStats {
+                                                    produced: 1,
+                                                    prompt_tokens: total_prompt,
+                                                    prompt_ms: ms,
+                                                    decode_ms: 0.0,
+                                                    finish: "length",
+                                                    accepted: 0,
+                                                    offered: 0,
+                                                    reuse: 0,
+                                                    fresh: total_prompt as i64,
+                                                };
+                                                write_done_line(out, &stats)?;
+                                                write_badm_line(out, s, cont)?;
+                                                if cont {
+                                                    a.next_tok = Some(t);
+                                                } else {
+                                                    self.slots[s] = None;
+                                                    self.mem_dirty = true;
+                                                }
+                                            } else if a.generated.len() >= a.max_new {
                                                 self.finish_slot(s, "length", out)?;
                                             } else {
                                                 a.next_tok = Some(t);

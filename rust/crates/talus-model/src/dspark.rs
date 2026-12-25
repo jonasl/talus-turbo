@@ -17,8 +17,8 @@ use std::ffi::{c_int, c_void};
 use std::path::Path;
 
 use hip_sys::{
-    hipMemcpyAsync, hipMemcpyDeviceToDevice, hipMemcpyDeviceToHost, hipMemcpyHostToDevice,
-    hipMemsetAsync, hipStreamSynchronize, hipStream_t,
+    hipMemcpy, hipMemcpyAsync, hipMemcpyDeviceToDevice, hipMemcpyDeviceToHost,
+    hipMemcpyHostToDevice, hipMemsetAsync, hipStreamSynchronize, hipStream_t,
 };
 use talus_core_api::{CoreError, QuantType, Result};
 use talus_gguf::{GgufFile, GgufModel, GgufValue};
@@ -598,12 +598,11 @@ impl DSparkRuntime {
             let pos_slice = &positions[base..base + m];
             unsafe {
                 hip_ok(
-                    hipMemcpyAsync(
+                    hipMemcpy(
                         self.pos_dev.as_mut_ptr(),
                         pos_slice.as_ptr() as *const c_void,
                         m * 4,
                         hipMemcpyHostToDevice,
-                        stream,
                     ),
                     "ingest pos H2D",
                 )?;
