@@ -36,7 +36,9 @@ pub mod pf_plans;
 pub mod qwen35;
 pub mod qwen4exp;
 pub mod rowpad;
+pub mod sensenova;
 pub mod tail_prune;
+pub mod vision;
 
 pub use laguna::{
     Drafter as LagunaDrafter, Engine as LagunaEngine, LagunaCatalog, LagunaModel,

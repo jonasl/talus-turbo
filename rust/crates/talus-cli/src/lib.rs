@@ -2279,6 +2279,61 @@ pub fn kv_flag_warning(engine: &str, cfg: &CliConfig) -> Option<&'static str> {
     }
 }
 
+/// Runs the SenseNova-Decision-4B (`qwen35` + `qwen35.decision.type=sensenova_decision`) engine.
+pub fn run_sensenova_cli(cfg: &CliConfig, model_path: &Path) -> i32 {
+    let mut opts = talus_model::sensenova::SenseNovaOptions::default();
+    opts.model_path = model_path.to_path_buf();
+    if cfg.ctx_explicit && cfg.max_context > 0 {
+        opts.max_ctx = cfg.max_context as usize;
+    } else if let Ok(v) = std::env::var("SENSENOVA_DECISION_MAX_CTX") {
+        if let Ok(n) = v.trim().parse::<usize>() {
+            if n > 0 {
+                opts.max_ctx = n;
+            }
+        }
+    }
+    if cfg.chunk > 0 {
+        opts.chunk_size = cfg.chunk as usize;
+    }
+    opts.mmproj_path = cfg
+        .mmproj
+        .clone()
+        .or_else(|| {
+            std::env::var("TALUS_VISION_MM")
+                .ok()
+                .filter(|s| !s.is_empty())
+        })
+        .map(std::path::PathBuf::from);
+    if cfg.vision && opts.mmproj_path.is_none() {
+        eprintln!("talus-sensenova: WARN: --vision passed without --mmproj or TALUS_VISION_MM; running text-only");
+    }
+
+    let mut engine = match talus_model::sensenova::SenseNovaEngine::new(opts) {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln!("talus-sensenova: {e}");
+            return 1;
+        }
+    };
+
+    if cfg.serve {
+        if let Err(e) = talus_model::sensenova::serve_stdio(&mut engine) {
+            eprintln!("talus-sensenova: serve error: {e}");
+            return 1;
+        }
+        return 0;
+    }
+
+    eprintln!(
+        "talus-sensenova: loaded SenseNova-Decision (layers={}, embd={}, max_ctx={}, vision={}). Use --serve or talus-server for /v1/decisions.",
+        engine.meta().n_layer,
+        engine.meta().n_embd,
+        engine.max_ctx,
+        engine.vision.is_some()
+    );
+    0
+}
+
 /// Runs the Gemma 4 26B A4B (`gemma4`) path.  v1: serving only — the engine
 /// speaks the stdio protocol (`gemma4::serve`); interactive probes land with
 /// the MTP drafter.  Softcap/sampling knobs ride the GEN line or
@@ -3082,6 +3137,10 @@ pub fn run_cli(cfg: &CliConfig) -> i32 {
 
     if is_mimo_model(Path::new(model_path)) {
         return run_mimo_cli(cfg, Path::new(model_path));
+    }
+
+    if talus_model::sensenova::is_sensenova_decision_model(Path::new(model_path)) {
+        return run_sensenova_cli(cfg, Path::new(model_path));
     }
 
     if let Some(w) = kv_flag_warning("qwen35", cfg) {
