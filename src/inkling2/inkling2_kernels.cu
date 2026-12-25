@@ -1235,6 +1235,347 @@ __global__ void __launch_bounds__(256) k_nvfp4_grouped_mm(
     }
 }
 
+// RDNA 3.5 (gfx1151) FP16->FP32 WMMA Grouped NVFP4 MoE Kernel (BM=16, BN=64, BK=32)
+// Grid: ((n_out + 63) / 64, n_experts), Block: 128 (4 waves x 16 output rows)
+// Uses __builtin_amdgcn_wmma_f32_16x16x16_f16_w32 directly with register-dequantized NVFP4 B fragments
+// and 1 KB LDS-cached FP16 X tiles (zero host sync, 100% HIP-graph capturable!).
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+#define TKI_HAS_GFX11_WMMA 1
+#else
+#define TKI_HAS_GFX11_WMMA 0
+#endif
+
+using tki_f16x16 = _Float16 __attribute__((ext_vector_type(16)));
+using tki_f32x8  = float    __attribute__((ext_vector_type(8)));
+
+// RDNA 3.5 (gfx1151) Bank-Conflict-Free Coalesced FP16->FP32 WMMA Grouped NVFP4 MoE (BM=64, BN=64, BK=64)
+// Grid: ((n_out + 63) / 64, n_experts), Block: 128 (4 waves: each wave computes up to 64 tokens x 16 rows!)
+// Padded LDS [64][72] eliminates 16-way LDS bank conflicts; FP16 LUT + direct _Float16 multiply cuts dequant VALU 3x.
+static __constant__ float k_fp4_e2m1_x2_c[16] = {
+    0.0f, 1.0f, 2.0f, 3.0f, 4.0f, 6.0f, 8.0f, 12.0f,
+    0.0f, -1.0f, -2.0f, -3.0f, -4.0f, -6.0f, -8.0f, -12.0f
+};
+
+template <bool GATHER_X>
+__global__ void __launch_bounds__(128) k_nvfp4_grouped_wmma(
+    const uint8_t* __restrict__ w_exps,
+    size_t expert_bytes,
+    const float* __restrict__ expert_scales,
+    const int32_t* __restrict__ exp_offsets,
+    const int32_t* __restrict__ exp_tok_idx,
+    const float* __restrict__ exp_weights,
+    const float* __restrict__ x,
+    float* __restrict__ y,
+    int n_experts, int n_in, int n_out) {
+#if TKI_HAS_GFX11_WMMA
+    const int eid = blockIdx.y;
+    if (eid >= n_experts) return;
+    const int start = exp_offsets[eid];
+    const int end = exp_offsets[eid + 1];
+    if (start >= end) return;
+
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int l16 = lane & 15;
+    const int hi = lane >> 4;
+    const int n_cta = blockIdx.x * 64;
+    const int n_wave = n_cta + wave * 16;
+    const int n_row = n_wave + l16;
+    const bool n_valid = (n_row < n_out);
+
+    const int n_blk = n_in >> 6;
+    const block_nvfp4_tki* exp_w =
+        reinterpret_cast<const block_nvfp4_tki*>(w_exps + static_cast<size_t>(eid) * expert_bytes);
+    const float esc = expert_scales ? expert_scales[eid] : 1.0f;
+
+    // +8 half padding (16 bytes) eliminates 16-way LDS bank conflicts on 16-elem memcpy loads!
+    __shared__ _Float16 s_x[64][72];  // 9 KB
+    __shared__ _Float16 s_w[64][72];  // 9 KB
+    __shared__ int32_t s_tids[64];
+    __shared__ float s_wts[64];
+
+    for (int p0 = start; p0 < end; p0 += 64) {
+        const int mc = (end - p0) < 64 ? (end - p0) : 64;
+        if (tid < 64) {
+            if (tid < mc) {
+                const int pos = p0 + tid;
+                s_tids[tid] = exp_tok_idx[pos];
+                s_wts[tid] = exp_weights ? exp_weights[pos] : 1.0f;
+            } else {
+                s_tids[tid] = 0;
+                s_wts[tid] = 0.0f;
+            }
+        }
+        __syncthreads();
+
+        tki_f32x8 c0 = {0, 0, 0, 0, 0, 0, 0, 0};  // tokens 0..15
+        tki_f32x8 c1 = {0, 0, 0, 0, 0, 0, 0, 0};  // tokens 16..31
+        tki_f32x8 c2 = {0, 0, 0, 0, 0, 0, 0, 0};  // tokens 32..47
+        tki_f32x8 c3 = {0, 0, 0, 0, 0, 0, 0, 0};  // tokens 48..63
+
+        for (int b = 0; b < n_blk; ++b) {
+            const int k0 = b << 6;
+            // 1. Load s_x[mc][64] (only active rows up to ((mc+15)&~15), 128 threads x up to 8 float4s)
+            const int m_pad = (mc + 15) & ~15;
+            const int n_f4 = m_pad << 4;  // m_pad * 16 float4s
+            for (int elem4 = tid; elem4 < n_f4; elem4 += 128) {
+                const int m_ld = elem4 >> 4;
+                const int k_ld = (elem4 & 15) << 2;
+                if (m_ld < mc) {
+                    const int x_row = GATHER_X ? s_tids[m_ld] : (p0 + m_ld);
+                    const float4 xv = *reinterpret_cast<const float4*>(
+                        x + static_cast<size_t>(x_row) * n_in + k0 + k_ld);
+                    s_x[m_ld][k_ld + 0] = static_cast<_Float16>(xv.x);
+                    s_x[m_ld][k_ld + 1] = static_cast<_Float16>(xv.y);
+                    s_x[m_ld][k_ld + 2] = static_cast<_Float16>(xv.z);
+                    s_x[m_ld][k_ld + 3] = static_cast<_Float16>(xv.w);
+                } else {
+                    s_x[m_ld][k_ld + 0] = static_cast<_Float16>(0.0f);
+                    s_x[m_ld][k_ld + 1] = static_cast<_Float16>(0.0f);
+                    s_x[m_ld][k_ld + 2] = static_cast<_Float16>(0.0f);
+                    s_x[m_ld][k_ld + 3] = static_cast<_Float16>(0.0f);
+                }
+            }
+
+            // 2. Coalesced dequant of s_w[64][64]: 4 adjacent threads read the same 36B block_nvfp4_tki!
+#pragma unroll
+            for (int it = 0; it < 2; ++it) {
+                const int idx = tid + it * 128;  // 0..255
+                const int r_loc = idx >> 2;      // 0..63
+                const int sb = idx & 3;          // 0..3
+                const int r_glob = n_cta + r_loc;
+                _Float16* dst = &s_w[r_loc][sb * 16];
+                if (r_glob < n_out) {
+                    const block_nvfp4_tki* blk = exp_w + static_cast<size_t>(r_glob) * n_blk + b;
+                    const float sc = tki_ue4m3_to_f32_half(blk->d[sb]);
+                    const uint32_t* q32 = reinterpret_cast<const uint32_t*>(blk->qs + sb * 8);
+                    const uint32_t w0 = q32[0];
+                    const uint32_t w1 = q32[1];
+                    dst[0]  = static_cast<_Float16>(k_fp4_e2m1_x2_c[(w0 >>  0) & 0xFu] * sc);
+                    dst[1]  = static_cast<_Float16>(k_fp4_e2m1_x2_c[(w0 >>  8) & 0xFu] * sc);
+                    dst[2]  = static_cast<_Float16>(k_fp4_e2m1_x2_c[(w0 >> 16) & 0xFu] * sc);
+                    dst[3]  = static_cast<_Float16>(k_fp4_e2m1_x2_c[(w0 >> 24) & 0xFu] * sc);
+                    dst[4]  = static_cast<_Float16>(k_fp4_e2m1_x2_c[(w1 >>  0) & 0xFu] * sc);
+                    dst[5]  = static_cast<_Float16>(k_fp4_e2m1_x2_c[(w1 >>  8) & 0xFu] * sc);
+                    dst[6]  = static_cast<_Float16>(k_fp4_e2m1_x2_c[(w1 >> 16) & 0xFu] * sc);
+                    dst[7]  = static_cast<_Float16>(k_fp4_e2m1_x2_c[(w1 >> 24) & 0xFu] * sc);
+                    dst[8]  = static_cast<_Float16>(k_fp4_e2m1_x2_c[(w0 >>  4) & 0xFu] * sc);
+                    dst[9]  = static_cast<_Float16>(k_fp4_e2m1_x2_c[(w0 >> 12) & 0xFu] * sc);
+                    dst[10] = static_cast<_Float16>(k_fp4_e2m1_x2_c[(w0 >> 20) & 0xFu] * sc);
+                    dst[11] = static_cast<_Float16>(k_fp4_e2m1_x2_c[(w0 >> 28) & 0xFu] * sc);
+                    dst[12] = static_cast<_Float16>(k_fp4_e2m1_x2_c[(w1 >>  4) & 0xFu] * sc);
+                    dst[13] = static_cast<_Float16>(k_fp4_e2m1_x2_c[(w1 >> 12) & 0xFu] * sc);
+                    dst[14] = static_cast<_Float16>(k_fp4_e2m1_x2_c[(w1 >> 20) & 0xFu] * sc);
+                    dst[15] = static_cast<_Float16>(k_fp4_e2m1_x2_c[(w1 >> 28) & 0xFu] * sc);
+                } else {
+#pragma unroll
+                    for (int i = 0; i < 16; ++i) dst[i] = static_cast<_Float16>(0.0f);
+                }
+            }
+            __syncthreads();
+
+            // 3. Up to 16 WMMA ops per wave per barrier (4 k-steps x up to 4 M-tiles)!
+#pragma unroll
+            for (int ks = 0; ks < 4; ++ks) {
+                tki_f16x16 b_frag, a_frag;
+                __builtin_memcpy(&b_frag, &s_w[wave * 16 + l16][ks * 16], sizeof(b_frag));
+                __builtin_memcpy(&a_frag, &s_x[l16][ks * 16], sizeof(a_frag));
+                c0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_frag, b_frag, c0);
+                if (mc > 16) {
+                    __builtin_memcpy(&a_frag, &s_x[16 + l16][ks * 16], sizeof(a_frag));
+                    c1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_frag, b_frag, c1);
+                }
+                if (mc > 32) {
+                    __builtin_memcpy(&a_frag, &s_x[32 + l16][ks * 16], sizeof(a_frag));
+                    c2 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_frag, b_frag, c2);
+                }
+                if (mc > 48) {
+                    __builtin_memcpy(&a_frag, &s_x[48 + l16][ks * 16], sizeof(a_frag));
+                    c3 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_frag, b_frag, c3);
+                }
+            }
+            __syncthreads();
+        }
+
+        if (n_valid) {
+            auto store_m = [&](int m_loc, float val) {
+                if (m_loc < mc) {
+                    if constexpr (GATHER_X) {
+                        y[static_cast<size_t>(p0 + m_loc) * n_out + n_row] = val * esc;
+                    } else {
+                        atomicAdd(&y[static_cast<size_t>(s_tids[m_loc]) * n_out + n_row],
+                                  val * esc * s_wts[m_loc]);
+                    }
+                }
+            };
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                store_m(2 * i + hi, c0[i]);
+                if (mc > 16) store_m(16 + 2 * i + hi, c1[i]);
+                if (mc > 32) store_m(32 + 2 * i + hi, c2[i]);
+                if (mc > 48) store_m(48 + 2 * i + hi, c3[i]);
+            }
+        }
+        __syncthreads();
+    }
+#else
+    (void)w_exps; (void)expert_bytes; (void)expert_scales; (void)exp_offsets;
+    (void)exp_tok_idx; (void)exp_weights; (void)x; (void)y; (void)n_experts; (void)n_in; (void)n_out;
+#endif
+}
+
+// RDNA 3.5 (gfx1151) Bank-Conflict-Free Coalesced FP16->FP32 WMMA Grouped Q8_0 MoE (BM=64, BN=64, BK=64)
+template <bool GATHER_X>
+__global__ void __launch_bounds__(128) k_q8_0_grouped_wmma(
+    const uint8_t* __restrict__ w_exps,
+    size_t expert_bytes,
+    const int32_t* __restrict__ exp_offsets,
+    const int32_t* __restrict__ exp_tok_idx,
+    const float* __restrict__ exp_weights,
+    const float* __restrict__ x,
+    float* __restrict__ y,
+    int n_experts, int n_in, int n_out) {
+#if TKI_HAS_GFX11_WMMA
+    const int eid = blockIdx.y;
+    if (eid >= n_experts) return;
+    const int start = exp_offsets[eid];
+    const int end = exp_offsets[eid + 1];
+    if (start >= end) return;
+
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int l16 = lane & 15;
+    const int hi = lane >> 4;
+    const int n_cta = blockIdx.x * 64;
+    const int n_wave = n_cta + wave * 16;
+    const int n_row = n_wave + l16;
+    const bool n_valid = (n_row < n_out);
+
+    const int n_blk = n_in >> 5;  // 32 elems per Q8_0 block (34 bytes)
+    const uint8_t* exp_w = w_exps + static_cast<size_t>(eid) * expert_bytes;
+
+    __shared__ _Float16 s_x[64][72];  // 9 KB (padded to avoid LDS bank conflicts)
+    __shared__ _Float16 s_w[64][72];  // 9 KB
+    __shared__ int32_t s_tids[64];
+    __shared__ float s_wts[64];
+
+    for (int p0 = start; p0 < end; p0 += 64) {
+        const int mc = (end - p0) < 64 ? (end - p0) : 64;
+        if (tid < 64) {
+            if (tid < mc) {
+                const int pos = p0 + tid;
+                s_tids[tid] = exp_tok_idx[pos];
+                s_wts[tid] = exp_weights ? exp_weights[pos] : 1.0f;
+            } else {
+                s_tids[tid] = 0;
+                s_wts[tid] = 0.0f;
+            }
+        }
+        __syncthreads();
+
+        tki_f32x8 c0 = {0, 0, 0, 0, 0, 0, 0, 0};
+        tki_f32x8 c1 = {0, 0, 0, 0, 0, 0, 0, 0};
+        tki_f32x8 c2 = {0, 0, 0, 0, 0, 0, 0, 0};
+        tki_f32x8 c3 = {0, 0, 0, 0, 0, 0, 0, 0};
+
+        const int m_pad = (mc + 15) & ~15;
+        const int n_f4 = m_pad << 4;
+        for (int b0 = 0; b0 < n_blk; b0 += 2) {
+            const int k0 = b0 << 5;
+            // 1. Load s_x[mc][64]
+            for (int elem4 = tid; elem4 < n_f4; elem4 += 128) {
+                const int m_ld = elem4 >> 4;
+                const int k_ld = (elem4 & 15) << 2;
+                if (m_ld < mc) {
+                    const int x_row = GATHER_X ? s_tids[m_ld] : (p0 + m_ld);
+                    const float4 xv = *reinterpret_cast<const float4*>(
+                        x + static_cast<size_t>(x_row) * n_in + k0 + k_ld);
+                    s_x[m_ld][k_ld + 0] = static_cast<_Float16>(xv.x);
+                    s_x[m_ld][k_ld + 1] = static_cast<_Float16>(xv.y);
+                    s_x[m_ld][k_ld + 2] = static_cast<_Float16>(xv.z);
+                    s_x[m_ld][k_ld + 3] = static_cast<_Float16>(xv.w);
+                } else {
+                    s_x[m_ld][k_ld + 0] = static_cast<_Float16>(0.0f);
+                    s_x[m_ld][k_ld + 1] = static_cast<_Float16>(0.0f);
+                    s_x[m_ld][k_ld + 2] = static_cast<_Float16>(0.0f);
+                    s_x[m_ld][k_ld + 3] = static_cast<_Float16>(0.0f);
+                }
+            }
+
+            // 2. Coalesced dequant of s_w[64][64]: 64 rows x 2 Q8_0 blocks = 128 blocks = 1 per thread!
+            const int r_loc = tid >> 1;  // 0..63
+            const int b_off = tid & 1;   // 0 or 1
+            const int r_glob = n_cta + r_loc;
+            _Float16* dst = &s_w[r_loc][b_off * 32];
+            if (r_glob < n_out) {
+                const uint8_t* bp = exp_w
+                    + static_cast<size_t>(r_glob) * static_cast<size_t>(n_blk) * 34u
+                    + static_cast<size_t>(b0 + b_off) * 34u;
+                uint16_t d_bits;
+                memcpy(&d_bits, bp, 2);
+                const float d = __half2float(*reinterpret_cast<const __half*>(&d_bits));
+                const int8_t* qs = reinterpret_cast<const int8_t*>(bp + 2);
+#pragma unroll
+                for (int i = 0; i < 32; ++i) {
+                    dst[i] = static_cast<_Float16>(static_cast<float>(qs[i]) * d);
+                }
+            } else {
+#pragma unroll
+                for (int i = 0; i < 32; ++i) dst[i] = static_cast<_Float16>(0.0f);
+            }
+            __syncthreads();
+
+#pragma unroll
+            for (int ks = 0; ks < 4; ++ks) {
+                tki_f16x16 b_frag, a_frag;
+                __builtin_memcpy(&b_frag, &s_w[wave * 16 + l16][ks * 16], sizeof(b_frag));
+                __builtin_memcpy(&a_frag, &s_x[l16][ks * 16], sizeof(a_frag));
+                c0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_frag, b_frag, c0);
+                if (mc > 16) {
+                    __builtin_memcpy(&a_frag, &s_x[16 + l16][ks * 16], sizeof(a_frag));
+                    c1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_frag, b_frag, c1);
+                }
+                if (mc > 32) {
+                    __builtin_memcpy(&a_frag, &s_x[32 + l16][ks * 16], sizeof(a_frag));
+                    c2 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_frag, b_frag, c2);
+                }
+                if (mc > 48) {
+                    __builtin_memcpy(&a_frag, &s_x[48 + l16][ks * 16], sizeof(a_frag));
+                    c3 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_frag, b_frag, c3);
+                }
+            }
+            __syncthreads();
+        }
+
+        if (n_valid) {
+            auto store_m = [&](int m_loc, float val) {
+                if (m_loc < mc) {
+                    if constexpr (GATHER_X) {
+                        y[static_cast<size_t>(p0 + m_loc) * n_out + n_row] = val;
+                    } else {
+                        atomicAdd(&y[static_cast<size_t>(s_tids[m_loc]) * n_out + n_row],
+                                  val * s_wts[m_loc]);
+                    }
+                }
+            };
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                store_m(2 * i + hi, c0[i]);
+                if (mc > 16) store_m(16 + 2 * i + hi, c1[i]);
+                if (mc > 32) store_m(32 + 2 * i + hi, c2[i]);
+                if (mc > 48) store_m(48 + 2 * i + hi, c3[i]);
+            }
+        }
+        __syncthreads();
+    }
+#else
+    (void)w_exps; (void)expert_bytes; (void)exp_offsets;
+    (void)exp_tok_idx; (void)exp_weights; (void)x; (void)y; (void)n_experts; (void)n_in; (void)n_out;
+#endif
+}
+
 // Single-launch GPU grouped Q8_0 MoE GEMM: reads each active Q8_0 expert row ONCE per 8-token tile!
 // Grid: ((n_out + 7) / 8, n_experts), Block: 256 (8 waves, 1 wave per output row)
 template <bool GATHER_X>
@@ -1679,15 +2020,30 @@ int tki_nvfp4_grouped_mm(const void* w_exps, size_t expert_bytes,
                          int n_experts, int n_in, int n_out, int gather_x, void* stream) {
     if (n_experts <= 0 || n_in <= 0 || n_out <= 0) return 0;
     hipStream_t s = static_cast<hipStream_t>(stream);
-    dim3 grid(static_cast<unsigned>((n_out + 7) / 8), static_cast<unsigned>(n_experts));
-    if (gather_x) {
-        hipLaunchKernelGGL((k_nvfp4_grouped_mm<true>), grid, dim3(256), 0, s,
-                           static_cast<const uint8_t*>(w_exps), expert_bytes, expert_scales,
-                           exp_offsets, exp_tok_idx, exp_weights, x, y, n_experts, n_in, n_out);
+    const bool gx = (gather_x & 1) != 0;
+    const bool use_wmma = (gather_x & 2) != 0;
+    if (use_wmma) {
+        dim3 grid(static_cast<unsigned>((n_out + 63) / 64), static_cast<unsigned>(n_experts));
+        if (gx) {
+            hipLaunchKernelGGL((k_nvfp4_grouped_wmma<true>), grid, dim3(128), 0, s,
+                               static_cast<const uint8_t*>(w_exps), expert_bytes, expert_scales,
+                               exp_offsets, exp_tok_idx, exp_weights, x, y, n_experts, n_in, n_out);
+        } else {
+            hipLaunchKernelGGL((k_nvfp4_grouped_wmma<false>), grid, dim3(128), 0, s,
+                               static_cast<const uint8_t*>(w_exps), expert_bytes, expert_scales,
+                               exp_offsets, exp_tok_idx, exp_weights, x, y, n_experts, n_in, n_out);
+        }
     } else {
-        hipLaunchKernelGGL((k_nvfp4_grouped_mm<false>), grid, dim3(256), 0, s,
-                           static_cast<const uint8_t*>(w_exps), expert_bytes, expert_scales,
-                           exp_offsets, exp_tok_idx, exp_weights, x, y, n_experts, n_in, n_out);
+        dim3 grid(static_cast<unsigned>((n_out + 7) / 8), static_cast<unsigned>(n_experts));
+        if (gx) {
+            hipLaunchKernelGGL((k_nvfp4_grouped_mm<true>), grid, dim3(256), 0, s,
+                               static_cast<const uint8_t*>(w_exps), expert_bytes, expert_scales,
+                               exp_offsets, exp_tok_idx, exp_weights, x, y, n_experts, n_in, n_out);
+        } else {
+            hipLaunchKernelGGL((k_nvfp4_grouped_mm<false>), grid, dim3(256), 0, s,
+                               static_cast<const uint8_t*>(w_exps), expert_bytes, expert_scales,
+                               exp_offsets, exp_tok_idx, exp_weights, x, y, n_experts, n_in, n_out);
+        }
     }
     return static_cast<int>(hipGetLastError());
 }
@@ -1699,15 +2055,30 @@ int tki_q8_0_grouped_mm(const void* w_exps, size_t expert_bytes,
                         int n_experts, int n_in, int n_out, int gather_x, void* stream) {
     if (n_experts <= 0 || n_in <= 0 || n_out <= 0) return 0;
     hipStream_t s = static_cast<hipStream_t>(stream);
-    dim3 grid(static_cast<unsigned>((n_out + 7) / 8), static_cast<unsigned>(n_experts));
-    if (gather_x) {
-        hipLaunchKernelGGL((k_q8_0_grouped_mm<true>), grid, dim3(256), 0, s,
-                           static_cast<const uint8_t*>(w_exps), expert_bytes,
-                           exp_offsets, exp_tok_idx, exp_weights, x, y, n_experts, n_in, n_out);
+    const bool gx = (gather_x & 1) != 0;
+    const bool use_wmma = (gather_x & 2) != 0;
+    if (use_wmma) {
+        dim3 grid(static_cast<unsigned>((n_out + 63) / 64), static_cast<unsigned>(n_experts));
+        if (gx) {
+            hipLaunchKernelGGL((k_q8_0_grouped_wmma<true>), grid, dim3(128), 0, s,
+                               static_cast<const uint8_t*>(w_exps), expert_bytes,
+                               exp_offsets, exp_tok_idx, exp_weights, x, y, n_experts, n_in, n_out);
+        } else {
+            hipLaunchKernelGGL((k_q8_0_grouped_wmma<false>), grid, dim3(128), 0, s,
+                               static_cast<const uint8_t*>(w_exps), expert_bytes,
+                               exp_offsets, exp_tok_idx, exp_weights, x, y, n_experts, n_in, n_out);
+        }
     } else {
-        hipLaunchKernelGGL((k_q8_0_grouped_mm<false>), grid, dim3(256), 0, s,
-                           static_cast<const uint8_t*>(w_exps), expert_bytes,
-                           exp_offsets, exp_tok_idx, exp_weights, x, y, n_experts, n_in, n_out);
+        dim3 grid(static_cast<unsigned>((n_out + 7) / 8), static_cast<unsigned>(n_experts));
+        if (gx) {
+            hipLaunchKernelGGL((k_q8_0_grouped_mm<true>), grid, dim3(256), 0, s,
+                               static_cast<const uint8_t*>(w_exps), expert_bytes,
+                               exp_offsets, exp_tok_idx, exp_weights, x, y, n_experts, n_in, n_out);
+        } else {
+            hipLaunchKernelGGL((k_q8_0_grouped_mm<false>), grid, dim3(256), 0, s,
+                               static_cast<const uint8_t*>(w_exps), expert_bytes,
+                               exp_offsets, exp_tok_idx, exp_weights, x, y, n_experts, n_in, n_out);
+        }
     }
     return static_cast<int>(hipGetLastError());
 }

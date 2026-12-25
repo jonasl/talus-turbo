@@ -2074,12 +2074,29 @@ impl Inkling2Engine {
             bp
         };
 
+        let prof = std::env::var_os("TALUS_INKLING2_PROF").is_some();
+        let mut t_attn_res = 0.0f64;
+        let mut t_qkv = 0.0f64;
+        let mut t_sconv_qkvr = 0.0f64;
+        let mut t_attn = 0.0f64;
+        let mut t_wo = 0.0f64;
+        let mut t_mlp_prep = 0.0f64;
+        let mut t_moe_nvfp4 = 0.0f64;
+        let mut t_moe_q8 = 0.0f64;
+        let mut t_mlp_sconv = 0.0f64;
+        let sync_ms = |stream: hipStream_t, t0: Instant| -> f64 {
+            unsafe {
+                let _ = hipStreamSynchronize(stream);
+            }
+            t0.elapsed().as_secs_f64() * 1000.0
+        };
+
         // Helper closure-style macro for running one virtual visit
-        let run_one_visit = |eng: &Inkling2Engine,
-                             ip: usize,
-                             v_idx: usize,
-                             has_msgs: bool,
-                             active_blocks: &mut Vec<usize>|
+        let mut run_one_visit = |eng: &Inkling2Engine,
+                                 ip: usize,
+                                 v_idx: usize,
+                                 has_msgs: bool,
+                                 active_blocks: &mut Vec<usize>|
          -> Result<()> {
             let meta = &eng.weights.meta;
             let layer = &eng.weights.layers[ip];
@@ -2114,6 +2131,14 @@ impl Inkling2Engine {
                 }
             }
 
+            let tp0 = if prof {
+                unsafe {
+                    let _ = hipStreamSynchronize(s);
+                }
+                Instant::now()
+            } else {
+                Instant::now()
+            };
             // residual = cur
             unsafe {
                 hip_ok(
@@ -2386,6 +2411,10 @@ impl Inkling2Engine {
                 }
             }
 
+            if prof {
+                t_attn_res += sync_ms(s, tp0);
+            }
+            let tp_qkv = Instant::now();
             // Q, K, V, R, Sink, Gate projections
             eng.project_q(
                 &layer.wq,
@@ -2467,6 +2496,10 @@ impl Inkling2Engine {
                 (std::ptr::null(), std::ptr::null())
             };
 
+            if prof {
+                t_qkv += sync_ms(s, tp_qkv);
+            }
+            let tp_sc = Instant::now();
             // ShortConv-4 on K and V
             if let Some((pslot, _pos0)) = prefill_seq {
                 let sess = &eng.sessions[pslot];
@@ -2585,6 +2618,10 @@ impl Inkling2Engine {
                 )?;
             }
 
+            if prof {
+                t_sconv_qkvr += sync_ms(s, tp_sc);
+            }
+            let tp_at = Instant::now();
             // KV store + RelPos Sink GQA Attention + sigmoid(gate_a)
             let kv_fmt = eng.opts.kv_format;
             if let Some((pslot, _pos0)) = prefill_seq {
@@ -2744,6 +2781,10 @@ impl Inkling2Engine {
                 }
             }
 
+            if prof {
+                t_attn += sync_ms(s, tp_at);
+            }
+            let tp_wo = Instant::now();
             // O-proj (optional XDNA2 NPU K=3072 prefill offload when TALUS_NPU_DIR is set) + post-attn ShortConv
             let mut npu_done = false;
             if prefill_seq.is_some() && n_tok >= 256 && layer.wo.n_in == 3072 {
@@ -2887,6 +2928,11 @@ impl Inkling2Engine {
             }
 
             // MoE sublayer: residual = cur -> AttnRes mix -> optional FFN loop controller -> ffn_norm
+            if prof {
+                t_wo += sync_ms(s, tp_wo);
+            }
+            let tp_mp = Instant::now();
+            // Save residual for MLP (pre-MLP residual = cur)
             unsafe {
                 hip_ok(
                     hipMemcpyAsync(
@@ -3012,6 +3058,10 @@ impl Inkling2Engine {
                 )?;
             }
 
+            if prof {
+                t_mlp_prep += sync_ms(s, tp_mp);
+            }
+            let tp_moe = Instant::now();
             // MoE Experts: 100% on-GPU grouped NVFP4 / Q8_0 kernels (zero host sync, HIP-graph safe!)
             // for all multi-token prefill/verify (n_tok >= 2), or indirect MMVQ for solo decode.
             let n_ids = n_tok * meta.top_k;
@@ -3022,6 +3072,7 @@ impl Inkling2Engine {
 
             if use_grouped_gpu {
                 let is_nvfp4 = layer.exp_gu.qtype == QuantType::NVFP4;
+                let wmma_bit: i32 = if n_tok >= 32 { 2 } else { 0 };
                 let gu_scale_ptr = layer
                     .exp_gu_scale
                     .as_ref()
@@ -3059,7 +3110,7 @@ impl Inkling2Engine {
                                 meta.n_experts as i32,
                                 d as i32,
                                 (2 * meta.inter) as i32,
-                                1,
+                                1 | wmma_bit,
                                 s as *mut c_void,
                             ),
                             "nvfp4_grouped_mm gu",
@@ -3077,7 +3128,7 @@ impl Inkling2Engine {
                                 meta.n_experts as i32,
                                 d as i32,
                                 (2 * meta.inter) as i32,
-                                1,
+                                1 | wmma_bit,
                                 s as *mut c_void,
                             ),
                             "q8_0_grouped_mm gu",
@@ -3113,7 +3164,7 @@ impl Inkling2Engine {
                                 meta.n_experts as i32,
                                 meta.inter as i32,
                                 d as i32,
-                                0,
+                                wmma_bit,
                                 s as *mut c_void,
                             ),
                             "nvfp4_grouped_mm dn",
@@ -3131,7 +3182,7 @@ impl Inkling2Engine {
                                 meta.n_experts as i32,
                                 meta.inter as i32,
                                 d as i32,
-                                0,
+                                wmma_bit,
                                 s as *mut c_void,
                             ),
                             "q8_0_grouped_mm dn",
@@ -3299,6 +3350,14 @@ impl Inkling2Engine {
                 }
             }
 
+            if prof {
+                if layer.exp_gu.qtype == QuantType::NVFP4 {
+                    t_moe_nvfp4 += sync_ms(s, tp_moe);
+                } else {
+                    t_moe_q8 += sync_ms(s, tp_moe);
+                }
+            }
+            let tp_msc = Instant::now();
             // Post-MLP ShortConv + residual add
             if let Some((pslot, _)) = prefill_seq {
                 let m_tr = if all_logits {
@@ -3357,6 +3416,9 @@ impl Inkling2Engine {
                     ),
                     "cur = residual + m_sconv",
                 )?;
+            }
+            if prof {
+                t_mlp_sconv += sync_ms(s, tp_msc);
             }
             Ok(())
         };
@@ -3529,6 +3591,21 @@ impl Inkling2Engine {
                     }
                 }
             }
+        }
+
+        if prof {
+            let sum = t_attn_res
+                + t_qkv
+                + t_sconv_qkvr
+                + t_attn
+                + t_wo
+                + t_mlp_prep
+                + t_moe_nvfp4
+                + t_moe_q8
+                + t_mlp_sconv;
+            eprintln!(
+                "PROF n_tok={n_tok:4}: total={sum:7.1}ms | res+lc={t_attn_res:6.1} qkv={t_qkv:6.1} sc+qkvr={t_sconv_qkvr:6.1} attn={t_attn:6.1} wo+sc={t_wo:6.1} mlp_prep={t_mlp_prep:6.1} moe_fp4={t_moe_nvfp4:6.1} moe_q8={t_moe_q8:6.1} mlp_sc={t_mlp_sconv:6.1}"
+            );
         }
 
         Ok(())
