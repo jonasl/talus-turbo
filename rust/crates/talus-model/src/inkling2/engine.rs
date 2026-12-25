@@ -92,6 +92,26 @@ fn invalid(reason: impl Into<String>) -> CoreError {
     }
 }
 
+/// Session-file failures carry the same status and published flag as the shared STRSESS API.
+pub type SessionFileResult<T> = std::result::Result<T, (talus_state::SessionStatus, String)>;
+
+fn session_status(error: talus_state::SessionError) -> talus_state::SessionStatus {
+    talus_state::SessionStatus {
+        error,
+        published: false,
+        dir_flush_unsupported: false,
+    }
+}
+
+fn core_session_error(error: CoreError) -> (talus_state::SessionStatus, String) {
+    let kind = match &error {
+        CoreError::OutOfMemory { .. } => talus_state::SessionError::Memory,
+        CoreError::IoError { .. } => talus_state::SessionError::Io,
+        _ => talus_state::SessionError::Invalid,
+    };
+    (session_status(kind), error.to_string())
+}
+
 fn hip_ok(code: hipError_t, op: &str) -> Result<()> {
     if code.is_success() {
         Ok(())
@@ -167,6 +187,122 @@ impl Inkling2ParkedState {
             + sum(&self.sc_attn_hist)
             + sum(&self.sc_mlp_hist)
     }
+}
+
+fn push_u64(buf: &mut Vec<u8>, value: u64) {
+    buf.extend_from_slice(&value.to_le_bytes());
+}
+
+fn write_session_vecs(dst: &mut Vec<u8>, vectors: &[Vec<u8>]) {
+    dst.extend_from_slice(&(vectors.len() as u32).to_le_bytes());
+    for vector in vectors {
+        push_u64(dst, vector.len() as u64);
+        dst.extend_from_slice(vector);
+    }
+}
+
+/// Encode the engine-specific state inside the shared STRSESS container.  The container supplies
+/// the magic, version, fingerprints, checksums, atomic publish, and trailer; this payload is only
+/// the inkling2 token/KV/recurrent state.
+fn encode_session_payload(tokens: &[i32], state: &Inkling2ParkedState) -> Vec<u8> {
+    let mut raw = Vec::with_capacity(state.byte_size() + tokens.len() * 4 + 64);
+    push_u64(&mut raw, state.n_seen as u64);
+    raw.extend_from_slice(&state.kv_format.to_le_bytes());
+    push_u64(&mut raw, tokens.len() as u64);
+    for &token in tokens {
+        raw.extend_from_slice(&token.to_le_bytes());
+    }
+    write_session_vecs(&mut raw, &state.k_swa);
+    write_session_vecs(&mut raw, &state.v_swa);
+    write_session_vecs(&mut raw, &state.k_glob);
+    write_session_vecs(&mut raw, &state.v_glob);
+    write_session_vecs(&mut raw, &state.ks_glob);
+    write_session_vecs(&mut raw, &state.vs_glob);
+    write_session_vecs(&mut raw, &state.sc_k_hist);
+    write_session_vecs(&mut raw, &state.sc_v_hist);
+    write_session_vecs(&mut raw, &state.sc_attn_hist);
+    write_session_vecs(&mut raw, &state.sc_mlp_hist);
+    raw
+}
+
+struct SessionPayloadReader<'a> {
+    raw: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> SessionPayloadReader<'a> {
+    fn take(&mut self, len: usize) -> std::result::Result<&'a [u8], String> {
+        let end = self
+            .pos
+            .checked_add(len)
+            .ok_or_else(|| "session payload length overflow".to_string())?;
+        if end > self.raw.len() {
+            return Err("truncated session payload".to_string());
+        }
+        let out = &self.raw[self.pos..end];
+        self.pos = end;
+        Ok(out)
+    }
+
+    fn u32(&mut self) -> std::result::Result<u32, String> {
+        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+    }
+
+    fn u64(&mut self) -> std::result::Result<u64, String> {
+        Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+    }
+
+    fn vectors(&mut self) -> std::result::Result<Vec<Vec<u8>>, String> {
+        let count = self.u32()? as usize;
+        // Every vector needs at least a u64 length.  Checking before allocation also keeps a
+        // corrupt length from turning into an unbounded host allocation.
+        if count > self.raw.len().saturating_sub(self.pos) / 8 {
+            return Err("invalid session vector count".to_string());
+        }
+        let mut vectors = Vec::with_capacity(count);
+        for _ in 0..count {
+            let len = self.u64()? as usize;
+            vectors.push(self.take(len)?.to_vec());
+        }
+        Ok(vectors)
+    }
+}
+
+fn decode_session_payload(
+    raw: &[u8],
+) -> std::result::Result<(Vec<i32>, Inkling2ParkedState), String> {
+    let mut reader = SessionPayloadReader { raw, pos: 0 };
+    let n_seen = reader.u64()? as usize;
+    let kv_format = reader.u32()? as i32;
+    let n_tokens = reader.u64()? as usize;
+    if n_tokens > (raw.len().saturating_sub(reader.pos)) / 4 {
+        return Err("invalid session token count".to_string());
+    }
+    if n_seen != n_tokens {
+        return Err("session token/state length mismatch".to_string());
+    }
+    let mut tokens = Vec::with_capacity(n_tokens);
+    for _ in 0..n_tokens {
+        tokens.push(reader.u32()? as i32);
+    }
+    let state = Inkling2ParkedState {
+        n_seen,
+        kv_format,
+        k_swa: reader.vectors()?,
+        v_swa: reader.vectors()?,
+        k_glob: reader.vectors()?,
+        v_glob: reader.vectors()?,
+        ks_glob: reader.vectors()?,
+        vs_glob: reader.vectors()?,
+        sc_k_hist: reader.vectors()?,
+        sc_v_hist: reader.vectors()?,
+        sc_attn_hist: reader.vectors()?,
+        sc_mlp_hist: reader.vectors()?,
+    };
+    if reader.pos != raw.len() {
+        return Err("trailing bytes in session payload".to_string());
+    }
+    Ok((tokens, state))
 }
 
 pub struct Inkling2MemFigures {
@@ -1235,100 +1371,77 @@ impl Inkling2Engine {
         Ok(hit.matched_tokens)
     }
 
-    /// Save live session `slot` to a binary session file (`SAVE <path>`).
-    pub fn save_slot_file(&self, slot: usize, path: &Path) -> Result<(usize, u64)> {
-        let Some((tokens, st)) = self.snapshot_slot(slot)? else {
-            return Err(invalid("session is empty"));
-        };
-        let mut out = Vec::with_capacity(st.byte_size() + tokens.len() * 4 + 64);
-        out.extend_from_slice(b"TLINK2S1");
-        out.extend_from_slice(&(st.n_seen as u64).to_le_bytes());
-        out.extend_from_slice(&st.kv_format.to_le_bytes());
-        out.extend_from_slice(&(tokens.len() as u64).to_le_bytes());
-        for &t in &tokens {
-            out.extend_from_slice(&t.to_le_bytes());
-        }
-        let write_vecs = |dst: &mut Vec<u8>, vs: &[Vec<u8>]| {
-            dst.extend_from_slice(&(vs.len() as u32).to_le_bytes());
-            for v in vs {
-                dst.extend_from_slice(&(v.len() as u64).to_le_bytes());
-                dst.extend_from_slice(v);
-            }
-        };
-        write_vecs(&mut out, &st.k_swa);
-        write_vecs(&mut out, &st.v_swa);
-        write_vecs(&mut out, &st.k_glob);
-        write_vecs(&mut out, &st.v_glob);
-        write_vecs(&mut out, &st.ks_glob);
-        write_vecs(&mut out, &st.vs_glob);
-        write_vecs(&mut out, &st.sc_k_hist);
-        write_vecs(&mut out, &st.sc_v_hist);
-        write_vecs(&mut out, &st.sc_attn_hist);
-        write_vecs(&mut out, &st.sc_mlp_hist);
-        std::fs::write(path, &out).map_err(|e| invalid(format!("save {}: {e}", path.display())))?;
-        Ok((st.n_seen, out.len() as u64))
+    fn session_fingerprints(&self) -> (u64, u64) {
+        let m = &self.weights.meta;
+        let model_tag = format!(
+            "inkling2:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}",
+            m.arch,
+            m.n_phys,
+            m.n_visits,
+            m.hidden,
+            m.inter,
+            m.n_head,
+            m.n_kv,
+            m.head_dim,
+            m.d_rel,
+            m.rel_extent,
+            m.swa_win,
+            m.sconv_k,
+            m.block_size,
+            m.n_experts,
+            m.top_k,
+            m.vocab_padded,
+            m.vocab_unpadded,
+            m.n_ctx_train
+        );
+        let cfg_tag = format!(
+            "kv_format={}:swa_ring={}:max_ctx={}",
+            self.opts.kv_format,
+            m.swa_win.max(1024),
+            self.opts.max_ctx
+        );
+        (
+            talus_state::fnv64(model_tag.as_bytes()),
+            talus_state::fnv64(cfg_tag.as_bytes()),
+        )
     }
 
-    /// Restore live session `slot` from a binary session file (`RESTORE <path>`).
-    pub fn restore_slot_file(&mut self, slot: usize, path: &Path) -> Result<(usize, u64)> {
-        let raw =
-            std::fs::read(path).map_err(|e| invalid(format!("restore {}: {e}", path.display())))?;
-        if raw.len() < 28 || &raw[..8] != b"TLINK2S1" {
-            return Err(invalid("invalid inkling2 session file header"));
+    /// Save live session `slot` in the shared checksummed `STRSESS\x01` container.
+    pub fn save_slot_file(&self, slot: usize, path: &Path) -> SessionFileResult<(usize, u64)> {
+        let Some((tokens, st)) = self.snapshot_slot(slot).map_err(core_session_error)? else {
+            return Err((
+                session_status(talus_state::SessionError::Invalid),
+                "session is empty (nothing to SAVE)".to_string(),
+            ));
+        };
+        let raw = encode_session_payload(&tokens, &st);
+        let (model_fp, config_fp) = self.session_fingerprints();
+        let (written, _status) =
+            talus_state::write_session_container(path, model_fp, config_fp, &raw)?;
+        Ok((st.n_seen, written))
+    }
+
+    /// Restore a shared `STRSESS\x01` session file into `slot`, verifying both fingerprints and
+    /// all container/payload checksums before touching GPU state.
+    pub fn restore_slot_file(
+        &mut self,
+        slot: usize,
+        path: &Path,
+    ) -> SessionFileResult<(usize, u64)> {
+        let (model_fp, config_fp) = self.session_fingerprints();
+        let (raw, total_bytes) = talus_state::read_session_container(path, model_fp, config_fp)
+            .map_err(|(error, why)| (session_status(error), why))?;
+        let (tokens, st) = decode_session_payload(&raw)
+            .map_err(|why| (session_status(talus_state::SessionError::Invalid), why))?;
+        if st.n_seen == 0 || st.n_seen > self.opts.max_ctx {
+            return Err((
+                session_status(talus_state::SessionError::Invalid),
+                format!("invalid restored session length {}", st.n_seen),
+            ));
         }
-        let mut pos = 8usize;
-        let read_u32 = |p: &mut usize| -> Result<u32> {
-            if *p + 4 > raw.len() {
-                return Err(invalid("truncated session file"));
-            }
-            let v = u32::from_le_bytes(raw[*p..*p + 4].try_into().unwrap());
-            *p += 4;
-            Ok(v)
-        };
-        let read_u64 = |p: &mut usize| -> Result<u64> {
-            if *p + 8 > raw.len() {
-                return Err(invalid("truncated session file"));
-            }
-            let v = u64::from_le_bytes(raw[*p..*p + 8].try_into().unwrap());
-            *p += 8;
-            Ok(v)
-        };
-        let n_seen = read_u64(&mut pos)? as usize;
-        let kv_format = read_u32(&mut pos)? as i32;
-        let n_tok = read_u64(&mut pos)? as usize;
-        let mut tokens = Vec::with_capacity(n_tok);
-        for _ in 0..n_tok {
-            tokens.push(read_u32(&mut pos)? as i32);
-        }
-        let read_vecs = |p: &mut usize| -> Result<Vec<Vec<u8>>> {
-            let n = read_u32(p)? as usize;
-            let mut out = Vec::with_capacity(n);
-            for _ in 0..n {
-                let len = read_u64(p)? as usize;
-                if *p + len > raw.len() {
-                    return Err(invalid("truncated session blob"));
-                }
-                out.push(raw[*p..*p + len].to_vec());
-                *p += len;
-            }
-            Ok(out)
-        };
-        let st = Inkling2ParkedState {
-            n_seen,
-            kv_format,
-            k_swa: read_vecs(&mut pos)?,
-            v_swa: read_vecs(&mut pos)?,
-            k_glob: read_vecs(&mut pos)?,
-            v_glob: read_vecs(&mut pos)?,
-            ks_glob: read_vecs(&mut pos)?,
-            vs_glob: read_vecs(&mut pos)?,
-            sc_k_hist: read_vecs(&mut pos)?,
-            sc_v_hist: read_vecs(&mut pos)?,
-            sc_attn_hist: read_vecs(&mut pos)?,
-            sc_mlp_hist: read_vecs(&mut pos)?,
-        };
-        self.restore_state_into_slot(slot, tokens, &st)?;
-        Ok((n_seen, raw.len() as u64))
+        self.restore_state_into_slot(slot, tokens, &st)
+            .map_err(core_session_error)?;
+        Ok((st.n_seen, total_bytes))
     }
 
     /// Quantize `x_f32` ONCE and project against multiple weight matrices sharing the same input
@@ -4936,5 +5049,45 @@ impl Inkling2Engine {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod session_payload_tests {
+    use super::*;
+
+    fn parked_state() -> Inkling2ParkedState {
+        Inkling2ParkedState {
+            n_seen: 3,
+            kv_format: TKI_KV_F16,
+            k_swa: vec![vec![1, 2, 3]],
+            v_swa: vec![vec![4, 5]],
+            k_glob: Vec::new(),
+            v_glob: Vec::new(),
+            ks_glob: Vec::new(),
+            vs_glob: Vec::new(),
+            sc_k_hist: vec![vec![6, 7, 8, 9]],
+            sc_v_hist: Vec::new(),
+            sc_attn_hist: Vec::new(),
+            sc_mlp_hist: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn payload_roundtrip_and_trailing_data_rejection() {
+        let tokens = vec![10, 11, 12];
+        let state = parked_state();
+        let raw = encode_session_payload(&tokens, &state);
+        let (decoded_tokens, decoded) = decode_session_payload(&raw).unwrap();
+        assert_eq!(decoded_tokens, tokens);
+        assert_eq!(decoded.n_seen, state.n_seen);
+        assert_eq!(decoded.kv_format, state.kv_format);
+        assert_eq!(decoded.k_swa, state.k_swa);
+        assert_eq!(decoded.v_swa, state.v_swa);
+        assert_eq!(decoded.sc_k_hist, state.sc_k_hist);
+
+        let mut with_trailing = raw;
+        with_trailing.push(0);
+        assert!(decode_session_payload(&with_trailing).is_err());
     }
 }

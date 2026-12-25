@@ -110,17 +110,45 @@ pub fn write_badm_line(
     out.flush()
 }
 
+/// The completion census for a `BPREFILL` admission.
+///
+/// `prompt_tokens` is the complete prompt length, while `reuse` and `fresh` describe how that
+/// prompt was divided between the restored prefix and tokens computed by this engine.  Keeping the
+/// census explicit prevents a cache hit from being mistaken for freshly computed prefill work.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BatchPrefillDoneStats {
+    pub prompt_tokens: usize,
+    pub prefill_ms: f64,
+    pub decode_ms: f64,
+    pub finish: &'static str,
+    pub reuse: usize,
+    pub fresh: usize,
+}
+
+/// Optional speculative-draft counters appended to a slot's `BDONE` line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BatchDraftStats {
+    pub accepted: usize,
+    pub offered: usize,
+}
+
 /// Emits a `BPP <slot> <done> <total> <ms> <tps>` prefill progress line (drives TUI live prefill
 /// rate and ETA) and flushes `out`.
+///
+/// `done` is cumulative and includes `reuse`; the reported rate is computed from only the fresh
+/// tokens, `done - reuse`, over the compute window.  This is the BPREFILL counterpart of the solo
+/// `PP` line, whose server-side progress accounting adds the resume count itself.
 pub fn write_bpp_line(
     out: &mut (impl Write + ?Sized),
     slot: usize,
     done: usize,
     total: usize,
     elapsed_ms: f64,
+    reuse: usize,
 ) -> std::io::Result<()> {
+    let fresh = done.saturating_sub(reuse);
     let tps = if elapsed_ms > 0.0 {
-        (done as f64) * 1000.0 / elapsed_ms
+        (fresh as f64) * 1000.0 / elapsed_ms
     } else {
         0.0
     };
@@ -128,24 +156,65 @@ pub fn write_bpp_line(
     out.flush()
 }
 
-/// Emits a `BRESUME <slot> <reused_tokens>` prefix-reuse notice and flushes `out`.
-pub fn write_bresume_line(
+/// Emits a `BPRESUME <slot> <reused_tokens>` prefix-reuse notice and flushes `out`.
+pub fn write_bpresume_line(
     out: &mut (impl Write + ?Sized),
     slot: usize,
     reused: usize,
 ) -> std::io::Result<()> {
-    writeln!(out, "BRESUME {slot} {reused}")?;
+    writeln!(out, "BPRESUME {slot} {reused}")?;
     out.flush()
 }
 
-/// Emits a `BPDONE <slot> <prompt_tokens> <prefill_ms>` completion line for `BPREFILL` and flushes.
+/// Emits the full `BPDONE <slot> <pf_n> <pf_ms> <dec_ms> <finish> <resume> <fresh>` line for a
+/// `BPREFILL` admission and flushes `out`.
 pub fn write_bpdone_line(
     out: &mut (impl Write + ?Sized),
     slot: usize,
-    prompt_tokens: usize,
-    prefill_ms: f64,
+    stats: &BatchPrefillDoneStats,
 ) -> std::io::Result<()> {
-    writeln!(out, "BPDONE {slot} {prompt_tokens} {prefill_ms:.1}")?;
+    writeln!(
+        out,
+        "BPDONE {} {} {:.1} {:.1} {} {} {}",
+        slot,
+        stats.prompt_tokens,
+        stats.prefill_ms,
+        stats.decode_ms,
+        stats.finish,
+        stats.reuse,
+        stats.fresh
+    )?;
+    out.flush()
+}
+
+/// Emits the first-token `BPT <slot> <tok>` line of a `BPREFILL` admission and flushes `out`.
+pub fn write_bpt_line(
+    out: &mut (impl Write + ?Sized),
+    slot: usize,
+    tok: i32,
+) -> std::io::Result<()> {
+    writeln!(out, "BPT {slot} {tok}")?;
+    out.flush()
+}
+
+/// Emits `BPADMIT <slot> <cont>` and flushes `out`.  `cont` tells the server whether the slot
+/// continues decoding after the admission handshake.
+pub fn write_bpadmit_line(
+    out: &mut (impl Write + ?Sized),
+    slot: usize,
+    cont: bool,
+) -> std::io::Result<()> {
+    writeln!(out, "BPADMIT {slot} {}", usize::from(cont))?;
+    out.flush()
+}
+
+/// Emits a `BPERR <slot> <message>` BPREFILL failure and flushes `out`.
+pub fn write_bp_err_line(
+    out: &mut (impl Write + ?Sized),
+    slot: usize,
+    msg: &str,
+) -> std::io::Result<()> {
+    writeln!(out, "BPERR {slot} {msg}")?;
     out.flush()
 }
 
@@ -159,15 +228,22 @@ pub fn write_bt_line(
     out.flush()
 }
 
-/// Emits a `BDONE <slot> <gen_tokens> <reason> <gen_ms>` completion line and flushes `out`.
+/// Emits a `BDONE <slot> <gen_tokens> <reason> <gen_ms> [<draft_accepted> <draft_offered>]`
+/// completion line and flushes `out`.  Draft counters are omitted entirely when `draft` is `None`;
+/// when present, both fields are emitted so the server can distinguish them from older engines.
 pub fn write_bdone_line(
     out: &mut (impl Write + ?Sized),
     slot: usize,
     gen_tokens: usize,
     reason: &str,
     gen_ms: f64,
+    draft: Option<BatchDraftStats>,
 ) -> std::io::Result<()> {
-    writeln!(out, "BDONE {slot} {gen_tokens} {reason} {gen_ms:.1}")?;
+    write!(out, "BDONE {slot} {gen_tokens} {reason} {gen_ms:.1}")?;
+    if let Some(draft) = draft {
+        write!(out, " {} {}", draft.accepted, draft.offered)?;
+    }
+    writeln!(out)?;
     out.flush()
 }
 
@@ -246,11 +322,40 @@ mod tests {
     #[test]
     fn formats_batch_wire_events() {
         let mut buf = Vec::new();
-        write_bresume_line(&mut buf, 1, 512).unwrap();
-        write_bpp_line(&mut buf, 1, 1024, 2048, 500.0).unwrap();
-        write_bpdone_line(&mut buf, 1, 2048, 1000.0).unwrap();
+        write_bpresume_line(&mut buf, 1, 512).unwrap();
+        // Only 512 of the 1024 cumulative tokens are fresh; the golden rate is therefore 1024,
+        // not the 2048 tokens/s produced by dividing the cumulative count.
+        write_bpp_line(&mut buf, 1, 1024, 2048, 500.0, 512).unwrap();
+        write_bpdone_line(
+            &mut buf,
+            1,
+            &BatchPrefillDoneStats {
+                prompt_tokens: 2048,
+                prefill_ms: 1000.0,
+                decode_ms: 2.5,
+                finish: "length",
+                reuse: 512,
+                fresh: 1536,
+            },
+        )
+        .unwrap();
+        write_bpt_line(&mut buf, 1, 42).unwrap();
+        write_bpadmit_line(&mut buf, 1, true).unwrap();
         write_bt_line(&mut buf, 1, 42).unwrap();
-        write_bdone_line(&mut buf, 1, 16, "stop", 250.5).unwrap();
+        write_bdone_line(
+            &mut buf,
+            1,
+            16,
+            "stop",
+            250.5,
+            Some(BatchDraftStats {
+                accepted: 3,
+                offered: 5,
+            }),
+        )
+        .unwrap();
+        write_bdone_line(&mut buf, 2, 4, "length", 10.0, None).unwrap();
+        write_bp_err_line(&mut buf, 3, "prefill failed").unwrap();
         write_bevict_line(&mut buf, 1).unwrap();
         write_slot_err_line(&mut buf, 1, true, "oops").unwrap();
         write_slot_err_line(&mut buf, 0, false, "solo oops").unwrap();
@@ -258,11 +363,15 @@ mod tests {
         write_evict_reply(&mut buf, true).unwrap();
         assert_eq!(
             String::from_utf8(buf).unwrap(),
-            "BRESUME 1 512\n\
-             BPP 1 1024 2048 500.0 2048.0\n\
-             BPDONE 1 2048 1000.0\n\
+            "BPRESUME 1 512\n\
+             BPP 1 1024 2048 500.0 1024.0\n\
+             BPDONE 1 2048 1000.0 2.5 length 512 1536\n\
+             BPT 1 42\n\
+             BPADMIT 1 1\n\
              BT 1 42\n\
-             BDONE 1 16 stop 250.5\n\
+             BDONE 1 16 stop 250.5 3 5\n\
+             BDONE 2 4 length 10.0\n\
+             BPERR 3 prefill failed\n\
              BEVICT 1\n\
              BERR 1 oops\n\
              ERR solo oops\n\

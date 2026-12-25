@@ -11,16 +11,19 @@ use std::time::Instant;
 use talus_mem::probe::{parse_meminfo, probe_mem_figures};
 use talus_sched::{
     batch::{serve_batched_stdio, BatchedEngineBackend, LoopTimers, ServeStartup, SlotCommand},
-    parse_gen_line, write_badm_line, write_bdone_line, write_bevict_line, write_bpdone_line,
-    write_bpp_line, write_bresume_line, write_bt_line, write_done_line, write_evict_reply,
-    write_mem_line, write_pool_line, write_pp_line, write_resume_line, write_shrunk_line,
-    write_slot_err_line, write_token_line, DecodeInterleaver, DoneStats, InputQueue, PrefillCand,
+    parse_gen_line, write_badm_line, write_bdone_line, write_bevict_line, write_bp_err_line,
+    write_bpadmit_line, write_bpdone_line, write_bpp_line, write_bpresume_line, write_bpt_line,
+    write_bt_line, write_done_line, write_evict_reply, write_mem_line, write_pool_line,
+    write_pp_line, write_resume_line, write_shrunk_line, write_slot_err_line, write_token_line,
+    BatchDraftStats, BatchPrefillDoneStats, DecodeInterleaver, DoneStats, InputQueue, PrefillCand,
     PrefillScheduler,
 };
 use talus_spec::confpre::ConfPrefix;
 use talus_spec::sampling::{sample_from_logits, Mt19937_64, SampCfg};
 use talus_spec::{copy_cfg_from_env, copy_enabled, CopyProposer};
-use talus_state::session_file::{format_restored_line, format_saved_line};
+use talus_state::session_file::{
+    format_restored_line, format_saved_line, format_serr_line, SessionError, SessionStatus,
+};
 use talus_text::json_grammar::Matcher;
 
 use crate::grammar::{self, GrammarCtx};
@@ -228,6 +231,35 @@ fn parse_args(argv: &[String]) -> Result<Inkling2Cli, String> {
     })
 }
 
+fn protocol_error_text(msg: &str) -> &str {
+    msg.strip_prefix("ERR ")
+        .or_else(|| msg.strip_prefix("BERR "))
+        .unwrap_or(msg)
+}
+
+fn write_start_error(
+    out: &mut dyn Write,
+    slot: usize,
+    is_bprefill: bool,
+    msg: &str,
+) -> io::Result<()> {
+    if is_bprefill {
+        write_bp_err_line(out, slot, protocol_error_text(msg))
+    } else {
+        // BGEN is admitted on the control lines; its errors must be ERR, not a slot-routed BERR.
+        write_slot_err_line(out, slot, false, protocol_error_text(msg))
+    }
+}
+
+fn write_session_error(out: &mut dyn Write, status: SessionStatus, why: &str) -> io::Result<()> {
+    writeln!(
+        out,
+        "{}",
+        format_serr_line(status.error, status.published, why)
+    )?;
+    out.flush()
+}
+
 fn sample_or_grammar(
     logits: &[f32],
     samp: &SampCfg,
@@ -251,7 +283,7 @@ struct ActiveSlot {
     is_prefill_only: bool,
     prompt: Vec<i32>,
     prefill_pos: usize,
-    prefill_t0: Instant,
+    reuse: usize,
     admit_t0: Instant,
     decode_t0: Option<Instant>,
     max_new: usize,
@@ -266,6 +298,26 @@ struct ActiveSlot {
     copy_proposer: Option<CopyProposer>,
     spec_accepted: i64,
     spec_offered: i64,
+}
+
+fn done_stats_for(
+    st: &ActiveSlot,
+    prompt_ms: f64,
+    decode_ms: f64,
+    reason: &'static str,
+) -> DoneStats {
+    let prompt_tokens = st.prompt.len();
+    DoneStats {
+        produced: st.generated.len() as i64,
+        prompt_tokens,
+        prompt_ms,
+        decode_ms,
+        finish: reason,
+        accepted: st.spec_accepted,
+        offered: st.spec_offered,
+        reuse: st.reuse,
+        fresh: prompt_tokens.saturating_sub(st.reuse) as i64,
+    }
 }
 
 struct Inkling2Backend {
@@ -311,20 +363,15 @@ impl Inkling2Backend {
         cmd_rest: &str,
         out: &mut dyn Write,
     ) -> io::Result<()> {
-        let line = if is_batch {
-            // BGEN <slot> <max_new> [k=v...] <ids>
-            format!("GEN {cmd_rest}")
-        } else {
-            format!("GEN {cmd_rest}")
-        };
-        let parsed = match parse_gen_line(&line) {
+        // Both BGEN and BPREFILL carry the real generation budget.  In particular, BPREFILL must
+        // not synthesize `GEN 0`: the shared parser rejects that, and the server expects the first
+        // token and BPADMIT handshake from this command.
+        let parsed = match parse_gen_line(&format!("GEN {cmd_rest}")) {
             Ok(g) => g,
-            Err(e) => {
-                return write_slot_err_line(out, slot, is_batch, &e);
-            }
+            Err(e) => return write_start_error(out, slot, is_prefill_only, &e),
         };
         if parsed.prompt_ids.is_empty() {
-            return write_slot_err_line(out, slot, is_batch, "empty prompt");
+            return write_start_error(out, slot, is_prefill_only, "empty prompt");
         }
 
         // Strict prefix reuse check (only safe if prompt extends seen_tokens without rewind,
@@ -350,17 +397,21 @@ impl Inkling2Backend {
                 }
                 _ => {
                     if let Err(e) = self.eng.reset_slot(slot) {
-                        return write_slot_err_line(out, slot, is_batch, &e.to_string());
+                        return write_start_error(out, slot, is_prefill_only, &e.to_string());
                     }
                 }
             }
         }
-        if reuse > 0 {
-            if is_batch {
-                write_bresume_line(out, slot, reuse)?;
-            } else {
-                write_resume_line(out, reuse)?;
+        // A generation always needs at least one uncached token from which to sample logits.  Also
+        // reject an inconsistent restored state rather than advancing from a position that does not
+        // match the session's actual token count.
+        if reuse >= parsed.prompt_ids.len()
+            || (reuse > 0 && self.eng.sessions[slot].n_seen != reuse)
+        {
+            if let Err(e) = self.eng.reset_slot(slot) {
+                return write_start_error(out, slot, is_prefill_only, &e.to_string());
             }
+            reuse = 0;
         }
 
         let samp = SampCfg {
@@ -378,21 +429,21 @@ impl Inkling2Backend {
                 Some(gctx) => match gctx.matcher(schema_json) {
                     Ok(m) => Some(m),
                     Err(e) => {
-                        if is_batch {
-                            writeln!(out, "BERR {slot} json_schema: {e}")?;
-                        } else {
-                            writeln!(out, "ERR json_schema: {e}")?;
-                        }
-                        return out.flush();
+                        return write_start_error(
+                            out,
+                            slot,
+                            is_prefill_only,
+                            &format!("json_schema: {e}"),
+                        );
                     }
                 },
                 None => {
-                    if is_batch {
-                        writeln!(out, "BERR {slot} json_schema unavailable")?;
-                    } else {
-                        writeln!(out, "ERR json_schema unavailable")?;
-                    }
-                    return out.flush();
+                    return write_start_error(
+                        out,
+                        slot,
+                        is_prefill_only,
+                        "json_schema unavailable",
+                    );
                 }
             }
         } else {
@@ -408,32 +459,27 @@ impl Inkling2Backend {
             None
         };
 
-        let mut prompt = parsed.prompt_ids;
-        // For BPREFILL, prefill all but the final token so the subsequent BGEN with the same
-        // prompt gets an exact (N-1) prefix hit and computes logits from the final 1 token
-        // without triggering a ConversationCache park/reset/re-prefill.
-        if is_prefill_only && prompt.len() > 1 {
-            prompt.pop();
-        }
-        let max_new = if is_prefill_only {
-            0
-        } else {
-            parsed.max_new.max(0) as usize
-        };
-        if is_prefill_only && reuse >= prompt.len() {
-            write_bpdone_line(out, slot, prompt.len() + 1, 0.0)?;
-            return Ok(());
+        // BPREFILL uses the slot wire from the outset.  BGEN, in contrast, is admitted through the
+        // control lines and therefore reports RESUME/PP/T/DONE/BADM there.
+        if is_prefill_only {
+            write_bpresume_line(out, slot, reuse)?;
+            if reuse > 0 {
+                write_bpp_line(out, slot, reuse, parsed.prompt_ids.len(), 0.0, reuse)?;
+            }
+        } else if reuse > 0 {
+            write_resume_line(out, reuse)?;
         }
 
+        let started = Instant::now();
         self.slots[slot] = Some(ActiveSlot {
             is_batch,
             is_prefill_only,
-            prompt,
+            prompt: parsed.prompt_ids,
             prefill_pos: reuse,
-            prefill_t0: Instant::now(),
-            admit_t0: Instant::now(),
+            reuse,
+            admit_t0: started,
             decode_t0: None,
-            max_new,
+            max_new: parsed.max_new.max(0) as usize,
             generated: Vec::new(),
             next_tok: None,
             samp,
@@ -446,6 +492,57 @@ impl Inkling2Backend {
             spec_accepted: 0,
             spec_offered: 0,
         });
+        self.mem_dirty = true;
+        Ok(())
+    }
+
+    /// Close a BPREFILL admission after its prefill (and optional first token) has been produced.
+    /// A continuing leg switches from BPDONE/BPADMIT to the slot's BT/BDONE protocol.
+    fn admit_bprefill(
+        &mut self,
+        slot: usize,
+        finish: &'static str,
+        cont: bool,
+        out: &mut dyn Write,
+    ) -> io::Result<()> {
+        let stats = {
+            let a = self.slots[slot].as_ref().unwrap();
+            BatchPrefillDoneStats {
+                prompt_tokens: a.prompt.len(),
+                prefill_ms: a.prefill_ms,
+                decode_ms: 0.0,
+                finish,
+                reuse: a.reuse,
+                fresh: a.prompt.len().saturating_sub(a.reuse),
+            }
+        };
+        write_bpdone_line(out, slot, &stats)?;
+        write_bpadmit_line(out, slot, cont)?;
+        if cont {
+            self.slots[slot].as_mut().unwrap().is_prefill_only = false;
+        } else {
+            self.slots[slot] = None;
+            self.mem_dirty = true;
+        }
+        Ok(())
+    }
+
+    /// Close a BGEN admission on the control lines.  This is used when no first token can be
+    /// produced, so no slot-level BDONE will follow.
+    fn close_bgen_admission(
+        &mut self,
+        slot: usize,
+        finish: &'static str,
+        prompt_ms: f64,
+        out: &mut dyn Write,
+    ) -> io::Result<()> {
+        let stats = {
+            let a = self.slots[slot].as_ref().unwrap();
+            done_stats_for(a, prompt_ms, 0.0, finish)
+        };
+        write_done_line(out, &stats)?;
+        write_badm_line(out, slot, false)?;
+        self.slots[slot] = None;
         self.mem_dirty = true;
         Ok(())
     }
@@ -463,35 +560,76 @@ impl Inkling2Backend {
                 .map_or(0.0, |t0| t0.elapsed().as_secs_f64() * 1000.0);
             let p_tok = st.prompt.len();
             if st.is_prefill_only {
-                write_bpdone_line(out, slot, p_tok, st.prefill_ms)?;
+                // A BPREFILL that ends before its first token still has to settle the server's
+                // admission handshake.  No BDONE follows in this case.
+                write_bpdone_line(
+                    out,
+                    slot,
+                    &BatchPrefillDoneStats {
+                        prompt_tokens: p_tok,
+                        prefill_ms: st.prefill_ms,
+                        decode_ms: 0.0,
+                        finish: reason,
+                        reuse: st.reuse,
+                        fresh: p_tok.saturating_sub(st.reuse),
+                    },
+                )?;
+                write_bpadmit_line(out, slot, false)?;
+            } else if st.is_batch && st.decode_t0.is_none() {
+                // BGEN is still on its control-line admission.  DONE + BADM 0 closes it without
+                // leaving a slot leg for the server's pump to wait on.
+                let stats = done_stats_for(&st, st.prefill_ms, gen_ms, reason);
+                write_done_line(out, &stats)?;
+                write_badm_line(out, slot, false)?;
             } else if st.is_batch {
-                if st.spec_offered > 0 {
-                    writeln!(
-                        out,
-                        "BDONE {slot} {gen_n} {reason} {gen_ms:.1} {} {}",
-                        st.spec_accepted, st.spec_offered
-                    )?;
-                    out.flush()?;
+                let draft = if st.spec_offered > 0 {
+                    Some(BatchDraftStats {
+                        accepted: st.spec_accepted.max(0) as usize,
+                        offered: st.spec_offered as usize,
+                    })
                 } else {
-                    write_bdone_line(out, slot, gen_n, reason, gen_ms)?;
-                }
-            } else {
-                let stats = DoneStats {
-                    produced: gen_n as i64,
-                    prompt_tokens: p_tok,
-                    prompt_ms: st.prefill_ms,
-                    decode_ms: gen_ms,
-                    finish: reason,
-                    accepted: st.spec_accepted,
-                    offered: st.spec_offered,
-                    reuse: 0,
-                    fresh: p_tok as i64,
+                    None
                 };
+                write_bdone_line(out, slot, gen_n, reason, gen_ms, draft)?;
+            } else {
+                let stats = done_stats_for(&st, st.prefill_ms, gen_ms, reason);
                 write_done_line(out, &stats)?;
             }
             self.mem_dirty = true;
         }
         Ok(())
+    }
+
+    /// Fail a slot using the protocol phase that owns it.  BPREFILL failures belong on BPERR,
+    /// BGEN admission failures on the control-line ERR, and an already-admitted batch leg ends
+    /// with BDONE so the server's pump cannot wait forever.
+    fn fail_slot(&mut self, slot: usize, msg: &str, out: &mut dyn Write) -> io::Result<()> {
+        let Some((is_bprefill, is_batch_admission, is_batch)) =
+            self.slots[slot].as_ref().map(|st| {
+                (
+                    st.is_prefill_only,
+                    st.is_batch && !st.is_prefill_only && st.decode_t0.is_none(),
+                    st.is_batch,
+                )
+            })
+        else {
+            return write_slot_err_line(out, slot, false, msg);
+        };
+        if is_bprefill {
+            self.slots[slot] = None;
+            self.mem_dirty = true;
+            write_bp_err_line(out, slot, msg)
+        } else if is_batch_admission {
+            self.slots[slot] = None;
+            self.mem_dirty = true;
+            write_slot_err_line(out, slot, false, msg)
+        } else if is_batch {
+            self.finish_slot(slot, "error", out)
+        } else {
+            self.slots[slot] = None;
+            self.mem_dirty = true;
+            write_slot_err_line(out, slot, false, msg)
+        }
     }
 }
 
@@ -535,12 +673,12 @@ impl BatchedEngineBackend for Inkling2Backend {
             }
             SlotCommand::BStop(Some(s)) => {
                 if s < self.slots.len() {
-                    self.finish_slot(s, "stop", out)?;
+                    self.finish_slot(s, "cancel", out)?;
                 }
             }
             SlotCommand::BStop(None) => {
                 for s in 0..self.slots.len() {
-                    self.finish_slot(s, "stop", out)?;
+                    self.finish_slot(s, "cancel", out)?;
                 }
             }
             SlotCommand::Clear | SlotCommand::Reset => {
@@ -570,29 +708,49 @@ impl BatchedEngineBackend for Inkling2Backend {
                 }
             }
             SlotCommand::Save(path) => {
-                let t0 = Instant::now();
-                match self.eng.save_slot_file(0, std::path::Path::new(path)) {
-                    Ok((n, bytes)) => {
-                        let ms = t0.elapsed().as_secs_f64() * 1000.0;
-                        writeln!(out, "{}", format_saved_line(n, bytes, ms))?;
-                        out.flush()?;
-                    }
-                    Err(e) => {
-                        write_slot_err_line(out, 0, false, &e.to_string())?;
+                if path.is_empty() {
+                    write_session_error(
+                        out,
+                        SessionStatus {
+                            error: SessionError::Invalid,
+                            published: false,
+                            dir_flush_unsupported: false,
+                        },
+                        "missing path",
+                    )?;
+                } else {
+                    let t0 = Instant::now();
+                    match self.eng.save_slot_file(0, std::path::Path::new(path)) {
+                        Ok((n, bytes)) => {
+                            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                            writeln!(out, "{}", format_saved_line(n, bytes, ms))?;
+                            out.flush()?;
+                        }
+                        Err((status, why)) => write_session_error(out, status, &why)?,
                     }
                 }
             }
             SlotCommand::Restore(path) => {
-                let t0 = Instant::now();
-                match self.eng.restore_slot_file(0, std::path::Path::new(path)) {
-                    Ok((n, bytes)) => {
-                        let ms = t0.elapsed().as_secs_f64() * 1000.0;
-                        writeln!(out, "{}", format_restored_line(n, bytes, ms))?;
-                        out.flush()?;
-                        self.mem_dirty = true;
-                    }
-                    Err(e) => {
-                        write_slot_err_line(out, 0, false, &e.to_string())?;
+                if path.is_empty() {
+                    write_session_error(
+                        out,
+                        SessionStatus {
+                            error: SessionError::Invalid,
+                            published: false,
+                            dir_flush_unsupported: false,
+                        },
+                        "missing path",
+                    )?;
+                } else {
+                    let t0 = Instant::now();
+                    match self.eng.restore_slot_file(0, std::path::Path::new(path)) {
+                        Ok((n, bytes)) => {
+                            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                            writeln!(out, "{}", format_restored_line(n, bytes, ms))?;
+                            out.flush()?;
+                            self.mem_dirty = true;
+                        }
+                        Err((status, why)) => write_session_error(out, status, &why)?,
                     }
                 }
             }
@@ -652,31 +810,49 @@ impl BatchedEngineBackend for Inkling2Backend {
                 self.start_slot(0, false, false, rest, out)?;
             }
             SlotCommand::BGen { rest, .. } => {
-                if let Some((slot_str, after)) = rest.split_once(char::is_whitespace) {
-                    if let Ok(slot) = slot_str.trim().parse::<usize>() {
-                        if slot < self.slots.len() {
-                            self.start_slot(slot, true, false, after.trim_start(), out)?;
-                        } else {
-                            writeln!(out, "BERR {slot} slot out of range")?;
-                            out.flush()?;
-                        }
-                    }
+                let Some((slot_str, after)) = rest.split_once(char::is_whitespace) else {
+                    write_slot_err_line(out, 0, false, "BGEN: missing slot")?;
+                    return Ok(true);
+                };
+                let Ok(slot) = slot_str.trim().parse::<usize>() else {
+                    write_slot_err_line(out, 0, false, &format!("BGEN: invalid slot {slot_str}"))?;
+                    return Ok(true);
+                };
+                if slot >= self.slots.len() {
+                    write_slot_err_line(out, slot, false, &format!("slot {slot} out of range"))?;
+                    return Ok(true);
                 }
+                if self.slots[slot].is_some() {
+                    write_start_error(out, slot, false, "slot is busy")?;
+                    return Ok(true);
+                }
+                self.start_slot(slot, true, false, after.trim_start(), out)?;
             }
             SlotCommand::BPrefill(rest) => {
-                if let Some((slot_str, after)) = rest.split_once(char::is_whitespace) {
-                    if let Ok(slot) = slot_str.trim().parse::<usize>() {
-                        if slot < self.slots.len() {
-                            self.start_slot(
-                                slot,
-                                true,
-                                true,
-                                &format!("0 {}", after.trim_start()),
-                                out,
-                            )?;
-                        }
-                    }
+                let mut parts = rest.split_whitespace();
+                let Some(slot_str) = parts.next() else {
+                    writeln!(out, "ERR BPREFILL: missing slot")?;
+                    out.flush()?;
+                    return Ok(true);
+                };
+                let Ok(slot) = slot_str.parse::<usize>() else {
+                    writeln!(out, "ERR BPREFILL: invalid slot {slot_str}")?;
+                    out.flush()?;
+                    return Ok(true);
+                };
+                if slot >= self.slots.len() {
+                    write_bp_err_line(out, slot, &format!("slot {slot} out of range"))?;
+                    return Ok(true);
                 }
+                if self.slots[slot].is_some() {
+                    write_bp_err_line(out, slot, &format!("slot {slot} is busy"))?;
+                    return Ok(true);
+                }
+                let after = rest
+                    .split_once(char::is_whitespace)
+                    .map(|(_, after)| after.trim_start())
+                    .unwrap_or("");
+                self.start_slot(slot, true, true, after, out)?;
             }
             _ => {}
         }
@@ -702,8 +878,8 @@ impl BatchedEngineBackend for Inkling2Backend {
                         slot: idx,
                         rem: a.prompt.len() - a.prefill_pos,
                         done: a.prefill_pos,
-                        reuse: 0,
-                        tail_off: a.prefill_pos,
+                        reuse: a.reuse,
+                        tail_off: a.prefill_pos.saturating_sub(a.reuse),
                         kv_growth: a.prompt.len().saturating_sub(self.eng.sessions[idx].n_seen),
                         wait_secs: now.duration_since(a.admit_t0).as_secs_f64(),
                     })
@@ -742,41 +918,29 @@ impl BatchedEngineBackend for Inkling2Backend {
                     )
                 };
                 let res = self.eng.prefill_chunk(s, &slice, is_last, None);
-                self.interleaver.on_prefill_work(
-                    chunk_t0.elapsed().as_secs_f64() * 1000.0,
-                    has_dec,
-                    false,
-                );
+                let chunk_ms = chunk_t0.elapsed().as_secs_f64() * 1000.0;
+                self.interleaver.on_prefill_work(chunk_ms, has_dec, false);
                 match res {
                     Ok(maybe_logits) => {
                         let a = self.slots[s].as_mut().unwrap();
                         a.prefill_pos += slice.len();
-                        let ms = a.prefill_t0.elapsed().as_secs_f64() * 1000.0;
+                        let ms = a.prefill_ms + chunk_ms;
+                        a.prefill_ms = ms;
                         if a.is_prefill_only {
-                            write_bpp_line(out, s, a.prefill_pos, total_prompt, ms)?;
+                            write_bpp_line(out, s, a.prefill_pos, total_prompt, ms, a.reuse)?;
                         } else {
-                            write_pp_line(out, a.prefill_pos as i64, total_prompt as i64, ms)?;
+                            // The server adds RESUME to PP's fresh-token count itself.
+                            let fresh = a.prefill_pos.saturating_sub(a.reuse);
+                            write_pp_line(out, fresh as i64, total_prompt as i64, ms)?;
                         }
                         if is_last {
                             a.prefill_ms = ms;
                             a.decode_t0 = Some(Instant::now());
                             if a.max_new == 0 {
-                                if a.is_batch && !a.is_prefill_only {
-                                    let stats = DoneStats {
-                                        produced: 0,
-                                        prompt_tokens: total_prompt,
-                                        prompt_ms: ms,
-                                        decode_ms: 0.0,
-                                        finish: "length",
-                                        accepted: 0,
-                                        offered: 0,
-                                        reuse: 0,
-                                        fresh: total_prompt as i64,
-                                    };
-                                    write_done_line(out, &stats)?;
-                                    write_badm_line(out, s, false)?;
-                                    self.slots[s] = None;
-                                    self.mem_dirty = true;
+                                if a.is_prefill_only {
+                                    self.admit_bprefill(s, "length", false, out)?;
+                                } else if a.is_batch {
+                                    self.close_bgen_admission(s, "length", ms, out)?;
                                 } else {
                                     self.finish_slot(s, "length", out)?;
                                 }
@@ -792,42 +956,39 @@ impl BatchedEngineBackend for Inkling2Backend {
                                 );
                                 match tok {
                                     None => {
-                                        if a.is_batch {
-                                            let stats = DoneStats {
-                                                produced: 0,
-                                                prompt_tokens: total_prompt,
-                                                prompt_ms: ms,
-                                                decode_ms: 0.0,
-                                                finish: "stop",
-                                                accepted: 0,
-                                                offered: 0,
-                                                reuse: 0,
-                                                fresh: total_prompt as i64,
-                                            };
-                                            write_done_line(out, &stats)?;
-                                            write_badm_line(out, s, false)?;
-                                            self.slots[s] = None;
-                                            self.mem_dirty = true;
+                                        if a.is_prefill_only {
+                                            self.admit_bprefill(s, "stop", false, out)?;
+                                        } else if a.is_batch {
+                                            self.close_bgen_admission(s, "stop", ms, out)?;
                                         } else {
                                             self.finish_slot(s, "stop", out)?;
                                         }
                                     }
                                     Some(t) => {
                                         let hit_eos = !a.ignore_eos && a.eos_ids.contains(&t);
-                                        if hit_eos {
+                                        if a.is_prefill_only {
+                                            // BPREFILL's first token is part of the admission leg;
+                                            // include it in the eventual BDONE count and grammar /
+                                            // proposer history just like any other generated token.
+                                            if let Some(m) = a.matcher.as_mut() {
+                                                let _ = m.advance(t as u32);
+                                            }
+                                            if let Some(cp) = a.copy_proposer.as_mut() {
+                                                cp.push(t);
+                                            }
+                                            a.generated.push(t);
+                                            write_bpt_line(out, s, t)?;
+                                            let cont = !hit_eos && a.generated.len() < a.max_new;
+                                            if cont {
+                                                a.next_tok = Some(t);
+                                            }
+                                            let finish = if hit_eos { "stop" } else { "length" };
+                                            self.admit_bprefill(s, finish, cont, out)?;
+                                        } else if hit_eos {
                                             if a.is_batch {
                                                 write_token_line(out, t)?;
-                                                let stats = DoneStats {
-                                                    produced: 1,
-                                                    prompt_tokens: total_prompt,
-                                                    prompt_ms: ms,
-                                                    decode_ms: 0.0,
-                                                    finish: "stop",
-                                                    accepted: 0,
-                                                    offered: 0,
-                                                    reuse: 0,
-                                                    fresh: total_prompt as i64,
-                                                };
+                                                let mut stats = done_stats_for(a, ms, 0.0, "stop");
+                                                stats.produced = 1;
                                                 write_done_line(out, &stats)?;
                                                 write_badm_line(out, s, false)?;
                                                 self.slots[s] = None;
@@ -846,17 +1007,7 @@ impl BatchedEngineBackend for Inkling2Backend {
                                             write_token_line(out, t)?;
                                             if a.is_batch {
                                                 let cont = a.generated.len() < a.max_new;
-                                                let stats = DoneStats {
-                                                    produced: 1,
-                                                    prompt_tokens: total_prompt,
-                                                    prompt_ms: ms,
-                                                    decode_ms: 0.0,
-                                                    finish: "length",
-                                                    accepted: 0,
-                                                    offered: 0,
-                                                    reuse: 0,
-                                                    fresh: total_prompt as i64,
-                                                };
+                                                let stats = done_stats_for(a, ms, 0.0, "length");
                                                 write_done_line(out, &stats)?;
                                                 write_badm_line(out, s, cont)?;
                                                 if cont {
@@ -873,18 +1024,17 @@ impl BatchedEngineBackend for Inkling2Backend {
                                         }
                                     }
                                 }
+                            } else if a.is_prefill_only {
+                                self.admit_bprefill(s, "stop", false, out)?;
+                            } else if a.is_batch {
+                                self.close_bgen_admission(s, "stop", ms, out)?;
+                            } else {
+                                self.finish_slot(s, "stop", out)?;
                             }
                         }
                     }
                     Err(e) => {
-                        let is_b = self.slots[s].as_ref().unwrap().is_batch;
-                        self.slots[s] = None;
-                        if is_b {
-                            writeln!(out, "BERR {s} {e}")?;
-                        } else {
-                            writeln!(out, "ERR {e}")?;
-                        }
-                        out.flush()?;
+                        self.fail_slot(s, &e.to_string(), out)?;
                     }
                 }
                 return Ok(());
@@ -1056,15 +1206,8 @@ impl BatchedEngineBackend for Inkling2Backend {
             }
             Err(e) => {
                 for &s in &dec_slots {
-                    let is_b = self.slots[s].as_ref().is_some_and(|a| a.is_batch);
-                    self.slots[s] = None;
-                    if is_b {
-                        writeln!(out, "BERR {s} {e}")?;
-                    } else {
-                        writeln!(out, "ERR {e}")?;
-                    }
+                    self.fail_slot(s, &e.to_string(), out)?;
                 }
-                out.flush()?;
             }
         }
         self.interleaver
@@ -1096,7 +1239,7 @@ impl BatchedEngineBackend for Inkling2Backend {
 
     fn note_cancel(&mut self, slot: usize, out: &mut dyn Write) -> io::Result<()> {
         if slot < self.slots.len() {
-            self.finish_slot(slot, "stop", out)?;
+            self.finish_slot(slot, "cancel", out)?;
         }
         Ok(())
     }
@@ -1183,7 +1326,7 @@ pub fn run(argv: &[String], parse_ids: fn(&str) -> std::result::Result<Vec<i32>,
             "f16"
         };
         let info = format!(
-            "INFO engine=inkling2 arch={} visits={} batch_slots={} slot_cache=1 kv={} dspark={} grammar={}",
+            "INFO engine=inkling2 arch={} visits={} batch_slots={} slot_cache=1 slot_prefill=1 kv={} dspark={} grammar={}",
             eng.meta().arch,
             eng.meta().n_visits,
             eng.sessions.len(),
