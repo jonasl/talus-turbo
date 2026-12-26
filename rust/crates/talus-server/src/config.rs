@@ -678,11 +678,15 @@ impl ServerConfig {
 
         // --- Conversation / prompt cache ---
         if let Some(cache) = &self.unified.cache {
-            // qwen4exp: --conversation-cache-slots / --conversation-cache-mib.
-            // nemochonk and gemma4 have no conversation-cache CLI flags yet; the disk tier rides
-            // TALUS_PCACHE_DISK* for all engines (the same env keys the legacy prompt_cache_disk
-            // key sets, so an explicit "env" entry still wins).
-            if self.engine_kind == EngineKind::Qwen4Exp {
+            // All four primary engines parse --conversation-cache-* via
+            // talus_state::parse_conv_cache_arg.
+            if matches!(
+                self.engine_kind,
+                EngineKind::Qwen4Exp
+                    | EngineKind::NemoChonk
+                    | EngineKind::Gemma4
+                    | EngineKind::Inkling2
+            ) {
                 if cache.conversations > 0 {
                     push_engine_flag(
                         &mut self.engine_args,
@@ -696,6 +700,23 @@ impl ServerConfig {
                         "--conversation-cache-mib",
                         Some(cache.ram_mib.to_string()),
                     );
+                }
+                if !cache.disk_dir.is_empty() {
+                    push_engine_flag(
+                        &mut self.engine_args,
+                        "--conversation-cache-disk",
+                        Some(cache.disk_dir.clone()),
+                    );
+                }
+                if cache.disk_gib > 0 {
+                    push_engine_flag(
+                        &mut self.engine_args,
+                        "--conversation-cache-disk-gib",
+                        Some(cache.disk_gib.to_string()),
+                    );
+                }
+                if cache.async_park {
+                    push_engine_flag(&mut self.engine_args, "--conversation-cache-async", None);
                 }
             }
             push_engine_env(
@@ -1829,6 +1850,13 @@ impl ServerConfig {
                 | "--kv-grow-initial"
                 | "--kv-retain-rows"
                 | "--kv-idle-evict"
+                | "--conversation-cache-mib"
+                | "--conversation-cache-slots"
+                | "--conversation-cache-min-tokens"
+                | "--conversation-cache-min-free-mib"
+                | "--conversation-cache-disk"
+                | "--conversation-cache-disk-gib"
+                | "--conversation-cache-disk-min-tokens"
                 | "--batch"
                 | "--slots"
                 | "--batch-groups"
@@ -1842,8 +1870,16 @@ impl ServerConfig {
                     extra_engine_args.push(flag.to_string());
                     extra_engine_args.push(val.clone());
                 }
-                flag @ ("--resident-experts" | "--mmap-experts" | "--no-mtp" | "--no-ngram"
-                | "--pin-arena" | "--kv-grow" | "--no-kv-grow" | "--batch-mtp") => {
+                flag @ ("--resident-experts"
+                | "--mmap-experts"
+                | "--no-mtp"
+                | "--no-ngram"
+                | "--pin-arena"
+                | "--kv-grow"
+                | "--no-kv-grow"
+                | "--batch-mtp"
+                | "--conversation-cache-async"
+                | "--no-conversation-cache-async") => {
                     extra_engine_args.push(flag.to_string());
                 }
                 other if !other.starts_with('-') && config_path.is_none() => {

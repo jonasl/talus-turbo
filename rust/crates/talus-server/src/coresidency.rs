@@ -590,9 +590,15 @@ impl ShrinkHook for EngineShrinkHook {
             .info_value("expert_cache_mib")
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap_or(0);
+        let conv_cache_bytes = self
+            .0
+            .mem_report()
+            .map(|r| r.get("conv_cache"))
+            .unwrap_or(0);
         kv_mib
             .saturating_add(expert_mib)
             .saturating_mul(1024 * 1024)
+            .saturating_add(conv_cache_bytes)
     }
 }
 
