@@ -77,7 +77,8 @@ pub use traits::{
     RoundStats, SpecController, SpecRoundOutcome,
 };
 pub use tree::{
-    decide_tree_greedy, decide_tree_sampled, SpecTree, TreeOutcome, MAX_SPEC_TREE_NODES,
+    decide_tree_greedy, decide_tree_leviathan_hybrid, decide_tree_sampled, SpecTree, TreeOutcome,
+    MAX_SPEC_TREE_NODES,
 };
 
 #[cfg(test)]

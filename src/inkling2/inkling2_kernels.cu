@@ -1070,6 +1070,114 @@ __global__ void __launch_bounds__(256) k_sconv4_kv_seq(
     history[2 * C + c] = h2;
 }
 
+// Tree-topology ShortConv-4 for speculative tree verify (T <= 32 nodes):
+// tree_lags[t * 3 + 0..2]: lag-(3, 2, 1) source indices; < 0 reads history[s + 3], >= 0 reads cur[s].
+// Leaves `history` untouched and writes per-node post-step [3, C] history into `hist_trace[t]`.
+template <bool ADD_OUT>
+__global__ void __launch_bounds__(256) k_sconv4_tree_t(
+    const float* __restrict__ cur,
+    const float* __restrict__ static_w,
+    const float* __restrict__ dyn_taps,
+    const float* __restrict__ history,
+    float* __restrict__ hist_trace,
+    float* __restrict__ out,
+    const int32_t* __restrict__ tree_lags,
+    int T, int C, int n_heads) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= C) return;
+
+    const float h_init0 = history[0 * C + c];
+    const float h_init1 = history[1 * C + c];
+    const float h_init2 = history[2 * C + c];
+    const float4 sw = reinterpret_cast<const float4*>(static_w)[c];
+    const bool has_dyn = (dyn_taps != nullptr && n_heads > 0);
+    const int hd = has_dyn ? (c / (C / n_heads)) : 0;
+    const float scale = has_dyn ? (1.0f / 3.0f) : 0.44721359549995793f;
+
+    auto fetch = [&](int s) -> float {
+        if (s < 0) {
+            return (s == -3) ? h_init0 : ((s == -2) ? h_init1 : h_init2);
+        }
+        return cur[static_cast<size_t>(s) * C + c];
+    };
+
+    for (int t = 0; t < T; ++t) {
+        const float h0 = fetch(tree_lags[t * 3 + 0]);
+        const float h1 = fetch(tree_lags[t * 3 + 1]);
+        const float h2 = fetch(tree_lags[t * 3 + 2]);
+        const float x  = cur[static_cast<size_t>(t) * C + c];
+        float acc = fmaf(h0, sw.x, fmaf(h1, sw.y, fmaf(h2, sw.z, x * sw.w)));
+        if (has_dyn) {
+            const float* dt = dyn_taps + (static_cast<size_t>(t) * n_heads + hd) * 4;
+            acc = fmaf(x, dt[0], fmaf(h2, dt[1], fmaf(h1, dt[2], fmaf(h0, dt[3], acc))));
+        }
+        const float y = (x + acc) * scale;
+        if constexpr (ADD_OUT) {
+            out[static_cast<size_t>(t) * C + c] += y;
+        } else {
+            out[static_cast<size_t>(t) * C + c] = y;
+        }
+        if (hist_trace != nullptr) {
+            float* tr = hist_trace + static_cast<size_t>(t) * (3 * static_cast<size_t>(C));
+            tr[0 * C + c] = h1;
+            tr[1 * C + c] = h2;
+            tr[2 * C + c] = x;
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256) k_sconv4_kv_tree(
+    const float* __restrict__ k_cur, const float* __restrict__ k_w, const float* __restrict__ k_dyn,
+    const float* __restrict__ k_hist, float* __restrict__ k_trace, float* __restrict__ k_out,
+    const float* __restrict__ v_cur, const float* __restrict__ v_w, const float* __restrict__ v_dyn,
+    const float* __restrict__ v_hist, float* __restrict__ v_trace, float* __restrict__ v_out,
+    const int32_t* __restrict__ tree_lags,
+    int T, int C, int n_heads) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= C) return;
+    const bool is_v = (blockIdx.y != 0u);
+    const float* cur = is_v ? v_cur : k_cur;
+    const float* static_w = is_v ? v_w : k_w;
+    const float* dyn_taps = is_v ? v_dyn : k_dyn;
+    const float* history = is_v ? v_hist : k_hist;
+    float* hist_trace = is_v ? v_trace : k_trace;
+    float* out = is_v ? v_out : k_out;
+
+    const float h_init0 = history[0 * C + c];
+    const float h_init1 = history[1 * C + c];
+    const float h_init2 = history[2 * C + c];
+    const float4 sw = reinterpret_cast<const float4*>(static_w)[c];
+    const bool has_dyn = (dyn_taps != nullptr && n_heads > 0);
+    const int hd = has_dyn ? (c / (C / n_heads)) : 0;
+    const float scale = has_dyn ? (1.0f / 3.0f) : 0.44721359549995793f;
+
+    auto fetch = [&](int s) -> float {
+        if (s < 0) {
+            return (s == -3) ? h_init0 : ((s == -2) ? h_init1 : h_init2);
+        }
+        return cur[static_cast<size_t>(s) * C + c];
+    };
+
+    for (int t = 0; t < T; ++t) {
+        const float h0 = fetch(tree_lags[t * 3 + 0]);
+        const float h1 = fetch(tree_lags[t * 3 + 1]);
+        const float h2 = fetch(tree_lags[t * 3 + 2]);
+        const float x  = cur[static_cast<size_t>(t) * C + c];
+        float acc = fmaf(h0, sw.x, fmaf(h1, sw.y, fmaf(h2, sw.z, x * sw.w)));
+        if (has_dyn) {
+            const float* dt = dyn_taps + (static_cast<size_t>(t) * n_heads + hd) * 4;
+            acc = fmaf(x, dt[0], fmaf(h2, dt[1], fmaf(h1, dt[2], fmaf(h0, dt[3], acc))));
+        }
+        out[static_cast<size_t>(t) * C + c] = (x + acc) * scale;
+        if (hist_trace != nullptr) {
+            float* tr = hist_trace + static_cast<size_t>(t) * (3 * static_cast<size_t>(C));
+            tr[0 * C + c] = h1;
+            tr[1 * C + c] = h2;
+            tr[2 * C + c] = x;
+        }
+    }
+}
+
 // ============================================================================
 // 4. QK/Rel L2 Clip + Weightless V RMSNorm + Log-Pos Tau
 // ============================================================================
@@ -2397,6 +2505,42 @@ int tki_sconv4_kv_seq_trace(const float* k_cur, const float* k_w, const float* k
     hipLaunchKernelGGL(k_sconv4_kv_seq, grid, dim3(256), 0, s,
                        k_cur, k_w, k_dyn, k_hist, k_trace, k_out,
                        v_cur, v_w, v_dyn, v_hist, v_trace, v_out, T, C, n_heads);
+    return static_cast<int>(hipGetLastError());
+}
+
+int tki_sconv4_tree_trace(const float* cur, const float* static_w, const float* dyn_taps,
+                          const float* history, float* hist_trace, float* out,
+                          const int32_t* tree_lags, int T, int C, int n_heads, void* stream) {
+    if (T <= 0 || C <= 0) return 0;
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    dim3 grid(static_cast<unsigned>((C + 255) / 256));
+    hipLaunchKernelGGL((k_sconv4_tree_t<false>), grid, dim3(256), 0, s,
+                       cur, static_w, dyn_taps, history, hist_trace, out, tree_lags, T, C, n_heads);
+    return static_cast<int>(hipGetLastError());
+}
+
+int tki_sconv4_tree_trace_add(const float* cur, const float* static_w, const float* dyn_taps,
+                              const float* history, float* hist_trace, float* accum,
+                              const int32_t* tree_lags, int T, int C, int n_heads, void* stream) {
+    if (T <= 0 || C <= 0) return 0;
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    dim3 grid(static_cast<unsigned>((C + 255) / 256));
+    hipLaunchKernelGGL((k_sconv4_tree_t<true>), grid, dim3(256), 0, s,
+                       cur, static_w, dyn_taps, history, hist_trace, accum, tree_lags, T, C, n_heads);
+    return static_cast<int>(hipGetLastError());
+}
+
+int tki_sconv4_kv_tree_trace(const float* k_cur, const float* k_w, const float* k_dyn,
+                             const float* k_hist, float* k_trace, float* k_out,
+                             const float* v_cur, const float* v_w, const float* v_dyn,
+                             const float* v_hist, float* v_trace, float* v_out,
+                             const int32_t* tree_lags, int T, int C, int n_heads, void* stream) {
+    if (T <= 0 || C <= 0) return 0;
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    dim3 grid(static_cast<unsigned>((C + 255) / 256), 2u);
+    hipLaunchKernelGGL(k_sconv4_kv_tree, grid, dim3(256), 0, s,
+                       k_cur, k_w, k_dyn, k_hist, k_trace, k_out,
+                       v_cur, v_w, v_dyn, v_hist, v_trace, v_out, tree_lags, T, C, n_heads);
     return static_cast<int>(hipGetLastError());
 }
 

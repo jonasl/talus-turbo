@@ -165,6 +165,23 @@ int tki_sconv4_kv_seq_trace(const float* k_cur, const float* k_w, const float* k
                             float* v_hist, float* v_trace, float* v_out,
                             int T, int C, int n_heads, void* stream);
 
+/* Tree-topology ShortConv-4 for speculative tree verify (T <= 16 nodes):
+ * tree_lags[t * 3 + 0..2]: lag-(3, 2, 1) source indices; < 0 reads history[s + 3], >= 0 reads cur[s].
+ * Leaves `history` untouched and writes per-node post-step [3, C] history into `hist_trace[t]`. */
+int tki_sconv4_tree_trace(const float* cur, const float* static_w, const float* dyn_taps,
+                          const float* history, float* hist_trace, float* out,
+                          const int32_t* tree_lags, int T, int C, int n_heads, void* stream);
+
+int tki_sconv4_tree_trace_add(const float* cur, const float* static_w, const float* dyn_taps,
+                              const float* history, float* hist_trace, float* accum,
+                              const int32_t* tree_lags, int T, int C, int n_heads, void* stream);
+
+int tki_sconv4_kv_tree_trace(const float* k_cur, const float* k_w, const float* k_dyn,
+                             const float* k_hist, float* k_trace, float* k_out,
+                             const float* v_cur, const float* v_w, const float* v_dyn,
+                             const float* v_hist, float* v_trace, float* v_out,
+                             const int32_t* tree_lags, int T, int C, int n_heads, void* stream);
+
 /* ---- 4. QK/Rel L2 Clip + Weightless V Norm + Log-Pos Tau ---- */
 
 /* In-place prep for B tokens:
@@ -205,6 +222,14 @@ int tki_kv_store_seq_dev(const float* k_in, const float* v_in,
                          const int32_t* page_table,
                          const int32_t* pos_dev, int T, int n_kv, int head_dim, int kv_cap,
                          int is_swa, int kv_fmt, int chunk_shift, void* stream);
+
+/* Compact winning tree-path KV rows from temporary tree slots `src_pos[k]` into logical `dst_pos[k]`
+ * (for k = 0..n_moves-1 in ascending dst_pos order; handles all 6 KV formats + scales + paging). */
+int tki_kv_compact_rows(void* k_buf, void* v_buf, void* k_scale, void* v_scale,
+                        const int32_t* page_table,
+                        const int32_t* src_pos_dev, const int32_t* dst_pos_dev,
+                        int n_moves, int n_kv, int head_dim, int kv_cap,
+                        int is_swa, int kv_fmt, int chunk_shift, void* stream);
 
 /* Decode / batched-slots RelPos Sink GQA attention with fused sigmoid(gate_a) output gating.
  * rel_proj_t: [rel_extent, d_rel] float (row-major by distance d=0..rel_extent-1).
@@ -261,6 +286,22 @@ int tki_attn_prefill_seq_dev(const float* q, const float* r, const float* sinks,
                              const int32_t* pos_dev, int T, int n_head, int n_kv, int head_dim,
                              int d_rel, int rel_extent, int swa_win, int kv_cap,
                              int is_swa, int kv_fmt, int chunk_shift, void* stream);
+
+/* Split-KV GQA-3 tree-masked speculative verify (T <= 16 tree nodes stored at KV slots [pos0..pos0+T-1]):
+ * pos_dev[t] = pos0 + depth[t] (logical position); kv_pos0_dev points to pos0;
+ * tree_anc_mask[t] has bit j set iff tree node j is an ancestor of node t (including t);
+ * tree_depth[j] gives depth of tree node j for exact RelPos distance `pos_dev[t] - (pos0 + tree_depth[j])`. */
+int tki_attn_verify_tree_split(const float* q, const float* r, const float* sinks,
+                               const float* gate_a, const float* rel_proj_t,
+                               const void* k_buf, const void* v_buf,
+                               const void* k_scale, const void* v_scale,
+                               const int32_t* page_table,
+                               float* split_scratch, float* out,
+                               const int32_t* pos_dev, const int32_t* kv_pos0_dev,
+                               const uint32_t* tree_anc_mask, const int32_t* tree_depth,
+                               int T, int n_head, int n_kv, int head_dim,
+                               int d_rel, int rel_extent, int swa_win, int kv_cap,
+                               int is_swa, int kv_fmt, int chunk_shift, int n_split, void* stream);
 
 /* ---- 6. MoE Routing (Sigmoid + Bias + Top-K + Route Scale) & SITU Activation ---- */
 
@@ -671,6 +712,11 @@ int tki_feag_attn_step(const float* q, const void* ctx_k_f16, const void* ctx_v_
 int tki_feag_shortlist_top1(const float* logits, const int32_t* vocab_ids,
                             int n_vocab, float softcap,
                             int32_t* out_tok, float* out_conf, void* stream);
+
+/* Same as tki_feag_shortlist_top1, returning top-2 (out_tok2[0..1], out_conf2[0..1]) in one pass. */
+int tki_feag_shortlist_top2(const float* logits, const int32_t* vocab_ids,
+                            int n_vocab, float softcap,
+                            int32_t* out_tok2, float* out_conf2, void* stream);
 
 /* Fused single-row RMSNorm -> optional FP16 and/or F32 outputs (eliminates D2D copy + f32_to_f16). */
 int tki_feag_rms_norm_out(const float* src, const float* w,

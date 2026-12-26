@@ -22,8 +22,10 @@ use talus_sched::{
 use talus_spec::confpre::ConfPrefix;
 use talus_spec::copy::{adaptive_copy_window_cap, copy_env_f64, CopyMatch};
 use talus_spec::sampling::{
-    decide_sparse_row, make_dist_sparse, sample_from_logits, Mt19937_64, SampCfg, SpecRowDecision,
+    decide_sparse_row, draw_dist_sparse, make_dist_sparse, sample_from_logits, Mt19937_64, SampCfg,
+    SpecRowDecision,
 };
+use talus_spec::tree::SpecTree;
 use talus_spec::{copy_cfg_from_env, copy_enabled, CopyProposer};
 use talus_state::session_file::{
     format_restored_line, format_saved_line, format_serr_line, SessionError, SessionStatus,
@@ -483,6 +485,266 @@ fn verify_spec_rows(
     }
 }
 
+/// Tree-mode configuration for native `FEAG3M01` sub-linear MoE speculative decoding.
+#[derive(Clone, Copy, Debug)]
+struct TreeSpecCfg {
+    enabled_greedy: bool,
+    enabled_sampled: bool,
+    max_nodes: usize,
+    branch_p2_thr: f32,
+    dt_ms: f32,
+}
+
+impl TreeSpecCfg {
+    fn from_env() -> Self {
+        let parse_flag = |k: &str, default: bool| -> bool {
+            std::env::var(k)
+                .ok()
+                .map(|v| {
+                    !(v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false"))
+                })
+                .unwrap_or(default)
+        };
+        let enabled = parse_flag("TALUS_INKLING2_TREE", true);
+        // On 128-expert MoE, linear Leviathan already achieves 1 - TV(p, q) at temp=1.0 while each
+        // extra tree node adds ~5.4 ms of MoE weights; keep sampled tree opt-in via TREE_SAMPLED=1.
+        let enabled_sampled = parse_flag("TALUS_INKLING2_TREE_SAMPLED", false);
+        let max_nodes = std::env::var("TALUS_INKLING2_TREE_MAX")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(8)
+            .clamp(2, 16);
+        let branch_p2_thr = std::env::var("TALUS_INKLING2_TREE_P2")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0 && *v < 1.0)
+            .unwrap_or(0.30);
+        let dt_ms = std::env::var("TALUS_INKLING2_TREE_DT")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(6.2);
+        Self {
+            enabled_greedy: enabled,
+            enabled_sampled,
+            max_nodes,
+            branch_p2_thr,
+            dt_ms,
+        }
+    }
+}
+
+struct TreeVerifyOutcome {
+    accepted: usize,
+    path_nodes: Vec<usize>,
+    path_tokens: Vec<i32>,
+    emitted: Vec<i32>,
+    stop_reason: Option<&'static str>,
+}
+
+/// Lossless tree speculative verification over `logits_rows` (`tree.len()` rows) walking only
+/// the winning root-to-leaf path so repetition penalties (`generated`) and JSON grammar masks
+/// (`matcher`) remain 100% exact at every depth.
+///
+/// Supports greedy (`samp.is_greedy()`) and exact lossless hybrid Leviathan + residual
+/// without-replacement multi-branch verification (`temperature > 0`).
+#[allow(clippy::too_many_arguments)]
+fn verify_tree_rows(
+    logits_rows: &[Vec<f32>],
+    tree: &SpecTree,
+    q_rows: Option<&[Option<Vec<(i32, f64)>>]>,
+    samp: &SampCfg,
+    generated: &mut Vec<i32>,
+    rng: &mut Mt19937_64,
+    mut matcher: Option<&mut Matcher>,
+    ignore_eos: bool,
+    eos_ids: &[i32],
+    max_new: usize,
+) -> TreeVerifyOutcome {
+    let is_sampled = !samp.is_greedy();
+    let mut path_nodes = vec![0usize];
+    let mut path_tokens = vec![tree.tokens[0]];
+    let mut emitted = Vec::with_capacity(tree.len());
+    let mut stop_reason: Option<&'static str> = None;
+    let mut idx = Vec::new();
+    let mut probs = Vec::new();
+    let mut masked = Vec::new();
+    let mut cur = 0usize;
+
+    loop {
+        let row = &logits_rows[cur];
+        let cur_i32 = cur as i32;
+        let children: Vec<usize> = ((cur + 1)..tree.len())
+            .filter(|&c| tree.parent[c] == cur_i32)
+            .collect();
+
+        let (tok_opt, matched_child) = if !is_sampled || children.is_empty() {
+            let t_opt = sample_or_grammar(row, samp, generated, rng, matcher.as_deref());
+            let mc =
+                t_opt.and_then(|tok| children.iter().copied().find(|&c| tree.tokens[c] == tok));
+            (t_opt, mc)
+        } else {
+            // Build exact sparse target distribution `p` (with optional grammar mask + penalties).
+            let any_allowed = if let Some(m) = matcher.as_deref() {
+                let mask = m.mask();
+                masked.clear();
+                let mut ok = false;
+                for (tid, &v) in row.iter().enumerate() {
+                    if mask_has(&mask, tid) {
+                        masked.push(v);
+                        ok = true;
+                    } else {
+                        masked.push(f32::NEG_INFINITY);
+                    }
+                }
+                if ok {
+                    make_dist_sparse(
+                        &masked,
+                        masked.len() as i32,
+                        samp,
+                        generated,
+                        &mut idx,
+                        &mut probs,
+                    );
+                }
+                ok
+            } else {
+                make_dist_sparse(row, row.len() as i32, samp, generated, &mut idx, &mut probs);
+                true
+            };
+            if !any_allowed || idx.is_empty() {
+                (None, None)
+            } else {
+                let mut start_child = 0usize;
+                let mut accepted_child: Option<usize> = None;
+
+                // Hybrid Leviathan test on primary child c0 when proposal `q_rows[cur]` is present.
+                if let Some(Some(q_row)) = q_rows.and_then(|qr| qr.get(cur)) {
+                    let c0 = children[0];
+                    let d0 = tree.tokens[c0];
+                    let q_d0 = q_row
+                        .iter()
+                        .find(|&&(id, _)| id == d0)
+                        .map(|&(_, qp)| qp)
+                        .unwrap_or(0.0);
+                    if q_d0 > 0.0 {
+                        let p_d0 = idx
+                            .iter()
+                            .position(|&id| id == d0)
+                            .map(|k| probs[k])
+                            .unwrap_or(0.0);
+                        let accept_prob = if p_d0 >= q_d0 { 1.0 } else { p_d0 / q_d0 };
+                        if accept_prob >= 1.0 || rng.uniform_01() < accept_prob {
+                            accepted_child = Some(c0);
+                        } else {
+                            if q_row.len() <= 16 {
+                                for (k, &id) in idx.iter().enumerate() {
+                                    let qv = q_row
+                                        .iter()
+                                        .find(|&&(qid, _)| qid == id)
+                                        .map(|&(_, qp)| qp)
+                                        .unwrap_or(0.0);
+                                    probs[k] = (probs[k] - qv).max(0.0);
+                                }
+                            } else {
+                                let mut q_sorted = q_row.clone();
+                                q_sorted.sort_unstable_by_key(|&(id, _)| id);
+                                for (k, &id) in idx.iter().enumerate() {
+                                    let qv = q_sorted
+                                        .binary_search_by_key(&id, |&(qid, _)| qid)
+                                        .map(|j| q_sorted[j].1)
+                                        .unwrap_or(0.0);
+                                    probs[k] = (probs[k] - qv).max(0.0);
+                                }
+                            }
+                            start_child = 1;
+                        }
+                    }
+                }
+
+                // Exact without-replacement residual verification on backup sibling branches.
+                if let Some(c) = accepted_child {
+                    (Some(tree.tokens[c]), Some(c))
+                } else {
+                    let mut rem_sum: f64 = probs.iter().sum();
+                    for &c in &children[start_child..] {
+                        if rem_sum <= 0.0 {
+                            break;
+                        }
+                        let c_tok = tree.tokens[c];
+                        let mut p_c = 0.0f64;
+                        let mut pos_c: Option<usize> = None;
+                        for (k, &id) in idx.iter().enumerate() {
+                            if id == c_tok {
+                                p_c = probs[k];
+                                pos_c = Some(k);
+                                break;
+                            }
+                        }
+                        if p_c <= 0.0 {
+                            continue;
+                        }
+                        if p_c >= rem_sum || rng.uniform_01() * rem_sum < p_c {
+                            accepted_child = Some(c);
+                            break;
+                        }
+                        if let Some(k) = pos_c {
+                            probs[k] = 0.0;
+                        }
+                        rem_sum = (rem_sum - p_c).max(0.0);
+                    }
+                    if let Some(c) = accepted_child {
+                        (Some(tree.tokens[c]), Some(c))
+                    } else {
+                        let bonus = if rem_sum > 0.0 {
+                            draw_dist_sparse(&idx, &probs, rem_sum, rng)
+                        } else {
+                            // Rebuild clean target distribution if residual vanished due to rounding.
+                            sample_or_grammar(row, samp, generated, rng, matcher.as_deref())
+                                .unwrap_or(idx[0])
+                        };
+                        (Some(bonus), None)
+                    }
+                }
+            }
+        };
+
+        let Some(tok) = tok_opt else {
+            stop_reason = Some("stop");
+            break;
+        };
+        if !ignore_eos && eos_ids.contains(&tok) {
+            stop_reason = Some("stop");
+            break;
+        }
+        if let Some(m) = matcher.as_deref_mut() {
+            let _ = m.advance(tok as u32);
+        }
+        emitted.push(tok);
+        generated.push(tok);
+        if generated.len() >= max_new {
+            stop_reason = Some("length");
+            break;
+        }
+        if let Some(next_node) = matched_child {
+            path_nodes.push(next_node);
+            path_tokens.push(tok);
+            cur = next_node;
+        } else {
+            break;
+        }
+    }
+
+    let accepted = path_nodes.len() - 1;
+    TreeVerifyOutcome {
+        accepted,
+        path_nodes,
+        path_tokens,
+        emitted,
+        stop_reason,
+    }
+}
+
 /// Adaptive long-span prompt-copy proposer for Inkling-2 / Neutrino-2:
 /// uses `choose_len` + `adaptive_copy_window_cap` (8 -> 16 -> 32) so verbatim edits scale up to
 /// 32-token verify windows while short/uncertain matches clamp tightly, and chains copy matches
@@ -675,6 +937,7 @@ struct Inkling2Backend {
     slots: Vec<Option<ActiveSlot>>,
     pf_sched: PrefillScheduler,
     interleaver: DecodeInterleaver,
+    tree_cfg: TreeSpecCfg,
     mem_dirty: bool,
 }
 
@@ -694,6 +957,7 @@ impl Inkling2Backend {
             slots: (0..n).map(|_| None).collect(),
             pf_sched: PrefillScheduler::from_env(),
             interleaver: DecodeInterleaver::from_env(),
+            tree_cfg: TreeSpecCfg::from_env(),
             mem_dirty: true,
         }
     }
@@ -1468,11 +1732,52 @@ impl BatchedEngineBackend for Inkling2Backend {
             let mut feag_k = 0usize;
             let mut chain_copy: Option<(CopyMatch, usize)> = None;
             let mut q_draft_rows: Option<Vec<Vec<(i32, f64)>>> = None;
+            let mut spec_tree: Option<SpecTree> = None;
+            let mut tree_q_rows: Option<Vec<Option<Vec<(i32, f64)>>>> = None;
+            let use_feag_tree = self.eng.dspark.as_ref().is_some_and(|d| d.is_feag3())
+                && if is_sampled {
+                    self.tree_cfg.enabled_sampled
+                } else {
+                    self.tree_cfg.enabled_greedy
+                };
             if !used_copy && max_feag_d >= 1 && self.eng.dspark.is_some() {
                 let mut used_sampled_feag = false;
                 if is_sampled {
                     let a = self.slots[s].as_mut().unwrap();
-                    if let Ok(Some(batch)) = self.eng.draft_dspark_sampled(
+                    let tree_cap = (max_copy_d + 1).min(self.tree_cfg.max_nodes);
+                    if use_feag_tree && tree_cap >= 3 {
+                        if let Ok(Some(st)) = self.eng.draft_feag_tree_sampled(
+                            s,
+                            anchor,
+                            pos0,
+                            tree_cap,
+                            self.tree_cfg.branch_p2_thr,
+                            &a.samp,
+                            &mut a.rng,
+                            a.matcher.as_ref(),
+                            a.ignore_eos,
+                            &a.eos_ids,
+                        ) {
+                            if st.tree.len() >= 2 {
+                                if st.tree.is_chain() {
+                                    drafts = st.tree.tokens[1..].to_vec();
+                                    feag_k = drafts.len();
+                                    let q_lin: Vec<Vec<(i32, f64)>> = st
+                                        .q_rows
+                                        .into_iter()
+                                        .take(feag_k)
+                                        .map(|o| o.unwrap_or_default())
+                                        .collect();
+                                    q_draft_rows = Some(q_lin);
+                                } else {
+                                    feag_k = st.tree.n_drafts();
+                                    spec_tree = Some(st.tree);
+                                    tree_q_rows = Some(st.q_rows);
+                                }
+                            }
+                            used_sampled_feag = true;
+                        }
+                    } else if let Ok(Some(batch)) = self.eng.draft_dspark_sampled(
                         s,
                         anchor,
                         pos0,
@@ -1496,7 +1801,34 @@ impl BatchedEngineBackend for Inkling2Backend {
                         let a = self.slots[s].as_ref().unwrap();
                         (a.ignore_eos, a.eos_ids.clone())
                     };
-                    if let Ok(Some((ds_ids, confs))) = self.eng.draft_dspark(
+                    let tree_cap = (max_copy_d + 1).min(self.tree_cfg.max_nodes);
+                    if !is_sampled && use_feag_tree && tree_cap >= 3 {
+                        if let Ok(Some(tree)) = self.eng.draft_feag_tree_greedy(
+                            s,
+                            anchor,
+                            pos0,
+                            tree_cap,
+                            conf_thr,
+                            if conf_thr > 0.0 { 0.50 } else { 0.0 },
+                            self.tree_cfg.branch_p2_thr,
+                            self.tree_cfg.dt_ms,
+                            ign_eos,
+                            &eos_ref,
+                        ) {
+                            if tree.len() < 2 {
+                                if let Some(ref dr) = self.eng.dspark {
+                                    dr.record_outcome(s, 0, 1);
+                                }
+                            } else if tree.is_chain() {
+                                drafts.clear();
+                                drafts.extend_from_slice(&tree.tokens[1..]);
+                                feag_k = drafts.len();
+                            } else {
+                                feag_k = tree.n_drafts();
+                                spec_tree = Some(tree);
+                            }
+                        }
+                    } else if let Ok(Some((ds_ids, confs))) = self.eng.draft_dspark(
                         s,
                         anchor,
                         pos0,
@@ -1526,7 +1858,7 @@ impl BatchedEngineBackend for Inkling2Backend {
                 }
                 // Greedy FEAG3 -> CopyProposer chaining: if neural drafts cross an edit boundary
                 // back into verbatim prompt text, immediately extend the SAME verify window!
-                if !is_sampled && feag_k >= 1 && feag_k + 2 <= max_copy_d {
+                if spec_tree.is_none() && !is_sampled && feag_k >= 1 && feag_k + 2 <= max_copy_d {
                     let mut chain_buf = Vec::new();
                     let cm = {
                         let a = self.slots[s].as_ref().unwrap();
@@ -1543,6 +1875,70 @@ impl BatchedEngineBackend for Inkling2Backend {
                         let ck = chain_buf.len();
                         drafts.extend_from_slice(&chain_buf);
                         chain_copy = Some((m, ck));
+                    }
+                }
+            }
+            // Tree speculative verification path (only taken when root actually branched).
+            if let Some(tree) = spec_tree {
+                let any_root_ok = self.slots[s]
+                    .as_ref()
+                    .and_then(|a| a.matcher.as_ref())
+                    .map(|m| {
+                        let mask = m.mask();
+                        (1..tree.len()).filter(|&c| tree.parent[c] == 0).any(|c| {
+                            tree.tokens[c] >= 0 && mask_has(&mask, tree.tokens[c] as usize)
+                        })
+                    })
+                    .unwrap_or(true);
+                if any_root_ok {
+                    if let Ok(logits_rows) = self.eng.verify_tree(s, &tree) {
+                        let a = self.slots[s].as_mut().unwrap();
+                        a.spec_offered += tree.n_drafts() as i64;
+                        let outcome = verify_tree_rows(
+                            &logits_rows,
+                            &tree,
+                            tree_q_rows.as_deref(),
+                            &a.samp,
+                            &mut a.generated,
+                            &mut a.rng,
+                            a.matcher.as_mut(),
+                            a.ignore_eos,
+                            &a.eos_ids,
+                            a.max_new,
+                        );
+                        let accepted = outcome.accepted;
+                        a.spec_accepted += accepted as i64;
+                        if let Some(cp) = a.copy_proposer.as_mut() {
+                            for &tok in &outcome.emitted {
+                                cp.push(tok);
+                            }
+                        }
+                        if let Some(ref dr) = self.eng.dspark {
+                            let max_depth = tree.depth.iter().copied().max().unwrap_or(1) as usize;
+                            dr.record_outcome(s, accepted, max_depth.max(1));
+                        }
+                        let _ = self.eng.commit_tree(
+                            s,
+                            pos0,
+                            &outcome.path_nodes,
+                            &outcome.path_tokens,
+                        );
+                        let is_b = a.is_batch;
+                        for &t in &outcome.emitted {
+                            if is_b {
+                                write_bt_line(out, s, t)?;
+                            } else {
+                                write_token_line(out, t)?;
+                            }
+                        }
+                        if let Some(reason) = outcome.stop_reason {
+                            self.finish_slot(s, reason, out)?;
+                        } else if let Some(&last_t) = outcome.emitted.last() {
+                            self.slots[s].as_mut().unwrap().next_tok = Some(last_t);
+                        }
+                        self.interleaver
+                            .on_decode_work(dec_t0.elapsed().as_secs_f64() * 1000.0);
+                        return Ok(());
                     }
                 }
             }
@@ -1874,67 +2270,207 @@ pub fn run(argv: &[String], parse_ids: fn(&str) -> std::result::Result<Vec<i32>,
         }
     }
     let prof_spec = std::env::var_os("TALUS_INKLING2_PROF").is_some();
+    let tree_cfg = TreeSpecCfg::from_env();
+    let use_feag_tree = eng.dspark.as_ref().is_some_and(|d| d.is_feag3())
+        && if is_sampled {
+            tree_cfg.enabled_sampled
+        } else {
+            tree_cfg.enabled_greedy
+        };
     while gen.len() < cli.max_new && !gen.is_empty() {
         let anchor = *gen.last().unwrap();
         let pos0 = eng.sessions[0].n_seen;
         let room = cli.max_new - gen.len();
-        let max_d = room
+        let max_d_ctx = room
             .saturating_sub(1)
-            .min(eng.opts.max_ctx.saturating_sub(pos0 + 1))
-            .min(FEAG3_MAX_DRAFT_K);
+            .min(eng.opts.max_ctx.saturating_sub(pos0 + 1));
+        let max_d = max_d_ctx.min(FEAG3_MAX_DRAFT_K);
         if eng.dspark.is_some() && max_d >= 1 {
             let td0 = Instant::now();
             let mut q_draft_rows: Option<Vec<Vec<(i32, f64)>>> = None;
+            let mut spec_tree: Option<SpecTree> = None;
+            let mut tree_q_rows: Option<Vec<Option<Vec<(i32, f64)>>>> = None;
+            let tree_cap = (max_d_ctx + 1).min(tree_cfg.max_nodes);
             let (drafts, k, keep) = if is_sampled {
-                match eng.draft_dspark_sampled(
-                    0, anchor, pos0, max_d, &samp, &mut rng, None, false, &eos_ids,
-                ) {
-                    Ok(Some(batch)) => {
-                        let k = batch.ids.len();
-                        q_draft_rows = Some(batch.q_rows);
-                        (batch.ids, k, k)
+                if use_feag_tree && tree_cap >= 3 {
+                    match eng.draft_feag_tree_sampled(
+                        0,
+                        anchor,
+                        pos0,
+                        tree_cap,
+                        tree_cfg.branch_p2_thr,
+                        &samp,
+                        &mut rng,
+                        None,
+                        false,
+                        &eos_ids,
+                    ) {
+                        Ok(Some(st)) if st.tree.len() >= 2 => {
+                            let nd = st.tree.n_drafts();
+                            if st.tree.is_chain() {
+                                let d = st.tree.tokens[1..].to_vec();
+                                q_draft_rows = Some(
+                                    st.q_rows
+                                        .into_iter()
+                                        .take(nd)
+                                        .map(|o| o.unwrap_or_default())
+                                        .collect(),
+                                );
+                                (d, nd, nd)
+                            } else {
+                                spec_tree = Some(st.tree);
+                                tree_q_rows = Some(st.q_rows);
+                                (Vec::new(), nd, nd)
+                            }
+                        }
+                        Ok(_) => (Vec::new(), 0, 0),
+                        Err(e) => {
+                            eprintln!("talus-inkling2: sampled feag3 tree draft failed: {e}");
+                            return 1;
+                        }
                     }
-                    Ok(None) => (Vec::new(), 0, 0),
-                    Err(e) => {
-                        eprintln!("talus-inkling2: sampled feag3 draft failed: {e}");
-                        return 1;
+                } else {
+                    match eng.draft_dspark_sampled(
+                        0, anchor, pos0, max_d, &samp, &mut rng, None, false, &eos_ids,
+                    ) {
+                        Ok(Some(batch)) => {
+                            let k = batch.ids.len();
+                            q_draft_rows = Some(batch.q_rows);
+                            (batch.ids, k, k)
+                        }
+                        Ok(None) => (Vec::new(), 0, 0),
+                        Err(e) => {
+                            eprintln!("talus-inkling2: sampled feag3 draft failed: {e}");
+                            return 1;
+                        }
                     }
                 }
             } else {
                 let cp_rule = ConfPrefix::from_env("INKLING2");
                 let conf_thr = cp_rule.thr[0];
-                let (ds_ids, confs) = match eng.draft_dspark(
-                    0,
-                    anchor,
-                    pos0,
-                    max_d,
-                    conf_thr,
-                    if conf_thr > 0.0 { 0.50 } else { 0.0 },
-                    false,
-                    &eos_ids,
-                ) {
-                    Ok(Some(v)) => v,
-                    Ok(None) => (Vec::new(), Vec::new()),
-                    Err(e) => {
-                        eprintln!("talus-inkling2: dspark draft failed: {e}");
-                        return 1;
+                if use_feag_tree && tree_cap >= 3 {
+                    match eng.draft_feag_tree_greedy(
+                        0,
+                        anchor,
+                        pos0,
+                        tree_cap,
+                        conf_thr,
+                        if conf_thr > 0.0 { 0.50 } else { 0.0 },
+                        tree_cfg.branch_p2_thr,
+                        tree_cfg.dt_ms,
+                        false,
+                        &eos_ids,
+                    ) {
+                        Ok(Some(tree)) if tree.len() >= 2 => {
+                            let nd = tree.n_drafts();
+                            if tree.is_chain() {
+                                (tree.tokens[1..].to_vec(), nd, nd)
+                            } else {
+                                spec_tree = Some(tree);
+                                (Vec::new(), nd, nd)
+                            }
+                        }
+                        Ok(_) => {
+                            if let Some(ref dr) = eng.dspark {
+                                dr.record_outcome(0, 0, 1);
+                            }
+                            (Vec::new(), 0, 0)
+                        }
+                        Err(e) => {
+                            eprintln!("talus-inkling2: feag3 tree draft failed: {e}");
+                            return 1;
+                        }
                     }
-                };
-                let k = ds_ids.len().min(max_d);
-                let keep = cp_rule.keep(&confs, k, false);
-                let skip_low_conf = cp_rule.cuts(false)
-                    && keep <= 1
-                    && confs.first().copied().unwrap_or(1.0) < 0.50;
-                if skip_low_conf {
-                    if let Some(ref dr) = eng.dspark {
-                        dr.record_outcome(0, 0, 1);
-                    }
-                    (Vec::new(), k, 0)
                 } else {
-                    (ds_ids.into_iter().take(keep).collect(), k, keep)
+                    let (ds_ids, confs) = match eng.draft_dspark(
+                        0,
+                        anchor,
+                        pos0,
+                        max_d,
+                        conf_thr,
+                        if conf_thr > 0.0 { 0.50 } else { 0.0 },
+                        false,
+                        &eos_ids,
+                    ) {
+                        Ok(Some(v)) => v,
+                        Ok(None) => (Vec::new(), Vec::new()),
+                        Err(e) => {
+                            eprintln!("talus-inkling2: dspark draft failed: {e}");
+                            return 1;
+                        }
+                    };
+                    let k = ds_ids.len().min(max_d);
+                    let keep = cp_rule.keep(&confs, k, false);
+                    let skip_low_conf = cp_rule.cuts(false)
+                        && keep <= 1
+                        && confs.first().copied().unwrap_or(1.0) < 0.50;
+                    if skip_low_conf {
+                        if let Some(ref dr) = eng.dspark {
+                            dr.record_outcome(0, 0, 1);
+                        }
+                        (Vec::new(), k, 0)
+                    } else {
+                        (ds_ids.into_iter().take(keep).collect(), k, keep)
+                    }
                 }
             };
             let draft_ms = td0.elapsed().as_secs_f64() * 1000.0;
+            if let Some(tree) = spec_tree {
+                let tv0 = Instant::now();
+                let rows = match eng.verify_tree(0, &tree) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        eprintln!("talus-inkling2: verify_tree failed: {e}");
+                        return 1;
+                    }
+                };
+                let verify_ms = tv0.elapsed().as_secs_f64() * 1000.0;
+                spec_off += tree.n_drafts();
+                let ts0 = Instant::now();
+                let outcome = verify_tree_rows(
+                    &rows,
+                    &tree,
+                    tree_q_rows.as_deref(),
+                    &samp,
+                    &mut gen,
+                    &mut rng,
+                    None,
+                    false,
+                    &eos_ids,
+                    cli.max_new,
+                );
+                let samp_ms = ts0.elapsed().as_secs_f64() * 1000.0;
+                spec_acc += outcome.accepted;
+                let tc0 = Instant::now();
+                if let Some(ref dr) = eng.dspark {
+                    let max_depth = tree.depth.iter().copied().max().unwrap_or(1) as usize;
+                    dr.record_outcome(0, outcome.accepted, max_depth.max(1));
+                }
+                let _ = eng.commit_tree(0, pos0, &outcome.path_nodes, &outcome.path_tokens);
+                let commit_ms = tc0.elapsed().as_secs_f64() * 1000.0;
+                if prof_spec {
+                    let alt = outcome
+                        .path_nodes
+                        .iter()
+                        .enumerate()
+                        .any(|(i, &nd)| nd != i);
+                    eprintln!(
+                        "PROF tree: n={} alt={} acc={}/{} | draft={:.1}ms verify={:.1}ms samp={:.2}ms commit={:.1}ms",
+                        tree.len(),
+                        i32::from(alt),
+                        outcome.accepted,
+                        tree.n_drafts(),
+                        draft_ms,
+                        verify_ms,
+                        samp_ms,
+                        commit_ms
+                    );
+                }
+                if outcome.stop_reason.is_some() {
+                    break;
+                }
+                continue;
+            }
             if drafts.is_empty() {
                 let tok = match eng.decode_slots(&[0], &[anchor]) {
                     Ok(v) => sample_from_logits(&v[0], &samp, &gen, &mut rng),
@@ -2241,5 +2777,103 @@ mod tests {
         assert_eq!(out.stop_reason, None);
         // Matcher must have advanced past "{" and "\"a\"", so ":" (3) is now allowed.
         assert!(mask_has(&matcher.mask(), 3));
+    }
+
+    #[test]
+    fn verify_tree_rows_greedy_alt_branch_and_sampled_hybrid_lossless() {
+        // Tree: 0 (anchor=9) -> 1 (tok=0) -> 2 (tok=2)  AND  0 -> 3 (tok=1) -> 4 (tok=3)
+        let tree = SpecTree::from_topological(
+            vec![9, 0, 2, 1, 3],
+            vec![-1, 0, 1, 0, 3],
+            vec![1.0, 0.5, 0.4, 0.4, 0.35],
+        );
+        // Greedy: target picks alt branch 1 -> 3 -> bonus 4
+        let rows_g = vec![
+            vec![0.0, 9.0, 0.0, 0.0, 0.0], // node 0 -> 1 (matches node 3!)
+            vec![9.0, 0.0, 0.0, 0.0, 0.0], // node 1 (not taken)
+            vec![9.0, 0.0, 0.0, 0.0, 0.0], // node 2 (not taken)
+            vec![0.0, 0.0, 0.0, 9.0, 0.0], // node 3 -> 3 (matches node 4!)
+            vec![0.0, 0.0, 0.0, 0.0, 9.0], // node 4 -> bonus 4
+        ];
+        let mut gen = Vec::new();
+        let mut rng = Mt19937_64::default();
+        rng.seed(123);
+        let out_g = verify_tree_rows(
+            &rows_g,
+            &tree,
+            None,
+            &SampCfg {
+                temp: 0.0,
+                ..SampCfg::default()
+            },
+            &mut gen,
+            &mut rng,
+            None,
+            false,
+            &[99],
+            16,
+        );
+        assert_eq!(out_g.accepted, 2);
+        assert_eq!(out_g.path_nodes, vec![0, 3, 4]);
+        assert_eq!(out_g.path_tokens, vec![9, 1, 3]);
+        assert_eq!(out_g.emitted, vec![1, 3, 4]);
+
+        // Sampled hybrid Leviathan + deterministic backup d2: verify exact marginal target p!
+        let target_logits = vec![0.0f32, 0.5877867, -0.22314355, -0.9162907]; // exp -> [1.0, 1.8, 0.8, 0.4] => [0.25, 0.45, 0.20, 0.10]
+        let target_p = [0.25f64, 0.45, 0.20, 0.10];
+        let q_probs = [0.50f64, 0.25, 0.15, 0.10];
+        let q_row: Vec<(i32, f64)> = (0..4).map(|i| (i as i32, q_probs[i])).collect();
+        let rows_s = vec![target_logits.clone(); 3];
+        let q_rows = vec![Some(q_row), None, None];
+        let samp = SampCfg {
+            temp: 1.0,
+            top_p: 1.0,
+            ..SampCfg::default()
+        };
+        let n_trials = 60_000usize;
+        let mut counts = [0usize; 4];
+        let mut acc_n = 0usize;
+        for _ in 0..n_trials {
+            let u = rng.uniform_01();
+            let d1 = if u < 0.50 {
+                0
+            } else if u < 0.75 {
+                1
+            } else if u < 0.90 {
+                2
+            } else {
+                3
+            };
+            let d2 = if d1 == 0 { 1 } else { 0 };
+            let t =
+                SpecTree::from_topological(vec![9, d1, d2], vec![-1, 0, 0], vec![1.0, 0.5, 0.25]);
+            let mut g = Vec::new();
+            let out = verify_tree_rows(
+                &rows_s,
+                &t,
+                Some(&q_rows),
+                &samp,
+                &mut g,
+                &mut rng,
+                None,
+                false,
+                &[99],
+                16,
+            );
+            acc_n += out.accepted;
+            counts[out.emitted[0] as usize] += 1;
+        }
+        for (tok, &tp) in target_p.iter().enumerate() {
+            let emp = counts[tok] as f64 / n_trials as f64;
+            assert!(
+                (emp - tp).abs() < 0.01,
+                "tree hybrid tok {tok}: empirical {emp:.4} vs target {tp:.4}"
+            );
+        }
+        let emp_acc = acc_n as f64 / n_trials as f64;
+        assert!(
+            (emp_acc - 0.95).abs() < 0.01,
+            "tree hybrid acceptance {emp_acc:.4} vs 0.9500"
+        );
     }
 }

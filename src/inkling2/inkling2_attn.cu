@@ -126,6 +126,76 @@ __global__ void __launch_bounds__(32) k_kv_store_seq(
     talus::kv::store_vec_head(vs, v_buf, v_scale, row, kh, n_kv, head_dim, fmt, lane, true);
 }
 
+// Hazard-free sequential KV row compaction for speculative tree commit:
+// Grid (n_kv,), Block 32 (1 wave per KV head). Copies src_pos[k] -> dst_pos[k] for k=0..n_moves-1
+// in strict sequential order so overlapping chains (e.g. 3->1, 4->2, 5->3) never race.
+__global__ void __launch_bounds__(32) k_kv_compact_rows(
+    void* __restrict__ k_buf,
+    void* __restrict__ v_buf,
+    void* __restrict__ k_scale,
+    void* __restrict__ v_scale,
+    const int32_t* __restrict__ page_table,
+    const int32_t* __restrict__ src_pos_dev,
+    const int32_t* __restrict__ dst_pos_dev,
+    int n_moves, int n_kv, int head_dim, int kv_cap,
+    int is_swa, int kv_fmt, int chunk_shift) {
+    const int kh = blockIdx.x;
+    if (kh >= n_kv) return;
+    const int lane = threadIdx.x;
+
+    const int eff_fmt = (is_swa || k_scale == nullptr || v_scale == nullptr ||
+                         (talus::kv::is_rht_format(kv_fmt) && head_dim != 128))
+                        ? TKI_KV_F16 : kv_fmt;
+
+    int k_bytes = head_dim * 2;
+    int v_bytes = head_dim * 2;
+    if (eff_fmt == TKI_KV_INT8) {
+        k_bytes = head_dim;
+        v_bytes = head_dim;
+    } else if (eff_fmt == TKI_KV_Q4 || eff_fmt == TKI_KV_RHT_K4V4) {
+        k_bytes = head_dim >> 1;
+        v_bytes = head_dim >> 1;
+    } else if (eff_fmt == TKI_KV_RHT_K4V2) {
+        k_bytes = head_dim >> 1;
+        v_bytes = head_dim >> 2;
+    } else if (eff_fmt == TKI_KV_RHT_K2V2) {
+        k_bytes = head_dim >> 2;
+        v_bytes = head_dim >> 2;
+    }
+    const int k_u32 = k_bytes >> 2;
+    const int v_u32 = v_bytes >> 2;
+    const bool has_sc = (eff_fmt != TKI_KV_F16);
+    const int n_grp = head_dim >> 6;
+
+    uint32_t* kb32 = static_cast<uint32_t*>(k_buf);
+    uint32_t* vb32 = static_cast<uint32_t*>(v_buf);
+    __half* ks16 = static_cast<__half*>(k_scale);
+    __half* vs16 = static_cast<__half*>(v_scale);
+
+    for (int k = 0; k < n_moves; ++k) {
+        const int sp = src_pos_dev[k];
+        const int dp = dst_pos_dev[k];
+        if (sp == dp) continue;
+        const size_t srow = phys_row_of(sp, kv_cap, is_swa, page_table, chunk_shift);
+        const size_t drow = phys_row_of(dp, kv_cap, is_swa, page_table, chunk_shift);
+        if (srow == drow) continue;
+        const size_t sh = srow * static_cast<size_t>(n_kv) + static_cast<size_t>(kh);
+        const size_t dh = drow * static_cast<size_t>(n_kv) + static_cast<size_t>(kh);
+        for (int i = lane; i < k_u32; i += 32) {
+            kb32[dh * static_cast<size_t>(k_u32) + i] = kb32[sh * static_cast<size_t>(k_u32) + i];
+        }
+        for (int i = lane; i < v_u32; i += 32) {
+            vb32[dh * static_cast<size_t>(v_u32) + i] = vb32[sh * static_cast<size_t>(v_u32) + i];
+        }
+        if (has_sc) {
+            for (int g = lane; g < n_grp; g += 32) {
+                ks16[dh * static_cast<size_t>(n_grp) + g] = ks16[sh * static_cast<size_t>(n_grp) + g];
+                vs16[dh * static_cast<size_t>(n_grp) + g] = vs16[sh * static_cast<size_t>(n_grp) + g];
+            }
+        }
+    }
+}
+
 using talus::kv::load_kv4_f32;
 using talus::kv::load_kv4_lds128;
 
@@ -564,8 +634,10 @@ __global__ void __launch_bounds__(96, 4) k_attn_decode_gqa3_split_p1(
 // GQA-3 Shared Split-KV Speculative Verify Pass 1 (templated on FMT, T = 1..15, head_dim == 128, n_head == n_kv * 3):
 // Up to 8 query tokens x 3 GQA heads = 24 queries share ONE 12 KB LDS load of K/V[24][128]!
 // 24*32 = 768 = 2*384 exact full-wave passes, hoisted rel_extent & interior-tile fast path!
+// When IS_TREE=true, prefix keys [0..pos_base-1] use the exact same fast paths at full speed and
+// tree keys [pos_base..pos_base+T-1] apply `tree_anc_mask[t]` + exact `tree_depth[j]` RelPos distance.
 // Grid: (n_kv, n_split, (T + 7) / 8), Block: 384 (12 waves = 4 base tokens x 3 GQA heads).
-template <int FMT>
+template <int FMT, bool IS_TREE = false>
 __global__ void __launch_bounds__(384, 2) k_attn_verify_gqa3_split_p1(
     const float* __restrict__ q,
     const float* __restrict__ r,
@@ -578,6 +650,9 @@ __global__ void __launch_bounds__(384, 2) k_attn_verify_gqa3_split_p1(
     const int32_t* __restrict__ page_table,
     float* __restrict__ split_scratch,
     const int32_t* __restrict__ pos_dev,
+    const int32_t* __restrict__ kv_pos0_dev,
+    const uint32_t* __restrict__ tree_anc_mask,
+    const int32_t* __restrict__ tree_depth,
     int pos0, int T, int n_head, int n_kv,
     int d_rel, int rel_extent, int swa_win, int kv_cap,
     int is_swa, int chunk_shift, int n_split) {
@@ -600,14 +675,15 @@ __global__ void __launch_bounds__(384, 2) k_attn_verify_gqa3_split_p1(
     const bool vb = (tb < T);
 
     const int t_last = min(t0 + 7, T - 1);
-    const int pos_first = pos_dev ? pos_dev[t0] : (pos0 + t0);
-    const int pos_last  = pos_dev ? pos_dev[t_last] : (pos0 + t_last);
+    const int pos_base = IS_TREE ? kv_pos0_dev[0] : 0;
+    const int pos_first = IS_TREE ? pos_base : (pos_dev ? pos_dev[t0] : (pos0 + t0));
+    const int kv_last   = IS_TREE ? (pos_base + t_last) : (pos_dev ? pos_dev[t_last] : (pos0 + t_last));
 
     const int k_start_tile = is_swa ? max(0, pos_first - swa_win + 1) : 0;
-    const int total_k = pos_last - k_start_tile + 1;
+    const int total_k = kv_last - k_start_tile + 1;
     const int chunk = (total_k + n_split - 1) / n_split;
     const int kp0_sp = k_start_tile + sp * chunk;
-    const int kp1_sp = min(pos_last + 1, kp0_sp + chunk);
+    const int kp1_sp = min(kv_last + 1, kp0_sp + chunk);
 
     const int stride = 130;
     if (kp0_sp >= kp1_sp && sp > 0) {
@@ -628,6 +704,8 @@ __global__ void __launch_bounds__(384, 2) k_attn_verify_gqa3_split_p1(
     const int pos_b = vb ? (pos_dev ? pos_dev[tb] : (pos0 + tb)) : 0;
     const int ks_a = is_swa ? max(0, pos_a - swa_win + 1) : 0;
     const int ks_b = is_swa ? max(0, pos_b - swa_win + 1) : 0;
+    const uint32_t mask_a = (IS_TREE && va) ? tree_anc_mask[ta] : 0u;
+    const uint32_t mask_b = (IS_TREE && vb) ? tree_anc_mask[tb] : 0u;
 
     constexpr float kLog2E = 1.4426950408889634f;
     constexpr float kLn2   = 0.6931471805599453f;
@@ -682,13 +760,14 @@ __global__ void __launch_bounds__(384, 2) k_attn_verify_gqa3_split_p1(
 
         if (va || vb) {
             const int kp_end = kp_tile + n_tile - 1;
+            const bool tile_has_tree = IS_TREE && (kp_end >= pos_base);
             const bool tile_has_rel =
                 (va && (pos_a - kp_end) < rel_extent) ||
                 (vb && (pos_b - kp_end) < rel_extent);
-            const bool fast_both = va && vb && !tile_has_rel &&
+            const bool fast_both = va && vb && !tile_has_rel && !tile_has_tree &&
                 kp_tile >= ks_a && kp_end <= pos_a &&
                 kp_tile >= ks_b && kp_end <= pos_b;
-            const bool fast_a_only = va && !vb && !tile_has_rel &&
+            const bool fast_a_only = va && !vb && !tile_has_rel && !tile_has_tree &&
                 kp_tile >= ks_a && kp_end <= pos_a;
             if (fast_both) {
                 int j = 0;
@@ -865,11 +944,19 @@ __global__ void __launch_bounds__(384, 2) k_attn_verify_gqa3_split_p1(
                     const float v0 = __low2float(va_h), v1 = __high2float(va_h);
                     const float v2 = __low2float(vb_h), v3 = __high2float(vb_h);
 
-                    if (va && kp >= ks_a && kp <= pos_a) {
+                    const bool is_tree_k = IS_TREE && (kp >= pos_base);
+                    const int node_j = is_tree_k ? (kp - pos_base) : 0;
+                    const int k_pos = is_tree_k ? (pos_base + tree_depth[node_j]) : kp;
+                    const bool ok_a = va && (is_tree_k ? ((mask_a & (1u << node_j)) != 0u)
+                                                       : (kp >= ks_a && kp <= pos_a));
+                    const bool ok_b = vb && (is_tree_k ? ((mask_b & (1u << node_j)) != 0u)
+                                                       : (kp >= ks_b && kp <= pos_b));
+
+                    if (ok_a) {
                         float dot = wave32_sum(attn_dot2_f16(qha0, ka, attn_dot2_f16(qha1, kb, 0.0f)));
                         float rbias = 0.0f;
-                        if (tile_has_rel) {
-                            const int dist = pos_a - kp;
+                        if (tile_has_rel || is_tree_k) {
+                            const int dist = pos_a - k_pos;
                             if (dist < rel_extent) {
                                 const float rp = (lane < d_rel) ? rel_proj_t[static_cast<size_t>(dist) * d_rel + lane] : 0.0f;
                                 rbias = __shfl(wave16_sum(ra_lane * rp), 0, 32);
@@ -889,11 +976,11 @@ __global__ void __launch_bounds__(384, 2) k_attn_verify_gqa3_split_p1(
                             oa2 = fmaf(w, v2, oa2); oa3 = fmaf(w, v3, oa3);
                         }
                     }
-                    if (vb && kp >= ks_b && kp <= pos_b) {
+                    if (ok_b) {
                         float dot = wave32_sum(attn_dot2_f16(qhb0, ka, attn_dot2_f16(qhb1, kb, 0.0f)));
                         float rbias = 0.0f;
-                        if (tile_has_rel) {
-                            const int dist = pos_b - kp;
+                        if (tile_has_rel || is_tree_k) {
+                            const int dist = pos_b - k_pos;
                             if (dist < rel_extent) {
                                 const float rp = (lane < d_rel) ? rel_proj_t[static_cast<size_t>(dist) * d_rel + lane] : 0.0f;
                                 rbias = __shfl(wave16_sum(rb_lane * rp), 0, 32);
@@ -1474,6 +1561,20 @@ int tki_kv_store_seq_dev(const float* k_in, const float* v_in,
     return static_cast<int>(hipGetLastError());
 }
 
+int tki_kv_compact_rows(void* k_buf, void* v_buf, void* k_scale, void* v_scale,
+                        const int32_t* page_table,
+                        const int32_t* src_pos_dev, const int32_t* dst_pos_dev,
+                        int n_moves, int n_kv, int head_dim, int kv_cap,
+                        int is_swa, int kv_fmt, int chunk_shift, void* stream) {
+    if (n_moves <= 0 || n_kv <= 0) return 0;
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    hipLaunchKernelGGL(k_kv_compact_rows, dim3(static_cast<unsigned>(n_kv)), dim3(32), 0, s,
+                       k_buf, v_buf, k_scale, v_scale, page_table,
+                       src_pos_dev, dst_pos_dev, n_moves, n_kv, head_dim, kv_cap,
+                       is_swa, kv_fmt, chunk_shift);
+    return static_cast<int>(hipGetLastError());
+}
+
 int tki_attn_decode_slots(const float* q, const float* r, const float* sinks, const float* gate_a,
                           const float* rel_proj_t,
                           const tki_attn_slot_desc_t* slots_dev,
@@ -1593,10 +1694,11 @@ int tki_attn_prefill_seq_dev_split(const float* q, const float* r, const float* 
                 static_cast<unsigned>((T + 7) / 8));
         const int eff_fmt = (is_swa || k_scale == nullptr || v_scale == nullptr) ? TKI_KV_F16 : kv_fmt;
 #define LAUNCH_VER_GQA3(F) \
-    hipLaunchKernelGGL(k_attn_verify_gqa3_split_p1<F>, g1, dim3(384), 0, s, \
+    hipLaunchKernelGGL((k_attn_verify_gqa3_split_p1<F, false>), g1, dim3(384), 0, s, \
                        q, r, sinks, rel_proj_t, \
                        k_buf, v_buf, k_scale, v_scale, page_table, split_scratch, \
-                       pos_dev, 0, T, n_head, n_kv, d_rel, rel_extent, swa_win, kv_cap, \
+                       pos_dev, nullptr, nullptr, nullptr, \
+                       0, T, n_head, n_kv, d_rel, rel_extent, swa_win, kv_cap, \
                        is_swa, chunk_shift, n_split)
         switch (eff_fmt) {
             case TKI_KV_INT8:     LAUNCH_VER_GQA3(TKI_KV_INT8);     break;
@@ -1636,6 +1738,48 @@ int tki_attn_prefill_seq_dev(const float* q, const float* r, const float* sinks,
                                           nullptr, out, pos_dev, T, n_head, n_kv, head_dim,
                                           d_rel, rel_extent, swa_win, kv_cap,
                                           is_swa, kv_fmt, chunk_shift, 0, stream);
+}
+
+int tki_attn_verify_tree_split(const float* q, const float* r, const float* sinks,
+                               const float* gate_a, const float* rel_proj_t,
+                               const void* k_buf, const void* v_buf,
+                               const void* k_scale, const void* v_scale,
+                               const int32_t* page_table,
+                               float* split_scratch, float* out,
+                               const int32_t* pos_dev, const int32_t* kv_pos0_dev,
+                               const uint32_t* tree_anc_mask, const int32_t* tree_depth,
+                               int T, int n_head, int n_kv, int head_dim,
+                               int d_rel, int rel_extent, int swa_win, int kv_cap,
+                               int is_swa, int kv_fmt, int chunk_shift, int n_split, void* stream) {
+    if (T <= 0) return 0;
+    if (T > 32 || head_dim != 128 || n_head != n_kv * 3 || split_scratch == nullptr || n_split < 1) {
+        return -1;
+    }
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    dim3 g1(static_cast<unsigned>(n_kv), static_cast<unsigned>(n_split),
+            static_cast<unsigned>((T + 7) / 8));
+    const int eff_fmt = (is_swa || k_scale == nullptr || v_scale == nullptr) ? TKI_KV_F16 : kv_fmt;
+#define LAUNCH_TREE_GQA3(F) \
+    hipLaunchKernelGGL((k_attn_verify_gqa3_split_p1<F, true>), g1, dim3(384), 0, s, \
+                       q, r, sinks, rel_proj_t, \
+                       k_buf, v_buf, k_scale, v_scale, page_table, split_scratch, \
+                       pos_dev, kv_pos0_dev, tree_anc_mask, tree_depth, \
+                       0, T, n_head, n_kv, d_rel, rel_extent, swa_win, kv_cap, \
+                       is_swa, chunk_shift, n_split)
+    switch (eff_fmt) {
+        case TKI_KV_INT8:     LAUNCH_TREE_GQA3(TKI_KV_INT8);     break;
+        case TKI_KV_Q4:       LAUNCH_TREE_GQA3(TKI_KV_Q4);       break;
+        case TKI_KV_RHT_K4V4: LAUNCH_TREE_GQA3(TKI_KV_RHT_K4V4); break;
+        case TKI_KV_RHT_K4V2: LAUNCH_TREE_GQA3(TKI_KV_RHT_K4V2); break;
+        case TKI_KV_RHT_K2V2: LAUNCH_TREE_GQA3(TKI_KV_RHT_K2V2); break;
+        default:              LAUNCH_TREE_GQA3(TKI_KV_F16);      break;
+    }
+#undef LAUNCH_TREE_GQA3
+    const int apply_rht_inv = (!is_swa && talus::kv::is_rht_format(kv_fmt)) ? 1 : 0;
+    dim3 g2(static_cast<unsigned>(n_head), static_cast<unsigned>(T));
+    hipLaunchKernelGGL(k_attn_decode_split_p2, g2, dim3(32), 0, s,
+                       split_scratch, gate_a, out, T, n_head, head_dim, n_split, apply_rht_inv);
+    return static_cast<int>(hipGetLastError());
 }
 
 }  // extern "C"

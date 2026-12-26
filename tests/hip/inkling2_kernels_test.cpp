@@ -1445,6 +1445,442 @@ static void test_fv51_kernels() {
     }
 }
 
+static void test_tree_spec_kernels() {
+    // 1. Tree ShortConv-4 (static, dynamic, _add, and fused KV) parity vs sequential paths
+    // Tree (T=10):
+    //   0 -> 1 -> 2 -> 3 -> 4   (main branch, depth 0..4)
+    //   0 -> 5 -> 6 -> 7        (alt root branch, depth 0..3)
+    //   1 -> 8 -> 9             (mid branch, depth 0..3)
+    const int T = 10;
+    const int parent[T] = {-1, 0, 1, 2, 3, 0, 5, 6, 1, 8};
+    std::vector<int32_t> tree_lags(T * 3);
+    std::vector<int32_t> tree_depth(T, 0);
+    std::vector<uint32_t> tree_anc_mask(T, 0u);
+    for (int t = 0; t < T; ++t) {
+        int p1 = parent[t];
+        int p2 = (p1 >= 0) ? parent[p1] : -2;
+        int p3 = (p2 >= 0) ? parent[p2] : (p1 >= 0 ? -2 : -3);
+        tree_lags[t * 3 + 0] = (p3 >= 0) ? p3 : (p2 >= 0 ? -1 : (p1 >= 0 ? -2 : -3));
+        tree_lags[t * 3 + 1] = (p2 >= 0) ? p2 : (p1 >= 0 ? -1 : -2);
+        tree_lags[t * 3 + 2] = (p1 >= 0) ? p1 : -1;
+        tree_depth[t] = (p1 >= 0) ? (tree_depth[p1] + 1) : 0;
+        uint32_t m = 1u << t;
+        for (int a = p1; a >= 0; a = parent[a]) m |= (1u << a);
+        tree_anc_mask[t] = m;
+    }
+    const std::vector<std::vector<int>> paths = {
+        {0, 1, 2, 3, 4},
+        {0, 5, 6, 7},
+        {0, 1, 8, 9},
+    };
+    {
+        const int C = 512, n_heads = 4;
+        auto cur_k = make_vec(T * C, 601, 0.5f);
+        auto cur_v = make_vec(T * C, 602, 0.5f);
+        auto sw_k  = make_vec(C * 4, 603, 0.3f);
+        auto sw_v  = make_vec(C * 4, 604, 0.3f);
+        auto dyn_k = make_vec(T * n_heads * 4, 605, 0.25f);
+        auto dyn_v = make_vec(T * n_heads * 4, 606, 0.25f);
+        auto h0_k  = make_vec(3 * C, 607, 0.4f);
+        auto h0_v  = make_vec(3 * C, 608, 0.4f);
+        auto accum0 = make_vec(T * C, 609, 0.4f);
+
+        float *dck, *dcv, *dswk, *dswv, *ddk, *ddv, *dhk, *dhv, *dtrk, *dtrv, *dok, *dov, *dacc;
+        int32_t *dlags;
+        CHECK_HIP(hipMalloc(&dck, cur_k.size() * 4));
+        CHECK_HIP(hipMalloc(&dcv, cur_v.size() * 4));
+        CHECK_HIP(hipMalloc(&dswk, sw_k.size() * 4));
+        CHECK_HIP(hipMalloc(&dswv, sw_v.size() * 4));
+        CHECK_HIP(hipMalloc(&ddk, dyn_k.size() * 4));
+        CHECK_HIP(hipMalloc(&ddv, dyn_v.size() * 4));
+        CHECK_HIP(hipMalloc(&dhk, h0_k.size() * 4));
+        CHECK_HIP(hipMalloc(&dhv, h0_v.size() * 4));
+        CHECK_HIP(hipMalloc(&dtrk, T * 3 * C * 4));
+        CHECK_HIP(hipMalloc(&dtrv, T * 3 * C * 4));
+        CHECK_HIP(hipMalloc(&dok, T * C * 4));
+        CHECK_HIP(hipMalloc(&dov, T * C * 4));
+        CHECK_HIP(hipMalloc(&dacc, T * C * 4));
+        CHECK_HIP(hipMalloc(&dlags, tree_lags.size() * 4));
+
+        CHECK_HIP(hipMemcpy(dck, cur_k.data(), cur_k.size() * 4, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(dcv, cur_v.data(), cur_v.size() * 4, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(dswk, sw_k.data(), sw_k.size() * 4, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(dswv, sw_v.data(), sw_v.size() * 4, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(ddk, dyn_k.data(), dyn_k.size() * 4, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(ddv, dyn_v.data(), dyn_v.size() * 4, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(dhk, h0_k.data(), h0_k.size() * 4, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(dhv, h0_v.data(), h0_v.size() * 4, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(dacc, accum0.data(), accum0.size() * 4, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(dlags, tree_lags.data(), tree_lags.size() * 4, hipMemcpyHostToDevice));
+
+        CHECK_HIP(hipError_t(tki_sconv4_kv_tree_trace(
+            dck, dswk, ddk, dhk, dtrk, dok,
+            dcv, dswv, ddv, dhv, dtrv, dov,
+            dlags, T, C, n_heads, nullptr)));
+        CHECK_HIP(hipError_t(tki_sconv4_tree_trace_add(
+            dck, dswk, nullptr, dhk, nullptr, dacc,
+            dlags, T, C, 0, nullptr)));
+        CHECK_HIP(hipDeviceSynchronize());
+
+        std::vector<float> got_k(T * C), got_v(T * C), got_trk(T * 3 * C), got_trv(T * 3 * C);
+        std::vector<float> got_acc(T * C), got_hk_after(3 * C);
+        CHECK_HIP(hipMemcpy(got_k.data(), dok, got_k.size() * 4, hipMemcpyDeviceToHost));
+        CHECK_HIP(hipMemcpy(got_v.data(), dov, got_v.size() * 4, hipMemcpyDeviceToHost));
+        CHECK_HIP(hipMemcpy(got_trk.data(), dtrk, got_trk.size() * 4, hipMemcpyDeviceToHost));
+        CHECK_HIP(hipMemcpy(got_trv.data(), dtrv, got_trv.size() * 4, hipMemcpyDeviceToHost));
+        CHECK_HIP(hipMemcpy(got_acc.data(), dacc, got_acc.size() * 4, hipMemcpyDeviceToHost));
+        CHECK_HIP(hipMemcpy(got_hk_after.data(), dhk, got_hk_after.size() * 4, hipMemcpyDeviceToHost));
+        if (max_abs_diff(h0_k, got_hk_after) > 0.0f) {
+            std::fprintf(stderr, "sconv4_tree mutated input history!\n");
+            std::exit(31);
+        }
+
+        // Compare every node on every branch against sequential tki_sconv4_seq_trace!
+        float max_d_kv = 0.0f, max_d_tr = 0.0f, max_d_add = 0.0f;
+        for (const auto& path : paths) {
+            const int L = static_cast<int>(path.size());
+            std::vector<float> pk(L * C), pv(L * C), pdk(L * n_heads * 4), pdv(L * n_heads * 4), pacc(L * C);
+            for (int i = 0; i < L; ++i) {
+                int nd = path[i];
+                std::memcpy(&pk[i * C], &cur_k[nd * C], C * 4);
+                std::memcpy(&pv[i * C], &cur_v[nd * C], C * 4);
+                std::memcpy(&pdk[i * n_heads * 4], &dyn_k[nd * n_heads * 4], n_heads * 16);
+                std::memcpy(&pdv[i * n_heads * 4], &dyn_v[nd * n_heads * 4], n_heads * 16);
+                std::memcpy(&pacc[i * C], &accum0[nd * C], C * 4);
+            }
+            float *rck, *rcv, *rdk, *rdv, *rhk, *rhv, *rtrk, *rtrv, *rok, *rov, *racc;
+            CHECK_HIP(hipMalloc(&rck, pk.size() * 4)); CHECK_HIP(hipMalloc(&rcv, pv.size() * 4));
+            CHECK_HIP(hipMalloc(&rdk, pdk.size() * 4)); CHECK_HIP(hipMalloc(&rdv, pdv.size() * 4));
+            CHECK_HIP(hipMalloc(&rhk, 3 * C * 4)); CHECK_HIP(hipMalloc(&rhv, 3 * C * 4));
+            CHECK_HIP(hipMalloc(&rtrk, L * 3 * C * 4)); CHECK_HIP(hipMalloc(&rtrv, L * 3 * C * 4));
+            CHECK_HIP(hipMalloc(&rok, L * C * 4)); CHECK_HIP(hipMalloc(&rov, L * C * 4));
+            CHECK_HIP(hipMalloc(&racc, L * C * 4));
+            CHECK_HIP(hipMemcpy(rck, pk.data(), pk.size() * 4, hipMemcpyHostToDevice));
+            CHECK_HIP(hipMemcpy(rcv, pv.data(), pv.size() * 4, hipMemcpyHostToDevice));
+            CHECK_HIP(hipMemcpy(rdk, pdk.data(), pdk.size() * 4, hipMemcpyHostToDevice));
+            CHECK_HIP(hipMemcpy(rdv, pdv.data(), pdv.size() * 4, hipMemcpyHostToDevice));
+            CHECK_HIP(hipMemcpy(rhk, h0_k.data(), 3 * C * 4, hipMemcpyHostToDevice));
+            CHECK_HIP(hipMemcpy(rhv, h0_v.data(), 3 * C * 4, hipMemcpyHostToDevice));
+            CHECK_HIP(hipMemcpy(racc, pacc.data(), pacc.size() * 4, hipMemcpyHostToDevice));
+            CHECK_HIP(hipError_t(tki_sconv4_kv_seq_trace(
+                rck, dswk, rdk, rhk, rtrk, rok,
+                rcv, dswv, rdv, rhv, rtrv, rov,
+                L, C, n_heads, nullptr)));
+            CHECK_HIP(hipMemcpy(rhk, h0_k.data(), 3 * C * 4, hipMemcpyHostToDevice));
+            CHECK_HIP(hipError_t(tki_sconv4_seq_trace_add(
+                rck, dswk, nullptr, rhk, nullptr, racc, L, C, 0, nullptr)));
+            CHECK_HIP(hipDeviceSynchronize());
+            std::vector<float> ref_k(L * C), ref_v(L * C), ref_trk(L * 3 * C), ref_trv(L * 3 * C), ref_acc(L * C);
+            CHECK_HIP(hipMemcpy(ref_k.data(), rok, ref_k.size() * 4, hipMemcpyDeviceToHost));
+            CHECK_HIP(hipMemcpy(ref_v.data(), rov, ref_v.size() * 4, hipMemcpyDeviceToHost));
+            CHECK_HIP(hipMemcpy(ref_trk.data(), rtrk, ref_trk.size() * 4, hipMemcpyDeviceToHost));
+            CHECK_HIP(hipMemcpy(ref_trv.data(), rtrv, ref_trv.size() * 4, hipMemcpyDeviceToHost));
+            CHECK_HIP(hipMemcpy(ref_acc.data(), racc, ref_acc.size() * 4, hipMemcpyDeviceToHost));
+            for (int i = 0; i < L; ++i) {
+                int nd = path[i];
+                for (int c = 0; c < C; ++c) {
+                    max_d_kv = std::max(max_d_kv, std::fabs(got_k[nd * C + c] - ref_k[i * C + c]));
+                    max_d_kv = std::max(max_d_kv, std::fabs(got_v[nd * C + c] - ref_v[i * C + c]));
+                    max_d_add = std::max(max_d_add, std::fabs(got_acc[nd * C + c] - ref_acc[i * C + c]));
+                }
+                for (int c = 0; c < 3 * C; ++c) {
+                    max_d_tr = std::max(max_d_tr, std::fabs(got_trk[nd * 3 * C + c] - ref_trk[i * 3 * C + c]));
+                    max_d_tr = std::max(max_d_tr, std::fabs(got_trv[nd * 3 * C + c] - ref_trv[i * 3 * C + c]));
+                }
+            }
+            CHECK_HIP(hipFree(rck)); CHECK_HIP(hipFree(rcv));
+            CHECK_HIP(hipFree(rdk)); CHECK_HIP(hipFree(rdv));
+            CHECK_HIP(hipFree(rhk)); CHECK_HIP(hipFree(rhv));
+            CHECK_HIP(hipFree(rtrk)); CHECK_HIP(hipFree(rtrv));
+            CHECK_HIP(hipFree(rok)); CHECK_HIP(hipFree(rov));
+            CHECK_HIP(hipFree(racc));
+        }
+        std::printf("sconv4_tree(T=10):     kv=%.3e  tr=%.3e  add=%.3e\n", max_d_kv, max_d_tr, max_d_add);
+        if (max_d_kv > 1e-6f || max_d_tr > 1e-6f || max_d_add > 1e-6f) std::exit(31);
+
+        CHECK_HIP(hipFree(dck)); CHECK_HIP(hipFree(dcv));
+        CHECK_HIP(hipFree(dswk)); CHECK_HIP(hipFree(dswv));
+        CHECK_HIP(hipFree(ddk)); CHECK_HIP(hipFree(ddv));
+        CHECK_HIP(hipFree(dhk)); CHECK_HIP(hipFree(dhv));
+        CHECK_HIP(hipFree(dtrk)); CHECK_HIP(hipFree(dtrv));
+        CHECK_HIP(hipFree(dok)); CHECK_HIP(hipFree(dov));
+        CHECK_HIP(hipFree(dacc)); CHECK_HIP(hipFree(dlags));
+    }
+
+    // 2. Tree-masked GQA-3 Split-KV Attention + KV Row Compaction on both SWA-F16 & Global-RHT_K4V4
+    for (int mode = 0; mode < 2; ++mode) {
+        const int is_swa = (mode == 0) ? 1 : 0;
+        const int kv_fmt = (mode == 0) ? TKI_KV_F16 : TKI_KV_RHT_K4V4;
+        const int n_head = 6, n_kv = 2, head_dim = 128, d_rel = 16, rel_extent = 64;
+        const int swa_win = 128, kv_cap = 256;
+        const int pos0 = 135; // > swa_win to exercise SWA wrap + prefix tiles + RelPos!
+        const int n_split = 4;
+
+        auto k_pref = make_vec(pos0 * n_kv * head_dim, 701 + mode, 0.5f);
+        auto v_pref = make_vec(pos0 * n_kv * head_dim, 702 + mode, 0.5f);
+        auto q_tree = make_vec(T * n_head * head_dim, 703 + mode, 0.5f);
+        auto r_tree = make_vec(T * n_head * d_rel, 704 + mode, 0.3f);
+        auto k_tree = make_vec(T * n_kv * head_dim, 705 + mode, 0.5f);
+        auto v_tree = make_vec(T * n_kv * head_dim, 706 + mode, 0.5f);
+        auto sinks  = make_vec(T * n_head, 707 + mode, 0.2f);
+        auto gate_a = make_vec(T * n_head * head_dim, 708 + mode, 0.5f);
+        auto rel_pt = make_vec(rel_extent * d_rel, 709 + mode, 0.2f);
+
+        // Next-step probe query after compacting alt branch {0, 5, 6, 7} -> {pos0..pos0+3}
+        auto q_next = make_vec(n_head * head_dim, 710 + mode, 0.5f);
+        auto r_next = make_vec(n_head * d_rel, 711 + mode, 0.3f);
+        auto k_next = make_vec(n_kv * head_dim, 712 + mode, 0.5f);
+        auto v_next = make_vec(n_kv * head_dim, 713 + mode, 0.5f);
+        auto s_next = make_vec(n_head, 714 + mode, 0.2f);
+        auto g_next = make_vec(n_head * head_dim, 715 + mode, 0.5f);
+
+        const size_t kv_bytes = (kv_fmt == TKI_KV_F16)
+            ? (size_t(kv_cap) * n_kv * head_dim * 2)
+            : (size_t(kv_cap) * n_kv * (head_dim / 2));
+        const size_t sc_bytes = size_t(kv_cap) * n_kv * 2 * 2;
+
+        void *dkb, *dvb, *dks = nullptr, *dvs = nullptr;
+        void *dkb_ref, *dvb_ref, *dks_ref = nullptr, *dvs_ref = nullptr;
+        CHECK_HIP(hipMalloc(&dkb, kv_bytes)); CHECK_HIP(hipMalloc(&dvb, kv_bytes));
+        CHECK_HIP(hipMalloc(&dkb_ref, kv_bytes)); CHECK_HIP(hipMalloc(&dvb_ref, kv_bytes));
+        if (!is_swa) {
+            CHECK_HIP(hipMalloc(&dks, sc_bytes)); CHECK_HIP(hipMalloc(&dvs, sc_bytes));
+            CHECK_HIP(hipMalloc(&dks_ref, sc_bytes)); CHECK_HIP(hipMalloc(&dvs_ref, sc_bytes));
+        }
+
+        float *dkp, *dvp, *dqt, *drt, *dkt, *dvt, *dst, *dgt, *drpt, *dscr, *dout_tree;
+        int32_t *dpos, *dkvslot, *dkvpos0, *ddepth;
+        uint32_t *dmask;
+        CHECK_HIP(hipMalloc(&dkp, k_pref.size() * 4)); CHECK_HIP(hipMalloc(&dvp, v_pref.size() * 4));
+        CHECK_HIP(hipMalloc(&dqt, q_tree.size() * 4)); CHECK_HIP(hipMalloc(&drt, r_tree.size() * 4));
+        CHECK_HIP(hipMalloc(&dkt, k_tree.size() * 4)); CHECK_HIP(hipMalloc(&dvt, v_tree.size() * 4));
+        CHECK_HIP(hipMalloc(&dst, sinks.size() * 4));  CHECK_HIP(hipMalloc(&dgt, gate_a.size() * 4));
+        CHECK_HIP(hipMalloc(&drpt, rel_pt.size() * 4));
+        CHECK_HIP(hipMalloc(&dscr, size_t(T) * n_head * n_split * (head_dim + 2) * 4));
+        CHECK_HIP(hipMalloc(&dout_tree, size_t(T) * n_head * head_dim * 4));
+        CHECK_HIP(hipMalloc(&dpos, T * 4)); CHECK_HIP(hipMalloc(&dkvslot, T * 4));
+        CHECK_HIP(hipMalloc(&dkvpos0, 4));  CHECK_HIP(hipMalloc(&ddepth, T * 4));
+        CHECK_HIP(hipMalloc(&dmask, T * 4));
+
+        CHECK_HIP(hipMemcpy(dkp, k_pref.data(), k_pref.size() * 4, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(dvp, v_pref.data(), v_pref.size() * 4, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(dqt, q_tree.data(), q_tree.size() * 4, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(drt, r_tree.data(), r_tree.size() * 4, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(dkt, k_tree.data(), k_tree.size() * 4, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(dvt, v_tree.data(), v_tree.size() * 4, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(dst, sinks.data(), sinks.size() * 4, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(dgt, gate_a.data(), gate_a.size() * 4, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(drpt, rel_pt.data(), rel_pt.size() * 4, hipMemcpyHostToDevice));
+
+        std::vector<int32_t> pos_h(T), kvslot_h(T);
+        for (int t = 0; t < T; ++t) {
+            pos_h[t] = pos0 + tree_depth[t];
+            kvslot_h[t] = pos0 + t;
+        }
+        CHECK_HIP(hipMemcpy(dpos, pos_h.data(), T * 4, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(dkvslot, kvslot_h.data(), T * 4, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(dkvpos0, &pos0, 4, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(ddepth, tree_depth.data(), T * 4, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(dmask, tree_anc_mask.data(), T * 4, hipMemcpyHostToDevice));
+
+        // Populate prefix KV, then store tree nodes into [pos0..pos0+T-1] and run tree verify!
+        CHECK_HIP(hipError_t(tki_kv_store_seq(dkp, dvp, dkb, dvb, dks, dvs, nullptr,
+                                              0, pos0, n_kv, head_dim, kv_cap, is_swa, kv_fmt, 0, nullptr)));
+        CHECK_HIP(hipError_t(tki_kv_store_seq_dev(dkt, dvt, dkb, dvb, dks, dvs, nullptr,
+                                                  dkvslot, T, n_kv, head_dim, kv_cap, is_swa, kv_fmt, 0, nullptr)));
+        CHECK_HIP(hipError_t(tki_attn_verify_tree_split(
+            dqt, drt, dst, dgt, drpt, dkb, dvb, dks, dvs, nullptr,
+            dscr, dout_tree, dpos, dkvpos0, dmask, ddepth,
+            T, n_head, n_kv, head_dim, d_rel, rel_extent, swa_win, kv_cap,
+            is_swa, kv_fmt, 0, n_split, nullptr)));
+        CHECK_HIP(hipDeviceSynchronize());
+
+        std::vector<float> got_tree(T * n_head * head_dim);
+        CHECK_HIP(hipMemcpy(got_tree.data(), dout_tree, got_tree.size() * 4, hipMemcpyDeviceToHost));
+
+        // Compare EVERY node on ALL 3 branches against independent linear verify along that branch!
+        float max_attn_diff = 0.0f;
+        for (const auto& path : paths) {
+            const int L = static_cast<int>(path.size());
+            std::vector<float> pq(L * n_head * head_dim), pr(L * n_head * d_rel);
+            std::vector<float> pk(L * n_kv * head_dim), pv(L * n_kv * head_dim);
+            std::vector<float> ps(L * n_head), pg(L * n_head * head_dim);
+            std::vector<int32_t> ppos(L);
+            for (int i = 0; i < L; ++i) {
+                int nd = path[i];
+                ppos[i] = pos0 + i;
+                std::memcpy(&pq[i * n_head * head_dim], &q_tree[nd * n_head * head_dim], n_head * head_dim * 4);
+                std::memcpy(&pr[i * n_head * d_rel], &r_tree[nd * n_head * d_rel], n_head * d_rel * 4);
+                std::memcpy(&pk[i * n_kv * head_dim], &k_tree[nd * n_kv * head_dim], n_kv * head_dim * 4);
+                std::memcpy(&pv[i * n_kv * head_dim], &v_tree[nd * n_kv * head_dim], n_kv * head_dim * 4);
+                std::memcpy(&ps[i * n_head], &sinks[nd * n_head], n_head * 4);
+                std::memcpy(&pg[i * n_head * head_dim], &gate_a[nd * n_head * head_dim], n_head * head_dim * 4);
+            }
+            float *rq, *rr, *rk, *rv, *rs, *rg, *rout;
+            int32_t *rpos;
+            CHECK_HIP(hipMalloc(&rq, pq.size() * 4)); CHECK_HIP(hipMalloc(&rr, pr.size() * 4));
+            CHECK_HIP(hipMalloc(&rk, pk.size() * 4)); CHECK_HIP(hipMalloc(&rv, pv.size() * 4));
+            CHECK_HIP(hipMalloc(&rs, ps.size() * 4)); CHECK_HIP(hipMalloc(&rg, pg.size() * 4));
+            CHECK_HIP(hipMalloc(&rout, pq.size() * 4)); CHECK_HIP(hipMalloc(&rpos, L * 4));
+            CHECK_HIP(hipMemcpy(rq, pq.data(), pq.size() * 4, hipMemcpyHostToDevice));
+            CHECK_HIP(hipMemcpy(rr, pr.data(), pr.size() * 4, hipMemcpyHostToDevice));
+            CHECK_HIP(hipMemcpy(rk, pk.data(), pk.size() * 4, hipMemcpyHostToDevice));
+            CHECK_HIP(hipMemcpy(rv, pv.data(), pv.size() * 4, hipMemcpyHostToDevice));
+            CHECK_HIP(hipMemcpy(rs, ps.data(), ps.size() * 4, hipMemcpyHostToDevice));
+            CHECK_HIP(hipMemcpy(rg, pg.data(), pg.size() * 4, hipMemcpyHostToDevice));
+            CHECK_HIP(hipMemcpy(rpos, ppos.data(), L * 4, hipMemcpyHostToDevice));
+
+            CHECK_HIP(hipError_t(tki_kv_store_seq(dkp, dvp, dkb_ref, dvb_ref, dks_ref, dvs_ref, nullptr,
+                                                  0, pos0, n_kv, head_dim, kv_cap, is_swa, kv_fmt, 0, nullptr)));
+            CHECK_HIP(hipError_t(tki_kv_store_seq_dev(rk, rv, dkb_ref, dvb_ref, dks_ref, dvs_ref, nullptr,
+                                                      rpos, L, n_kv, head_dim, kv_cap, is_swa, kv_fmt, 0, nullptr)));
+            CHECK_HIP(hipError_t(tki_attn_prefill_seq_dev_split(
+                rq, rr, rs, rg, drpt, dkb_ref, dvb_ref, dks_ref, dvs_ref, nullptr,
+                dscr, rout, rpos, L, n_head, n_kv, head_dim, d_rel, rel_extent,
+                swa_win, kv_cap, is_swa, kv_fmt, 0, n_split, nullptr)));
+            CHECK_HIP(hipDeviceSynchronize());
+            std::vector<float> ref_out(L * n_head * head_dim);
+            CHECK_HIP(hipMemcpy(ref_out.data(), rout, ref_out.size() * 4, hipMemcpyDeviceToHost));
+            for (int i = 0; i < L; ++i) {
+                int nd = path[i];
+                for (int c = 0; c < n_head * head_dim; ++c) {
+                    max_attn_diff = std::max(
+                        max_attn_diff,
+                        std::fabs(got_tree[nd * n_head * head_dim + c] - ref_out[i * n_head * head_dim + c]));
+                }
+            }
+
+            // For alt branch {0, 5, 6, 7}, also test tki_kv_compact_rows (including overlapping chain 5->1,6->2,7->3)!
+            if (path == std::vector<int>{0, 5, 6, 7}) {
+                std::vector<int32_t> src_p = {pos0 + 5, pos0 + 6, pos0 + 7};
+                std::vector<int32_t> dst_p = {pos0 + 1, pos0 + 2, pos0 + 3};
+                int32_t *dsrc, *ddst, *dnextpos;
+                float *dqn, *drn, *dkn, *dvn, *dsn, *dgn, *do_cmp, *do_ref;
+                CHECK_HIP(hipMalloc(&dsrc, 12)); CHECK_HIP(hipMalloc(&ddst, 12));
+                CHECK_HIP(hipMalloc(&dnextpos, 4));
+                CHECK_HIP(hipMalloc(&dqn, q_next.size() * 4)); CHECK_HIP(hipMalloc(&drn, r_next.size() * 4));
+                CHECK_HIP(hipMalloc(&dkn, k_next.size() * 4)); CHECK_HIP(hipMalloc(&dvn, v_next.size() * 4));
+                CHECK_HIP(hipMalloc(&dsn, s_next.size() * 4)); CHECK_HIP(hipMalloc(&dgn, g_next.size() * 4));
+                CHECK_HIP(hipMalloc(&do_cmp, q_next.size() * 4)); CHECK_HIP(hipMalloc(&do_ref, q_next.size() * 4));
+                CHECK_HIP(hipMemcpy(dsrc, src_p.data(), 12, hipMemcpyHostToDevice));
+                CHECK_HIP(hipMemcpy(ddst, dst_p.data(), 12, hipMemcpyHostToDevice));
+                int32_t next_pos = pos0 + 4;
+                CHECK_HIP(hipMemcpy(dnextpos, &next_pos, 4, hipMemcpyHostToDevice));
+                CHECK_HIP(hipMemcpy(dqn, q_next.data(), q_next.size() * 4, hipMemcpyHostToDevice));
+                CHECK_HIP(hipMemcpy(drn, r_next.data(), r_next.size() * 4, hipMemcpyHostToDevice));
+                CHECK_HIP(hipMemcpy(dkn, k_next.data(), k_next.size() * 4, hipMemcpyHostToDevice));
+                CHECK_HIP(hipMemcpy(dvn, v_next.data(), v_next.size() * 4, hipMemcpyHostToDevice));
+                CHECK_HIP(hipMemcpy(dsn, s_next.data(), s_next.size() * 4, hipMemcpyHostToDevice));
+                CHECK_HIP(hipMemcpy(dgn, g_next.data(), g_next.size() * 4, hipMemcpyHostToDevice));
+
+                CHECK_HIP(hipError_t(tki_kv_compact_rows(
+                    dkb, dvb, dks, dvs, nullptr, dsrc, ddst, 3,
+                    n_kv, head_dim, kv_cap, is_swa, kv_fmt, 0, nullptr)));
+                // Store next token into BOTH compacted tree KV and clean ref KV, then run attention!
+                CHECK_HIP(hipError_t(tki_kv_store_seq_dev(
+                    dkn, dvn, dkb, dvb, dks, dvs, nullptr, dnextpos, 1,
+                    n_kv, head_dim, kv_cap, is_swa, kv_fmt, 0, nullptr)));
+                CHECK_HIP(hipError_t(tki_kv_store_seq_dev(
+                    dkn, dvn, dkb_ref, dvb_ref, dks_ref, dvs_ref, nullptr, dnextpos, 1,
+                    n_kv, head_dim, kv_cap, is_swa, kv_fmt, 0, nullptr)));
+                CHECK_HIP(hipError_t(tki_attn_prefill_seq_dev_split(
+                    dqn, drn, dsn, dgn, drpt, dkb, dvb, dks, dvs, nullptr,
+                    dscr, do_cmp, dnextpos, 1, n_head, n_kv, head_dim, d_rel, rel_extent,
+                    swa_win, kv_cap, is_swa, kv_fmt, 0, n_split, nullptr)));
+                CHECK_HIP(hipError_t(tki_attn_prefill_seq_dev_split(
+                    dqn, drn, dsn, dgn, drpt, dkb_ref, dvb_ref, dks_ref, dvs_ref, nullptr,
+                    dscr, do_ref, dnextpos, 1, n_head, n_kv, head_dim, d_rel, rel_extent,
+                    swa_win, kv_cap, is_swa, kv_fmt, 0, n_split, nullptr)));
+                CHECK_HIP(hipDeviceSynchronize());
+                std::vector<float> hc(q_next.size()), hr(q_next.size());
+                CHECK_HIP(hipMemcpy(hc.data(), do_cmp, hc.size() * 4, hipMemcpyDeviceToHost));
+                CHECK_HIP(hipMemcpy(hr.data(), do_ref, hr.size() * 4, hipMemcpyDeviceToHost));
+                float dcmp = max_abs_diff(hc, hr);
+                std::printf("kv_compact(%s):       max_diff=%.3e\n", is_swa ? "swa_f16" : "rht_k4v4", dcmp);
+                if (dcmp > 1e-6f) std::exit(32);
+
+                CHECK_HIP(hipFree(dsrc)); CHECK_HIP(hipFree(ddst)); CHECK_HIP(hipFree(dnextpos));
+                CHECK_HIP(hipFree(dqn)); CHECK_HIP(hipFree(drn));
+                CHECK_HIP(hipFree(dkn)); CHECK_HIP(hipFree(dvn));
+                CHECK_HIP(hipFree(dsn)); CHECK_HIP(hipFree(dgn));
+                CHECK_HIP(hipFree(do_cmp)); CHECK_HIP(hipFree(do_ref));
+            }
+
+            CHECK_HIP(hipFree(rq)); CHECK_HIP(hipFree(rr));
+            CHECK_HIP(hipFree(rk)); CHECK_HIP(hipFree(rv));
+            CHECK_HIP(hipFree(rs)); CHECK_HIP(hipFree(rg));
+            CHECK_HIP(hipFree(rout)); CHECK_HIP(hipFree(rpos));
+        }
+        std::printf("attn_tree(%s):        max_diff=%.3e\n", is_swa ? "swa_f16" : "rht_k4v4", max_attn_diff);
+        if (max_attn_diff > 1e-5f) std::exit(33);
+
+        CHECK_HIP(hipFree(dkb)); CHECK_HIP(hipFree(dvb));
+        CHECK_HIP(hipFree(dkb_ref)); CHECK_HIP(hipFree(dvb_ref));
+        if (!is_swa) {
+            CHECK_HIP(hipFree(dks)); CHECK_HIP(hipFree(dvs));
+            CHECK_HIP(hipFree(dks_ref)); CHECK_HIP(hipFree(dvs_ref));
+        }
+        CHECK_HIP(hipFree(dkp)); CHECK_HIP(hipFree(dvp));
+        CHECK_HIP(hipFree(dqt)); CHECK_HIP(hipFree(drt));
+        CHECK_HIP(hipFree(dkt)); CHECK_HIP(hipFree(dvt));
+        CHECK_HIP(hipFree(dst)); CHECK_HIP(hipFree(dgt));
+        CHECK_HIP(hipFree(drpt)); CHECK_HIP(hipFree(dscr));
+        CHECK_HIP(hipFree(dout_tree)); CHECK_HIP(hipFree(dpos));
+        CHECK_HIP(hipFree(dkvslot)); CHECK_HIP(hipFree(dkvpos0));
+        CHECK_HIP(hipFree(ddepth)); CHECK_HIP(hipFree(dmask));
+    }
+
+    // 3. tki_feag_shortlist_top2 exactness vs CPU reference
+    {
+        const int nv = 32826;
+        const float cap = 30.0f;
+        auto logits = make_vec(nv, 801, 4.0f);
+        logits[12345] = 14.5f;
+        logits[27777] = 13.8f;
+        std::vector<int32_t> vids(nv);
+        for (int i = 0; i < nv; ++i) vids[i] = i * 5 + 3;
+
+        // CPU reference
+        int b1 = -1, b2 = -1;
+        float v1 = -1e30f, v2 = -1e30f;
+        for (int i = 0; i < nv; ++i) {
+            float v = logits[i];
+            if (v > v1) { v2 = v1; b2 = b1; v1 = v; b1 = i; }
+            else if (v > v2) { v2 = v; b2 = i; }
+        }
+        float c1 = cap * std::tanh(v1 / cap);
+        float c2 = cap * std::tanh(v2 / cap);
+        double sum = 0.0;
+        for (int i = 0; i < nv; ++i) {
+            float cv = cap * std::tanh(logits[i] / cap);
+            if (cv - c1 > -20.0f) sum += std::exp(double(cv - c1));
+        }
+        float ref_p1 = float(1.0 / sum);
+        float ref_p2 = float(std::exp(double(c2 - c1)) / sum);
+
+        float *dl, *dc2;
+        int32_t *dv, *dt2;
+        CHECK_HIP(hipMalloc(&dl, nv * 4));
+        CHECK_HIP(hipMalloc(&dv, nv * 4));
+        CHECK_HIP(hipMalloc(&dt2, 8));
+        CHECK_HIP(hipMalloc(&dc2, 8));
+        CHECK_HIP(hipMemcpy(dl, logits.data(), nv * 4, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(dv, vids.data(), nv * 4, hipMemcpyHostToDevice));
+        CHECK_HIP(hipError_t(tki_feag_shortlist_top2(dl, dv, nv, cap, dt2, dc2, nullptr)));
+        CHECK_HIP(hipDeviceSynchronize());
+        int32_t got_t[2];
+        float got_p[2];
+        CHECK_HIP(hipMemcpy(got_t, dt2, 8, hipMemcpyDeviceToHost));
+        CHECK_HIP(hipMemcpy(got_p, dc2, 8, hipMemcpyDeviceToHost));
+        float dp = std::max(std::fabs(got_p[0] - ref_p1), std::fabs(got_p[1] - ref_p2));
+        std::printf("feag_shortlist_top2:   t=(%d,%d) p=(%.5f,%.5f) dp=%.3e\n",
+                    got_t[0], got_t[1], got_p[0], got_p[1], dp);
+        if (got_t[0] != vids[b1] || got_t[1] != vids[b2] || dp > 1e-5f) std::exit(34);
+        CHECK_HIP(hipFree(dl)); CHECK_HIP(hipFree(dv));
+        CHECK_HIP(hipFree(dt2)); CHECK_HIP(hipFree(dc2));
+    }
+}
+
 int main() {
     if (tki_abi_version() != TKI_ABI_VERSION) {
         std::fprintf(stderr, "ABI mismatch\n");
@@ -1454,6 +1890,7 @@ int main() {
     test_shortconv_and_attn();
     test_route_situ_nvfp4();
     test_fv51_kernels();
+    test_tree_spec_kernels();
     std::printf("inkling2_kernels_test: ALL PASS\n");
     return 0;
 }

@@ -27,11 +27,12 @@ use talus_kernels_sys::*;
 use talus_mem::kv_pool::SessionPoolController;
 use talus_mem::probe::conversation_mem_available;
 use talus_spec::sampling::{Mt19937_64, SampCfg};
+use talus_spec::tree::SpecTree;
 use talus_state::{AdmitOutcome, ConvCacheConfig, ConversationCache, ParkedEntry};
 use talus_text::json_grammar::Matcher;
 
 use crate::dspark::{DSparkRuntime, DSparkTargetVocab};
-use crate::inkling2::feag3::{is_feag3_weights, Feag3Runtime, SampledDraftBatch};
+use crate::inkling2::feag3::{is_feag3_weights, Feag3Runtime, SampledDraftBatch, SampledDraftTree};
 use crate::inkling2::ffi::{
     check_tki, Tki, TkiAttnSlotDesc, TkiBlockPtrs12, TkiFPtr3, TkiMutFPtr3, TkiPtr3, TKI_KV_F16,
 };
@@ -520,10 +521,18 @@ struct Inkling2Scratch {
     attn_split_sc: DevBuf, // [max(MAX_VERIFY_TOKENS, MAX_BATCH_SLOTS) * n_head * 64 * (head_dim + 2)] f32 split-KV scratch
     taps: [DevBuf; 4],     // [4] of [max_T * D] f32 for DSpark taps [5, 23, 41, 48]
     // Per-step ShortConv-4 history trace for zero-recompute speculative verify rollback
-    sc_k_trace: DevBuf, // [n_visits * MAX_BATCH_SLOTS * 3 * kv_dim] f32
-    sc_v_trace: DevBuf, // [n_visits * MAX_BATCH_SLOTS * 3 * kv_dim] f32
-    sc_a_trace: DevBuf, // [n_visits * MAX_BATCH_SLOTS * 3 * D] f32
-    sc_m_trace: DevBuf, // [n_visits * MAX_BATCH_SLOTS * 3 * D] f32
+    sc_k_trace: DevBuf, // [n_visits * MAX_VERIFY_TOKENS * 3 * kv_dim] f32
+    sc_v_trace: DevBuf, // [n_visits * MAX_VERIFY_TOKENS * 3 * kv_dim] f32
+    sc_a_trace: DevBuf, // [n_visits * MAX_VERIFY_TOKENS * 3 * D] f32
+    sc_m_trace: DevBuf, // [n_visits * MAX_VERIFY_TOKENS * 3 * D] f32
+    // Tree speculative verify metadata (HIP-graph stable device addresses!)
+    tree_kv_slot_dev: DevBuf,     // [MAX_VERIFY_TOKENS] i32
+    tree_kv_pos0_dev: DevBuf,     // [1] i32
+    tree_lags_dev: DevBuf,        // [MAX_VERIFY_TOKENS * 3] i32
+    tree_anc_mask_dev: DevBuf,    // [MAX_VERIFY_TOKENS] u32
+    tree_depth_dev: DevBuf,       // [MAX_VERIFY_TOKENS] i32
+    tree_compact_src_dev: DevBuf, // [MAX_VERIFY_TOKENS] i32
+    tree_compact_dst_dev: DevBuf, // [MAX_VERIFY_TOKENS] i32
     // Optional Neutrino-2 (FV51MAC1) scratch buffers (allocated only for FV51 models)
     fv51_x_rot: Option<DevBuf>,      // [max_T * 3 * max(D, q_dim)] f16
     fv51_eora_t: Option<DevBuf>,     // [max_T * 32] f32
@@ -615,6 +624,13 @@ impl Inkling2Scratch {
             sc_v_trace: mk(meta.n_visits * MAX_VERIFY_TOKENS * 3 * kv_dim * 4)?,
             sc_a_trace: mk(meta.n_visits * MAX_VERIFY_TOKENS * 3 * d * 4)?,
             sc_m_trace: mk(meta.n_visits * MAX_VERIFY_TOKENS * 3 * d * 4)?,
+            tree_kv_slot_dev: mk(MAX_VERIFY_TOKENS * 4)?,
+            tree_kv_pos0_dev: mk(4)?,
+            tree_lags_dev: mk(MAX_VERIFY_TOKENS * 3 * 4)?,
+            tree_anc_mask_dev: mk(MAX_VERIFY_TOKENS * 4)?,
+            tree_depth_dev: mk(MAX_VERIFY_TOKENS * 4)?,
+            tree_compact_src_dev: mk(MAX_VERIFY_TOKENS * 4)?,
+            tree_compact_dst_dev: mk(MAX_VERIFY_TOKENS * 4)?,
             fv51_x_rot: if is_fv51 {
                 Some(mk(max_t * 3 * q_dim.max(d) * 2)?)
             } else {
@@ -848,6 +864,7 @@ pub struct Inkling2Engine {
     blas_handle: *mut c_void,
     decode_graphs: HashMap<usize, hipGraphExec_t>,
     verify_graphs: HashMap<(usize, usize), hipGraphExec_t>,
+    verify_tree_graphs: HashMap<(usize, usize), hipGraphExec_t>,
     use_graphs: bool,
     pub sessions: Vec<Inkling2Session>,
     pub pool_ctrl: SessionPoolController,
@@ -910,7 +927,9 @@ impl Inkling2Engine {
         let sc = Inkling2Scratch::alloc(&weights.meta, max_t, weights.is_fv51())?;
         let n_slots = opts.batch_slots.clamp(1, MAX_BATCH_SLOTS);
         let n_sess = n_slots;
-        let swa_ring = weights.meta.swa_win.max(1024);
+        // Size the SWA ring >= swa_win + max_t (next power of two) so a chunked prefill or
+        // speculative verify write never overwrites past slots still inside the SWA attention window.
+        let swa_ring = (weights.meta.swa_win.max(1024) + max_t).next_power_of_two();
         let sessions = (0..n_sess)
             .map(|_| Inkling2Session::empty(swa_ring))
             .collect();
@@ -971,6 +990,7 @@ impl Inkling2Engine {
             blas_handle,
             decode_graphs: HashMap::new(),
             verify_graphs: HashMap::new(),
+            verify_tree_graphs: HashMap::new(),
             use_graphs,
             sessions,
             pool_ctrl,
@@ -1004,6 +1024,13 @@ impl Inkling2Engine {
             }
         }
         for (_, exec) in self.verify_graphs.drain() {
+            if !exec.is_null() {
+                unsafe {
+                    let _ = hipGraphExecDestroy(exec);
+                }
+            }
+        }
+        for (_, exec) in self.verify_tree_graphs.drain() {
             if !exec.is_null() {
                 unsafe {
                     let _ = hipGraphExecDestroy(exec);
@@ -1312,7 +1339,9 @@ impl Inkling2Engine {
         let cfg_tag = format!(
             "kv_format={}:swa_ring={}:max_ctx={}",
             self.opts.kv_format,
-            m.swa_win.max(1024),
+            self.sessions
+                .first()
+                .map_or(m.swa_win.max(1024), |s| s.kv.swa_ring),
             self.opts.max_ctx
         );
         (
@@ -1601,6 +1630,7 @@ impl Inkling2Engine {
             t_len,
             want_logits,
             false,
+            false,
             vision_overrides,
             &mut on_visit,
         )?;
@@ -1859,7 +1889,7 @@ impl Inkling2Engine {
                 }
                 let mut no_cb: Option<&mut dyn FnMut(usize)> = None;
                 let cap_res =
-                    self.run_48_visits(slot_ids, None, b_len, true, true, &[], &mut no_cb);
+                    self.run_48_visits(slot_ids, None, b_len, true, true, false, &[], &mut no_cb);
                 unsafe {
                     let end_rc = hipStreamEndCapture(self.stream, &mut graph);
                     if cap_res.is_err() || !end_rc.is_success() || graph.is_null() {
@@ -1884,7 +1914,7 @@ impl Inkling2Engine {
             }
         } else {
             let mut no_cb: Option<&mut dyn FnMut(usize)> = None;
-            self.run_48_visits(slot_ids, None, b_len, true, true, &[], &mut no_cb)?;
+            self.run_48_visits(slot_ids, None, b_len, true, true, false, &[], &mut no_cb)?;
         }
 
         for (&s, &tok) in slot_ids.iter().zip(tokens.iter()) {
@@ -1997,6 +2027,197 @@ impl Inkling2Engine {
             sess.n_seen = pos0 + n_commit;
             sess.seen_tokens.truncate(pos0 + n_commit);
         }
+        self.commit_dspark_verify_taps(slot, pos0, n_commit)
+    }
+
+    /// Commit the winning root-to-leaf path `path_nodes` (`path_nodes[0] == 0`) after [`Self::verify_tree`]:
+    /// - Restores exact post-step ShortConv-4 histories from `sc_*_trace[v][leaf]`
+    /// - Compacts SWA & Global KV rows in-place via `tki_kv_compact_rows` (no-op when main branch won!)
+    /// - Compacts `self.sc.taps[0..4]` rows if an alternate branch won and ingests into FEAG3/DSpark.
+    pub fn commit_tree(
+        &mut self,
+        slot: usize,
+        pos0: usize,
+        path_nodes: &[usize],
+        path_tokens: &[i32],
+    ) -> Result<()> {
+        if path_nodes.is_empty() {
+            return Ok(());
+        }
+        let leaf = *path_nodes.last().unwrap();
+        let meta = self.weights.meta.clone();
+        let kv_dim = meta.kv_dim();
+        let d = meta.hidden;
+        let kv_hist_b = 3 * kv_dim * 4;
+        let d_hist_b = 3 * d * 4;
+
+        // 1. Restore exact ShortConv-4 post-step history of `leaf` across all 48 visits.
+        {
+            let sess = &mut self.sessions[slot];
+            for v in 0..meta.n_visits {
+                let kv_off = (v * MAX_VERIFY_TOKENS + leaf) * 3 * kv_dim;
+                let d_off = (v * MAX_VERIFY_TOKENS + leaf) * 3 * d;
+                unsafe {
+                    hip_ok(
+                        hipMemcpyAsync(
+                            sess.sc_k_hist[v].as_mut_ptr(),
+                            (self.sc.sc_k_trace.as_ptr() as *const f32).add(kv_off)
+                                as *const c_void,
+                            kv_hist_b,
+                            hipMemcpyDeviceToDevice,
+                            self.stream,
+                        ),
+                        "commit_tree sc_k",
+                    )?;
+                    hip_ok(
+                        hipMemcpyAsync(
+                            sess.sc_v_hist[v].as_mut_ptr(),
+                            (self.sc.sc_v_trace.as_ptr() as *const f32).add(kv_off)
+                                as *const c_void,
+                            kv_hist_b,
+                            hipMemcpyDeviceToDevice,
+                            self.stream,
+                        ),
+                        "commit_tree sc_v",
+                    )?;
+                    hip_ok(
+                        hipMemcpyAsync(
+                            sess.sc_attn_hist[v].as_mut_ptr(),
+                            (self.sc.sc_a_trace.as_ptr() as *const f32).add(d_off) as *const c_void,
+                            d_hist_b,
+                            hipMemcpyDeviceToDevice,
+                            self.stream,
+                        ),
+                        "commit_tree sc_a",
+                    )?;
+                    hip_ok(
+                        hipMemcpyAsync(
+                            sess.sc_mlp_hist[v].as_mut_ptr(),
+                            (self.sc.sc_m_trace.as_ptr() as *const f32).add(d_off) as *const c_void,
+                            d_hist_b,
+                            hipMemcpyDeviceToDevice,
+                            self.stream,
+                        ),
+                        "commit_tree sc_m",
+                    )?;
+                }
+            }
+        }
+
+        // 2. If an alternate branch won (`nd != k`), compact winning KV rows & tap rows in-place.
+        let mut src_pos = Vec::with_capacity(path_nodes.len());
+        let mut dst_pos = Vec::with_capacity(path_nodes.len());
+        for (k, &nd) in path_nodes.iter().enumerate() {
+            if nd != k {
+                src_pos.push((pos0 + nd) as i32);
+                dst_pos.push((pos0 + k) as i32);
+            }
+        }
+        if !src_pos.is_empty() {
+            let n_moves = src_pos.len();
+            unsafe {
+                hip_ok(
+                    hipMemcpyAsync(
+                        self.sc.tree_compact_src_dev.as_mut_ptr(),
+                        src_pos.as_ptr() as *const c_void,
+                        n_moves * 4,
+                        hipMemcpyHostToDevice,
+                        self.stream,
+                    ),
+                    "commit_tree src_pos H2D",
+                )?;
+                hip_ok(
+                    hipMemcpyAsync(
+                        self.sc.tree_compact_dst_dev.as_mut_ptr(),
+                        dst_pos.as_ptr() as *const c_void,
+                        n_moves * 4,
+                        hipMemcpyHostToDevice,
+                        self.stream,
+                    ),
+                    "commit_tree dst_pos H2D",
+                )?;
+                let sess = &self.sessions[slot];
+                let kv_fmt = self.opts.kv_format;
+                let has_sc = kv_has_scales(kv_fmt);
+                for kv_slot in 0..meta.n_swa_visits {
+                    check_tki(
+                        (self.tki.tki_kv_compact_rows)(
+                            sess.kv.k_swa[kv_slot].as_ptr() as *mut c_void,
+                            sess.kv.v_swa[kv_slot].as_ptr() as *mut c_void,
+                            std::ptr::null_mut(),
+                            std::ptr::null_mut(),
+                            std::ptr::null(),
+                            self.sc.tree_compact_src_dev.as_ptr() as *const i32,
+                            self.sc.tree_compact_dst_dev.as_ptr() as *const i32,
+                            n_moves as i32,
+                            meta.n_kv as i32,
+                            meta.head_dim as i32,
+                            sess.kv.swa_ring as i32,
+                            1,
+                            TKI_KV_F16,
+                            0,
+                            self.stream as *mut c_void,
+                        ),
+                        "commit_tree kv_compact swa",
+                    )?;
+                }
+                for kv_slot in 0..meta.n_global_visits {
+                    check_tki(
+                        (self.tki.tki_kv_compact_rows)(
+                            sess.kv.k_glob[kv_slot].as_ptr() as *mut c_void,
+                            sess.kv.v_glob[kv_slot].as_ptr() as *mut c_void,
+                            if has_sc {
+                                sess.kv.ks_glob[kv_slot].as_ptr() as *mut c_void
+                            } else {
+                                std::ptr::null_mut()
+                            },
+                            if has_sc {
+                                sess.kv.vs_glob[kv_slot].as_ptr() as *mut c_void
+                            } else {
+                                std::ptr::null_mut()
+                            },
+                            std::ptr::null(),
+                            self.sc.tree_compact_src_dev.as_ptr() as *const i32,
+                            self.sc.tree_compact_dst_dev.as_ptr() as *const i32,
+                            n_moves as i32,
+                            meta.n_kv as i32,
+                            meta.head_dim as i32,
+                            sess.kv.global_cap as i32,
+                            0,
+                            kv_fmt,
+                            0,
+                            self.stream as *mut c_void,
+                        ),
+                        "commit_tree kv_compact global",
+                    )?;
+                }
+                // Compact `self.sc.taps[0..4]` rows in strictly ascending k order (safe since nd > k).
+                for tap in &self.sc.taps {
+                    let base = tap.as_ptr() as *mut f32;
+                    for (k, &nd) in path_nodes.iter().enumerate() {
+                        if nd != k {
+                            hip_ok(
+                                hipMemcpyAsync(
+                                    base.add(k * d) as *mut c_void,
+                                    base.add(nd * d) as *const c_void,
+                                    d * 4,
+                                    hipMemcpyDeviceToDevice,
+                                    self.stream,
+                                ),
+                                "commit_tree compact tap",
+                            )?;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Advance session state and ingest compacted winning taps into FEAG3 / DSpark.
+        let n_commit = path_nodes.len();
+        let sess = &mut self.sessions[slot];
+        sess.n_seen = pos0 + n_commit;
+        sess.seen_tokens.truncate(pos0);
+        sess.seen_tokens.extend_from_slice(path_tokens);
         self.commit_dspark_verify_taps(slot, pos0, n_commit)
     }
 
@@ -2123,6 +2344,91 @@ impl Inkling2Engine {
             anchor_tok,
             apos,
             max_k,
+            samp,
+            rng,
+            matcher,
+            ignore_eos,
+            eos_ids,
+            fv,
+            &self.weights.token_embd_norm,
+            &self.tki,
+            &self.backend,
+            self.stream,
+        )?;
+        Ok(Some(batch))
+    }
+
+    /// Draft an EV-pruned greedy speculative tree via native `FEAG3M01` (returns `Ok(None)` if not FEAG3).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draft_feag_tree_greedy(
+        &self,
+        slot: usize,
+        anchor_tok: i32,
+        apos: usize,
+        max_tree_nodes: usize,
+        conf_thr: f32,
+        skip_conf0: f32,
+        branch_p2_thr: f32,
+        dt_ms: f32,
+        ignore_eos: bool,
+        eos_ids: &[i32],
+    ) -> Result<Option<SpecTree>> {
+        let Some(Inkling2Drafter::Feag3(ref fe)) = self.dspark else {
+            return Ok(None);
+        };
+        let fv = self
+            .weights
+            .fv51()
+            .ok_or_else(|| invalid("FEAG3M01 drafter requires FV51MAC1 weights"))?;
+        let tree = fe.draft_tree_greedy(
+            slot,
+            anchor_tok,
+            apos,
+            max_tree_nodes,
+            conf_thr,
+            skip_conf0,
+            branch_p2_thr,
+            dt_ms,
+            ignore_eos,
+            eos_ids,
+            fv,
+            &self.weights.token_embd_norm,
+            &self.tki,
+            &self.backend,
+            self.stream,
+        )?;
+        Ok(Some(tree))
+    }
+
+    /// Draft a stochastic speculative tree via native `FEAG3M01` for lossless hybrid Leviathan +
+    /// residual tree verification (returns `Ok(None)` if not FEAG3).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draft_feag_tree_sampled(
+        &self,
+        slot: usize,
+        anchor_tok: i32,
+        apos: usize,
+        max_tree_nodes: usize,
+        branch_p2_thr: f32,
+        samp: &SampCfg,
+        rng: &mut Mt19937_64,
+        matcher: Option<&Matcher>,
+        ignore_eos: bool,
+        eos_ids: &[i32],
+    ) -> Result<Option<SampledDraftTree>> {
+        let Some(Inkling2Drafter::Feag3(ref fe)) = self.dspark else {
+            return Ok(None);
+        };
+        let fv = self
+            .weights
+            .fv51()
+            .ok_or_else(|| invalid("FEAG3M01 drafter requires FV51MAC1 weights"))?;
+        let batch = fe.draft_tree_sampled(
+            slot,
+            anchor_tok,
+            apos,
+            max_tree_nodes,
+            branch_p2_thr,
             samp,
             rng,
             matcher,
@@ -2284,8 +2590,16 @@ impl Inkling2Engine {
                     )?;
                 }
                 let mut no_cb: Option<&mut dyn FnMut(usize)> = None;
-                let cap_res =
-                    self.run_48_visits(&[slot], Some((slot, pos0)), m, true, true, &[], &mut no_cb);
+                let cap_res = self.run_48_visits(
+                    &[slot],
+                    Some((slot, pos0)),
+                    m,
+                    true,
+                    true,
+                    false,
+                    &[],
+                    &mut no_cb,
+                );
                 unsafe {
                     let end_rc = hipStreamEndCapture(self.stream, &mut graph);
                     if cap_res.is_err() || !end_rc.is_success() || graph.is_null() {
@@ -2299,6 +2613,7 @@ impl Inkling2Engine {
                             m,
                             true,
                             true,
+                            false,
                             &[],
                             &mut no_cb,
                         )?;
@@ -2319,6 +2634,7 @@ impl Inkling2Engine {
                                 m,
                                 true,
                                 true,
+                                false,
                                 &[],
                                 &mut no_cb,
                             )?;
@@ -2334,7 +2650,16 @@ impl Inkling2Engine {
             }
         } else {
             let mut no_cb: Option<&mut dyn FnMut(usize)> = None;
-            self.run_48_visits(&[slot], Some((slot, pos0)), m, true, true, &[], &mut no_cb)?;
+            self.run_48_visits(
+                &[slot],
+                Some((slot, pos0)),
+                m,
+                true,
+                true,
+                false,
+                &[],
+                &mut no_cb,
+            )?;
         }
 
         self.sessions[slot].n_seen = end_pos;
@@ -2361,8 +2686,267 @@ impl Inkling2Engine {
             .collect())
     }
 
+    /// Tree-masked speculative verification for ONE slot (`1 <= tree.len() <= 16`): runs all tree
+    /// nodes in ONE 48-visit pass (HIP-graph capturable per `(slot, T)` across arbitrary `pos0`
+    /// and arbitrary tree topologies!) and returns `[tree.len()][vocab_unpadded]` logits.
+    ///
+    /// Leaves `sessions[slot].n_seen` and ShortConv-4 histories untouched until [`Self::commit_tree`].
+    pub fn verify_tree(&mut self, slot: usize, tree: &SpecTree) -> Result<Vec<Vec<f32>>> {
+        let m = tree.len();
+        if m == 0 || m > 16 {
+            return Err(invalid(format!("verify_tree invalid len {m}")));
+        }
+        let meta = self.weights.meta.clone();
+        let pos0 = self.sessions[slot].n_seen;
+        let end_pos = pos0 + m;
+        if end_pos > self.opts.max_ctx {
+            return Err(invalid(format!(
+                "KV pool full: verify_tree pos {end_pos} exceeds max_ctx {}",
+                self.opts.max_ctx
+            )));
+        }
+        let alloced = self.sessions[slot].alloc_base(&meta, end_pos, self.opts.kv_format)?;
+        let grew = self.sessions[slot].ensure_global_cap(
+            &meta,
+            end_pos,
+            self.opts.kv_format,
+            self.stream,
+        )?;
+        if alloced || grew {
+            self.drop_graphs();
+        }
+        self.sessions[slot].last_used = Instant::now();
+
+        let mut pos_host = Vec::with_capacity(m);
+        let mut kv_slot_host = Vec::with_capacity(m);
+        let mut lags_host = vec![0i32; m * 3];
+        for t in 0..m {
+            pos_host.push((pos0 + tree.depth[t] as usize) as i32);
+            kv_slot_host.push((pos0 + t) as i32);
+            let p1 = tree.parent[t];
+            let p2 = if p1 >= 0 {
+                tree.parent[p1 as usize]
+            } else {
+                -2
+            };
+            let p3 = if p2 >= 0 {
+                tree.parent[p2 as usize]
+            } else if p1 >= 0 {
+                -2
+            } else {
+                -3
+            };
+            lags_host[t * 3] = if p3 >= 0 {
+                p3
+            } else if p2 >= 0 {
+                -1
+            } else if p1 >= 0 {
+                -2
+            } else {
+                -3
+            };
+            lags_host[t * 3 + 1] = if p2 >= 0 {
+                p2
+            } else if p1 >= 0 {
+                -1
+            } else {
+                -2
+            };
+            lags_host[t * 3 + 2] = if p1 >= 0 { p1 } else { -1 };
+        }
+        let pos0_i32 = pos0 as i32;
+
+        unsafe {
+            hip_ok(
+                hipMemcpyAsync(
+                    self.sc.tok_ids.as_mut_ptr(),
+                    tree.tokens.as_ptr() as *const c_void,
+                    m * 4,
+                    hipMemcpyHostToDevice,
+                    self.stream,
+                ),
+                "h2d verify_tree tok_ids",
+            )?;
+            hip_ok(
+                hipMemcpyAsync(
+                    self.sc.pos_dev.as_mut_ptr(),
+                    pos_host.as_ptr() as *const c_void,
+                    m * 4,
+                    hipMemcpyHostToDevice,
+                    self.stream,
+                ),
+                "h2d verify_tree pos_dev",
+            )?;
+            hip_ok(
+                hipMemcpyAsync(
+                    self.sc.tree_kv_slot_dev.as_mut_ptr(),
+                    kv_slot_host.as_ptr() as *const c_void,
+                    m * 4,
+                    hipMemcpyHostToDevice,
+                    self.stream,
+                ),
+                "h2d verify_tree kv_slot",
+            )?;
+            hip_ok(
+                hipMemcpyAsync(
+                    self.sc.tree_kv_pos0_dev.as_mut_ptr(),
+                    &pos0_i32 as *const i32 as *const c_void,
+                    4,
+                    hipMemcpyHostToDevice,
+                    self.stream,
+                ),
+                "h2d verify_tree kv_pos0",
+            )?;
+            hip_ok(
+                hipMemcpyAsync(
+                    self.sc.tree_lags_dev.as_mut_ptr(),
+                    lags_host.as_ptr() as *const c_void,
+                    m * 3 * 4,
+                    hipMemcpyHostToDevice,
+                    self.stream,
+                ),
+                "h2d verify_tree lags",
+            )?;
+            hip_ok(
+                hipMemcpyAsync(
+                    self.sc.tree_anc_mask_dev.as_mut_ptr(),
+                    tree.mask.as_ptr() as *const c_void,
+                    m * 4,
+                    hipMemcpyHostToDevice,
+                    self.stream,
+                ),
+                "h2d verify_tree anc_mask",
+            )?;
+            hip_ok(
+                hipMemcpyAsync(
+                    self.sc.tree_depth_dev.as_mut_ptr(),
+                    tree.depth.as_ptr() as *const c_void,
+                    m * 4,
+                    hipMemcpyHostToDevice,
+                    self.stream,
+                ),
+                "h2d verify_tree depth",
+            )?;
+        }
+
+        if self.use_graphs {
+            let key = (slot, m);
+            if let Some(&exec) = self.verify_tree_graphs.get(&key) {
+                unsafe {
+                    hip_ok(
+                        hipGraphLaunch(exec, self.stream),
+                        "hipGraphLaunch verify_tree",
+                    )?;
+                }
+            } else {
+                let mut graph: hipGraph_t = std::ptr::null_mut();
+                let mut exec: hipGraphExec_t = std::ptr::null_mut();
+                unsafe {
+                    hip_ok(
+                        hipStreamBeginCapture(
+                            self.stream,
+                            hipStreamCaptureMode::hipStreamCaptureModeThreadLocal,
+                        ),
+                        "hipStreamBeginCapture verify_tree",
+                    )?;
+                }
+                let mut no_cb: Option<&mut dyn FnMut(usize)> = None;
+                let cap_res = self.run_48_visits(
+                    &[slot],
+                    Some((slot, pos0)),
+                    m,
+                    true,
+                    true,
+                    true,
+                    &[],
+                    &mut no_cb,
+                );
+                unsafe {
+                    let end_rc = hipStreamEndCapture(self.stream, &mut graph);
+                    if cap_res.is_err() || !end_rc.is_success() || graph.is_null() {
+                        if !graph.is_null() {
+                            let _ = hipGraphDestroy(graph);
+                        }
+                        self.use_graphs = false;
+                        self.run_48_visits(
+                            &[slot],
+                            Some((slot, pos0)),
+                            m,
+                            true,
+                            true,
+                            true,
+                            &[],
+                            &mut no_cb,
+                        )?;
+                    } else {
+                        let inst_rc = hipGraphInstantiate(
+                            &mut exec,
+                            graph,
+                            std::ptr::null_mut(),
+                            std::ptr::null_mut(),
+                            0,
+                        );
+                        let _ = hipGraphDestroy(graph);
+                        if !inst_rc.is_success() || exec.is_null() {
+                            self.use_graphs = false;
+                            self.run_48_visits(
+                                &[slot],
+                                Some((slot, pos0)),
+                                m,
+                                true,
+                                true,
+                                true,
+                                &[],
+                                &mut no_cb,
+                            )?;
+                        } else {
+                            self.verify_tree_graphs.insert(key, exec);
+                            hip_ok(
+                                hipGraphLaunch(exec, self.stream),
+                                "hipGraphLaunch verify_tree (first)",
+                            )?;
+                        }
+                    }
+                }
+            }
+        } else {
+            let mut no_cb: Option<&mut dyn FnMut(usize)> = None;
+            self.run_48_visits(
+                &[slot],
+                Some((slot, pos0)),
+                m,
+                true,
+                true,
+                true,
+                &[],
+                &mut no_cb,
+            )?;
+        }
+
+        let v_u = meta.vocab_unpadded;
+        let v_p = meta.vocab_padded;
+        let mut flat = vec![0.0f32; m * v_p];
+        unsafe {
+            hip_ok(
+                hipMemcpyAsync(
+                    flat.as_mut_ptr() as *mut c_void,
+                    self.sc.logits.as_ptr(),
+                    m * v_p * 4,
+                    hipMemcpyDeviceToHost,
+                    self.stream,
+                ),
+                "d2h verify_tree logits",
+            )?;
+            hip_ok(hipStreamSynchronize(self.stream), "sync verify_tree logits")?;
+        }
+        Ok((0..m)
+            .map(|i| flat[i * v_p..i * v_p + v_u].to_vec())
+            .collect())
+    }
+
     /// Core 48-visit looped forward pass shared by chunked prefill (`prefill_seq = Some((slot, pos0))`),
-    /// speculative verification (`all_logits = true`), and multi-slot decode (`prefill_seq = None`).
+    /// speculative verification (`all_logits = true`, optional `tree_mode`), and multi-slot decode (`prefill_seq = None`).
+    #[allow(clippy::too_many_arguments)]
     fn run_48_visits(
         &mut self,
         _slot_ids: &[usize],
@@ -2370,6 +2954,7 @@ impl Inkling2Engine {
         n_tok: usize,
         want_logits: bool,
         all_logits: bool,
+        tree_mode: bool,
         embed_overrides: &[(usize, &[f32])],
         on_visit: &mut Option<&mut dyn FnMut(usize)>,
     ) -> Result<()> {
@@ -3182,27 +3767,52 @@ impl Inkling2Engine {
                     std::ptr::null_mut()
                 };
                 unsafe {
-                    check_tki(
-                        (eng.tki.tki_sconv4_kv_seq_trace)(
-                            eng.sc.k_raw.as_ptr() as *const f32,
-                            layer.k_sconv.as_ptr() as *const f32,
-                            k_dyn_ptr,
-                            sess.sc_k_hist[v_idx].as_ptr() as *mut f32,
-                            k_tr,
-                            eng.sc.k_conv.as_mut_ptr() as *mut f32,
-                            eng.sc.v_raw.as_ptr() as *const f32,
-                            layer.v_sconv.as_ptr() as *const f32,
-                            v_dyn_ptr,
-                            sess.sc_v_hist[v_idx].as_ptr() as *mut f32,
-                            v_tr,
-                            eng.sc.v_conv.as_mut_ptr() as *mut f32,
-                            n_tok as i32,
-                            kv_dim as i32,
-                            meta.n_kv as i32,
-                            s as *mut c_void,
-                        ),
-                        "sconv4_kv_seq",
-                    )?;
+                    if tree_mode {
+                        check_tki(
+                            (eng.tki.tki_sconv4_kv_tree_trace)(
+                                eng.sc.k_raw.as_ptr() as *const f32,
+                                layer.k_sconv.as_ptr() as *const f32,
+                                k_dyn_ptr,
+                                sess.sc_k_hist[v_idx].as_ptr() as *const f32,
+                                k_tr,
+                                eng.sc.k_conv.as_mut_ptr() as *mut f32,
+                                eng.sc.v_raw.as_ptr() as *const f32,
+                                layer.v_sconv.as_ptr() as *const f32,
+                                v_dyn_ptr,
+                                sess.sc_v_hist[v_idx].as_ptr() as *const f32,
+                                v_tr,
+                                eng.sc.v_conv.as_mut_ptr() as *mut f32,
+                                eng.sc.tree_lags_dev.as_ptr() as *const i32,
+                                n_tok as i32,
+                                kv_dim as i32,
+                                meta.n_kv as i32,
+                                s as *mut c_void,
+                            ),
+                            "sconv4_kv_tree",
+                        )?;
+                    } else {
+                        check_tki(
+                            (eng.tki.tki_sconv4_kv_seq_trace)(
+                                eng.sc.k_raw.as_ptr() as *const f32,
+                                layer.k_sconv.as_ptr() as *const f32,
+                                k_dyn_ptr,
+                                sess.sc_k_hist[v_idx].as_ptr() as *mut f32,
+                                k_tr,
+                                eng.sc.k_conv.as_mut_ptr() as *mut f32,
+                                eng.sc.v_raw.as_ptr() as *const f32,
+                                layer.v_sconv.as_ptr() as *const f32,
+                                v_dyn_ptr,
+                                sess.sc_v_hist[v_idx].as_ptr() as *mut f32,
+                                v_tr,
+                                eng.sc.v_conv.as_mut_ptr() as *mut f32,
+                                n_tok as i32,
+                                kv_dim as i32,
+                                meta.n_kv as i32,
+                                s as *mut c_void,
+                            ),
+                            "sconv4_kv_seq",
+                        )?;
+                    }
                 }
             } else {
                 unsafe {
@@ -3296,6 +3906,11 @@ impl Inkling2Engine {
                     )
                 };
                 unsafe {
+                    let kv_store_pos = if tree_mode {
+                        eng.sc.tree_kv_slot_dev.as_ptr() as *const i32
+                    } else {
+                        eng.sc.pos_dev.as_ptr() as *const i32
+                    };
                     check_tki(
                         (eng.tki.tki_kv_store_seq_dev)(
                             eng.sc.k_conv.as_ptr() as *const f32,
@@ -3305,7 +3920,7 @@ impl Inkling2Engine {
                             k_sc,
                             v_sc,
                             std::ptr::null(),
-                            eng.sc.pos_dev.as_ptr() as *const i32,
+                            kv_store_pos,
                             n_tok as i32,
                             meta.n_kv as i32,
                             meta.head_dim as i32,
@@ -3359,37 +3974,74 @@ impl Inkling2Engine {
                         }
                     }
                     let n_split_pf = if is_swa { 16 } else { 64 };
-                    check_tki(
-                        (eng.tki.tki_attn_prefill_seq_dev_split)(
-                            eng.sc.q.as_ptr() as *const f32,
-                            eng.sc.r_raw.as_ptr() as *const f32,
-                            eng.sc.sinks.as_ptr() as *const f32,
-                            eng.sc.gate_a.as_ptr() as *const f32,
-                            layer.rel_proj_t.as_ptr() as *const f32,
-                            k_buf,
-                            v_buf,
-                            k_sc,
-                            v_sc,
-                            std::ptr::null(),
-                            eng.sc.attn_split_sc.as_mut_ptr() as *mut f32,
-                            eng.sc.attn_out.as_mut_ptr() as *mut f32,
-                            eng.sc.pos_dev.as_ptr() as *const i32,
-                            n_tok as i32,
-                            meta.n_head as i32,
-                            meta.n_kv as i32,
-                            meta.head_dim as i32,
-                            meta.d_rel as i32,
-                            meta.rel_extent as i32,
-                            meta.swa_win as i32,
-                            kv_cap,
-                            i32::from(is_swa),
-                            kv_fmt,
-                            0,
-                            n_split_pf,
-                            s as *mut c_void,
-                        ),
-                        "attn_prefill_seq_dev_split",
-                    )?;
+                    if tree_mode {
+                        check_tki(
+                            (eng.tki.tki_attn_verify_tree_split)(
+                                eng.sc.q.as_ptr() as *const f32,
+                                eng.sc.r_raw.as_ptr() as *const f32,
+                                eng.sc.sinks.as_ptr() as *const f32,
+                                eng.sc.gate_a.as_ptr() as *const f32,
+                                layer.rel_proj_t.as_ptr() as *const f32,
+                                k_buf,
+                                v_buf,
+                                k_sc,
+                                v_sc,
+                                std::ptr::null(),
+                                eng.sc.attn_split_sc.as_mut_ptr() as *mut f32,
+                                eng.sc.attn_out.as_mut_ptr() as *mut f32,
+                                eng.sc.pos_dev.as_ptr() as *const i32,
+                                eng.sc.tree_kv_pos0_dev.as_ptr() as *const i32,
+                                eng.sc.tree_anc_mask_dev.as_ptr() as *const u32,
+                                eng.sc.tree_depth_dev.as_ptr() as *const i32,
+                                n_tok as i32,
+                                meta.n_head as i32,
+                                meta.n_kv as i32,
+                                meta.head_dim as i32,
+                                meta.d_rel as i32,
+                                meta.rel_extent as i32,
+                                meta.swa_win as i32,
+                                kv_cap,
+                                i32::from(is_swa),
+                                kv_fmt,
+                                0,
+                                n_split_pf,
+                                s as *mut c_void,
+                            ),
+                            "attn_verify_tree_split",
+                        )?;
+                    } else {
+                        check_tki(
+                            (eng.tki.tki_attn_prefill_seq_dev_split)(
+                                eng.sc.q.as_ptr() as *const f32,
+                                eng.sc.r_raw.as_ptr() as *const f32,
+                                eng.sc.sinks.as_ptr() as *const f32,
+                                eng.sc.gate_a.as_ptr() as *const f32,
+                                layer.rel_proj_t.as_ptr() as *const f32,
+                                k_buf,
+                                v_buf,
+                                k_sc,
+                                v_sc,
+                                std::ptr::null(),
+                                eng.sc.attn_split_sc.as_mut_ptr() as *mut f32,
+                                eng.sc.attn_out.as_mut_ptr() as *mut f32,
+                                eng.sc.pos_dev.as_ptr() as *const i32,
+                                n_tok as i32,
+                                meta.n_head as i32,
+                                meta.n_kv as i32,
+                                meta.head_dim as i32,
+                                meta.d_rel as i32,
+                                meta.rel_extent as i32,
+                                meta.swa_win as i32,
+                                kv_cap,
+                                i32::from(is_swa),
+                                kv_fmt,
+                                0,
+                                n_split_pf,
+                                s as *mut c_void,
+                            ),
+                            "attn_prefill_seq_dev_split",
+                        )?;
+                    }
                 }
             } else {
                 unsafe {
@@ -3691,7 +4343,31 @@ impl Inkling2Engine {
                 } else {
                     std::ptr::null_mut()
                 };
-                if is_blk_boundary || n_tok <= 16 {
+                if tree_mode {
+                    let sc_fn = if is_blk_boundary {
+                        eng.tki.tki_sconv4_tree_trace
+                    } else {
+                        eng.tki.tki_sconv4_tree_trace_add
+                    };
+                    unsafe {
+                        check_tki(
+                            sc_fn(
+                                eng.sc.o_proj.as_ptr() as *const f32,
+                                layer.attn_sconv.as_ptr() as *const f32,
+                                std::ptr::null(),
+                                eng.sessions[pslot].sc_attn_hist[v_idx].as_ptr() as *const f32,
+                                a_tr,
+                                eng.sc.cur.as_mut_ptr() as *mut f32,
+                                eng.sc.tree_lags_dev.as_ptr() as *const i32,
+                                n_tok as i32,
+                                d as i32,
+                                0,
+                                s as *mut c_void,
+                            ),
+                            "sconv4_tree attn",
+                        )?;
+                    }
+                } else if is_blk_boundary || n_tok <= 16 {
                     let sc_fn = if is_blk_boundary {
                         eng.tki.tki_sconv4_seq_trace
                     } else {
@@ -4622,7 +5298,26 @@ impl Inkling2Engine {
                 } else {
                     std::ptr::null_mut()
                 };
-                if n_tok <= 16 {
+                if tree_mode {
+                    unsafe {
+                        check_tki(
+                            (eng.tki.tki_sconv4_tree_trace_add)(
+                                eng.sc.moe_out.as_ptr() as *const f32,
+                                layer.mlp_sconv.as_ptr() as *const f32,
+                                std::ptr::null(),
+                                eng.sessions[pslot].sc_mlp_hist[v_idx].as_ptr() as *const f32,
+                                m_tr,
+                                eng.sc.cur.as_mut_ptr() as *mut f32,
+                                eng.sc.tree_lags_dev.as_ptr() as *const i32,
+                                n_tok as i32,
+                                d as i32,
+                                0,
+                                s as *mut c_void,
+                            ),
+                            "sconv4_tree_add mlp",
+                        )?;
+                    }
+                } else if n_tok <= 16 {
                     unsafe {
                         check_tki(
                             (eng.tki.tki_sconv4_seq_trace_add)(

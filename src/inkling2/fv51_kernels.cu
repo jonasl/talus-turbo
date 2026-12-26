@@ -3674,6 +3674,100 @@ __global__ void __launch_bounds__(1024) k_feag_shortlist_top1(
     }
 }
 
+// Single-block softcap + top-2 argmax + softmax top-2 probabilities over shortlist logits.
+// Grid (1, 1, 1), Block 1024 (32 waves x 32 lanes): skips monotone tanhf in Pass 1!
+__global__ void __launch_bounds__(1024) k_feag_shortlist_top2(
+    const float* __restrict__ logits,
+    const int32_t* __restrict__ vocab_ids,
+    int n_vocab, float softcap,
+    int32_t* __restrict__ out_tok2,
+    float* __restrict__ out_conf2) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int wave = tid >> 5; // 0..31
+    const int lane = tid & 31;
+    const float inv_cap = (softcap > 0.0f) ? (1.0f / softcap) : 0.0f;
+
+    auto push_cand = [](float& b1v, int& b1i, float& b2v, int& b2i, float v, int idx) {
+        if (idx < 0) return;
+        if (v > b1v || (v == b1v && idx < b1i)) {
+            b2v = b1v; b2i = b1i;
+            b1v = v;   b1i = idx;
+        } else if (idx != b1i && (v > b2v || (v == b2v && idx < b2i))) {
+            b2v = v;   b2i = idx;
+        }
+    };
+
+    float b1v = -1e30f, b2v = -1e30f;
+    int b1i = -1, b2i = -1;
+    for (int i = tid; i < n_vocab; i += 1024) {
+        push_cand(b1v, b1i, b2v, b2i, logits[i], i);
+    }
+#pragma unroll
+    for (int s = 16; s >= 1; s >>= 1) {
+        const float o1v = __shfl_xor(b1v, s, 32);
+        const int   o1i = __shfl_xor(b1i, s, 32);
+        const float o2v = __shfl_xor(b2v, s, 32);
+        const int   o2i = __shfl_xor(b2i, s, 32);
+        push_cand(b1v, b1i, b2v, b2i, o1v, o1i);
+        push_cand(b1v, b1i, b2v, b2i, o2v, o2i);
+    }
+    __shared__ float s_v1[32], s_v2[32];
+    __shared__ int   s_i1[32], s_i2[32];
+    if (lane == 0) {
+        s_v1[wave] = b1v; s_i1[wave] = b1i;
+        s_v2[wave] = b2v; s_i2[wave] = b2i;
+    }
+    __syncthreads();
+    __shared__ float s_max1, s_max2;
+    __shared__ int   s_best1, s_best2;
+    if (wave == 0) {
+        float m1v = s_v1[lane], m2v = s_v2[lane];
+        int   m1i = s_i1[lane], m2i = s_i2[lane];
+#pragma unroll
+        for (int s = 16; s >= 1; s >>= 1) {
+            const float o1v = __shfl_xor(m1v, s, 32);
+            const int   o1i = __shfl_xor(m1i, s, 32);
+            const float o2v = __shfl_xor(m2v, s, 32);
+            const int   o2i = __shfl_xor(m2i, s, 32);
+            push_cand(m1v, m1i, m2v, m2i, o1v, o1i);
+            push_cand(m1v, m1i, m2v, m2i, o2v, o2i);
+        }
+        if (lane == 0) {
+            if (m1i < 0) m1i = 0;
+            if (m2i < 0) m2i = (n_vocab > 1) ? (m1i == 0 ? 1 : 0) : m1i;
+            s_max1 = (softcap > 0.0f) ? (softcap * tanhf(m1v * inv_cap)) : m1v;
+            s_max2 = (softcap > 0.0f) ? (softcap * tanhf(m2v * inv_cap)) : m2v;
+            s_best1 = m1i;
+            s_best2 = m2i;
+        }
+    }
+    __syncthreads();
+
+    constexpr float kLog2E = 1.4426950408889634f;
+    const float mx = s_max1;
+    float sum_exp = 0.0f;
+    for (int i = tid; i < n_vocab; i += 1024) {
+        float v = logits[i];
+        if (softcap > 0.0f) v = softcap * tanhf(v * inv_cap);
+        const float d = v - mx;
+        if (d > -20.0f) sum_exp += exp2f(d * kLog2E);
+    }
+    sum_exp = wave32_sum(sum_exp);
+    if (lane == 0) s_v1[wave] = sum_exp;
+    __syncthreads();
+    if (wave == 0) {
+        const float tot = wave32_sum(s_v1[lane]);
+        if (lane == 0) {
+            const float inv_tot = 1.0f / fmaxf(tot, 1.0f);
+            out_tok2[0] = vocab_ids[s_best1];
+            out_tok2[1] = vocab_ids[s_best2];
+            out_conf2[0] = inv_tot;
+            const float d2 = s_max2 - s_max1;
+            out_conf2[1] = (d2 > -20.0f) ? (exp2f(d2 * kLog2E) * inv_tot) : 0.0f;
+        }
+    }
+}
+
 // Single-block fused RMSNorm -> optional FP16 and/or F32 outputs (eliminates D2D memcpy + f32_to_f16).
 __global__ void __launch_bounds__(256) k_feag_rms_norm_out(
     const float* __restrict__ src,
@@ -4538,6 +4632,15 @@ int tki_feag_shortlist_top1(const float* logits, const int32_t* vocab_ids,
     hipLaunchKernelGGL(k_feag_shortlist_top1, dim3(1), dim3(1024), 0,
                        static_cast<hipStream_t>(stream),
                        logits, vocab_ids, n_vocab, softcap, out_tok, out_conf);
+    return static_cast<int>(hipGetLastError());
+}
+
+int tki_feag_shortlist_top2(const float* logits, const int32_t* vocab_ids,
+                            int n_vocab, float softcap,
+                            int32_t* out_tok2, float* out_conf2, void* stream) {
+    hipLaunchKernelGGL(k_feag_shortlist_top2, dim3(1), dim3(1024), 0,
+                       static_cast<hipStream_t>(stream),
+                       logits, vocab_ids, n_vocab, softcap, out_tok2, out_conf2);
     return static_cast<int>(hipGetLastError());
 }
 

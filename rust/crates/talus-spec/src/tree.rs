@@ -291,6 +291,40 @@ pub fn decide_tree_sampled(
             accepted: 0,
         };
     }
+    decide_tree_leviathan_hybrid(tree, row_ids, row_p, &[], rng)
+}
+
+/// Exact lossless hybrid Leviathan + residual multi-branch speculative verification over a [`SpecTree`].
+///
+/// At each visited node `cur` with sparse target distribution `(row_ids[cur], row_p[cur])`:
+/// - If `q_rows.get(cur)` provides `Some(q_row)` (the sparse draft distribution `q` used to sample
+///   the primary child `c0`), child `c0` is verified with exact Leviathan acceptance
+///   `min(1, p(tok(c0)) / q(tok(c0)))`. On rejection, the remaining distribution becomes the exact
+///   unnormalized residual `r(v) = max(0, p(v) - q(v))` (total mass `Z = TV(p, q)`), and all
+///   remaining distinct backup children `c1, c2, ...` (chosen from `(q, tok(c0))` independently of
+///   `p` and the rejection coin) are verified sequentially without replacement against `r / Z`,
+///   finally drawing `bonus_token` from the remaining `r`.
+/// - If `q_rows.get(cur)` is `None` or absent, all children are verified sequentially without
+///   replacement against `p` (identical to [`decide_tree_sampled`]).
+///
+/// Mathematical guarantee: the marginal output distribution at every depth equals the exact target
+/// distribution `p` while strictly dominating linear Leviathan whenever backup children carry
+/// positive residual mass `max(0, p(v) - q(v))`.
+pub fn decide_tree_leviathan_hybrid(
+    tree: &SpecTree,
+    row_ids: &[Vec<i32>],
+    row_p: &[Vec<f64>],
+    q_rows: &[Option<Vec<(i32, f64)>>],
+    rng: &mut Mt19937_64,
+) -> TreeOutcome {
+    if tree.is_empty() || row_ids.len() < tree.len() || row_p.len() < tree.len() {
+        return TreeOutcome {
+            path_nodes: Vec::new(),
+            path_tokens: Vec::new(),
+            bonus_token: 0,
+            accepted: 0,
+        };
+    }
     let mut path_nodes = vec![0usize];
     let mut path_tokens = vec![tree.tokens[0]];
     let mut cur = 0usize;
@@ -307,14 +341,69 @@ pub fn decide_tree_sampled(
                 accepted,
             };
         }
-        let mut rem_sum: f64 = cp.iter().sum();
         let cur_i32 = cur as i32;
+        let children: Vec<usize> = ((cur + 1)..tree.len())
+            .filter(|&c| tree.parent[c] == cur_i32)
+            .collect();
+
+        let mut start_child = 0usize;
         let mut accepted_child: Option<usize> = None;
 
-        for c in (cur + 1)..tree.len() {
-            if tree.parent[c] != cur_i32 {
-                continue;
+        if !children.is_empty() {
+            if let Some(Some(q_row)) = q_rows.get(cur) {
+                let c0 = children[0];
+                let d0 = tree.tokens[c0];
+                let q_d0 = q_row
+                    .iter()
+                    .find(|&&(id, _)| id == d0)
+                    .map(|&(_, qp)| qp)
+                    .unwrap_or(0.0);
+                if q_d0 > 0.0 {
+                    let p_d0 = ci
+                        .iter()
+                        .position(|&id| id == d0)
+                        .map(|k| cp[k])
+                        .unwrap_or(0.0);
+                    let accept_prob = if p_d0 >= q_d0 { 1.0 } else { p_d0 / q_d0 };
+                    if accept_prob >= 1.0 || rng.uniform_01() < accept_prob {
+                        accepted_child = Some(c0);
+                    } else {
+                        // Exact Leviathan residual r(v) = max(0, p(v) - q(v)).
+                        if q_row.len() <= 16 {
+                            for (k, &id) in ci.iter().enumerate() {
+                                let qv = q_row
+                                    .iter()
+                                    .find(|&&(qid, _)| qid == id)
+                                    .map(|&(_, qp)| qp)
+                                    .unwrap_or(0.0);
+                                cp[k] = (cp[k] - qv).max(0.0);
+                            }
+                        } else {
+                            let mut q_sorted = q_row.clone();
+                            q_sorted.sort_unstable_by_key(|&(id, _)| id);
+                            for (k, &id) in ci.iter().enumerate() {
+                                let qv = q_sorted
+                                    .binary_search_by_key(&id, |&(qid, _)| qid)
+                                    .map(|idx| q_sorted[idx].1)
+                                    .unwrap_or(0.0);
+                                cp[k] = (cp[k] - qv).max(0.0);
+                            }
+                        }
+                        start_child = 1;
+                    }
+                }
             }
+        }
+
+        if let Some(next_node) = accepted_child {
+            path_nodes.push(next_node);
+            path_tokens.push(tree.tokens[next_node]);
+            cur = next_node;
+            continue;
+        }
+
+        let mut rem_sum: f64 = cp.iter().sum();
+        for &c in &children[start_child..] {
             if rem_sum <= 0.0 {
                 break;
             }
@@ -485,5 +574,55 @@ mod tests {
             })
             .sum();
         assert!(chi2_1 < 35.89, "step1 chi2={chi2_1:.2} >= 35.89");
+    }
+
+    #[test]
+    fn decide_tree_leviathan_hybrid_is_exact_chi2_and_beats_linear() {
+        // Draft distribution q disagrees strongly with target p on top-2 tokens (0 vs 1):
+        //   q = [0.50, 0.25, 0.15, 0.10]
+        //   p = [0.25, 0.45, 0.20, 0.10]
+        // Linear Leviathan acceptance = 1 - TV(p, q) = 0.75.
+        // Hybrid Leviathan + deterministic backup d2 = argmax_{v != d1} q(v) achieves 0.95!
+        let ids = vec![0i32, 1, 2, 3];
+        let q = vec![0.50f64, 0.25, 0.15, 0.10];
+        let p = vec![0.25f64, 0.45, 0.20, 0.10];
+        let q_row: Vec<(i32, f64)> = ids.iter().copied().zip(q.iter().copied()).collect();
+        let row_ids = vec![ids.clone(); 3];
+        let row_p = vec![p.clone(); 3];
+        let q_rows = vec![Some(q_row), None, None];
+
+        let n_trials = 200_000usize;
+        let mut counts = [0usize; 4];
+        let mut acc_count = 0usize;
+        let mut rng = Mt19937_64::new(0x1E71_A74A);
+
+        for _ in 0..n_trials {
+            let d1 = draw_dist_sparse(&ids, &q, 1.0, &mut rng);
+            let d2 = if d1 == 0 { 1 } else { 0 };
+            let tree =
+                SpecTree::from_topological(vec![99, d1, d2], vec![-1, 0, 0], vec![1.0, 0.5, 0.25]);
+            let out = decide_tree_leviathan_hybrid(&tree, &row_ids, &row_p, &q_rows, &mut rng);
+            let tok0 = if out.accepted >= 1 {
+                acc_count += 1;
+                out.path_tokens[1]
+            } else {
+                out.bonus_token
+            };
+            counts[tok0 as usize] += 1;
+        }
+
+        let emp_acc = acc_count as f64 / n_trials as f64;
+        assert!(
+            (emp_acc - 0.95).abs() < 0.005,
+            "hybrid acceptance {emp_acc:.4} != expected 0.9500 (linear was 0.75)"
+        );
+        // Pearson chi-squared (df = 3, crit(1e-6) = 30.66).
+        let chi2: f64 = (0..4)
+            .map(|v| {
+                let exp = p[v] * n_trials as f64;
+                (counts[v] as f64 - exp).powi(2) / exp
+            })
+            .sum();
+        assert!(chi2 < 30.66, "hybrid chi2={chi2:.2} >= 30.66");
     }
 }
