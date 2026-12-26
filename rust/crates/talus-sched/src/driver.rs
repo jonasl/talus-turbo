@@ -275,11 +275,15 @@ pub trait EngineCore {
         id: SlotId,
         req: SlotRequest,
         frame: Option<Vec<u8>>,
-        busy: bool,
+        busy_slots: &[bool],
     ) -> Result<AdmitOutcome<Self::SlotState>, SlotRequestError>;
 
     /// Optional lazy cross-slot prefix check immediately before a slot's first prefill chunk.
-    fn refresh_lazy_prefix(&mut self, _slot: &mut DriverSlot<Self::SlotState>) -> Option<usize> {
+    fn refresh_lazy_prefix(
+        &mut self,
+        _slot: &mut DriverSlot<Self::SlotState>,
+        _busy_slots: &[bool],
+    ) -> Option<usize> {
         None
     }
 
@@ -733,12 +737,9 @@ impl<E: EngineCore> BatchedEngineDriver<E> {
             } else {
                 FinishReason::Length
             };
+            let slot_id = slot.id;
             self.core.on_slot_finished(slot, fin);
-            self.core
-                .touch_slot(match self.core.has_separate_main_slot() {
-                    true => SlotId::Main,
-                    false => SlotId::Batch(0),
-                });
+            self.core.touch_slot(slot_id);
             self.mem_dirty = true;
         }
         Ok(())
@@ -837,8 +838,9 @@ impl<E: EngineCore> BatchedEngineDriver<E> {
         } else {
             self.input.clear_stop();
         }
+        let busy_slots = self.busy_mask();
         self.core.touch_slot(id);
-        match self.core.admit_request(id, req, frame, busy) {
+        match self.core.admit_request(id, req, frame, &busy_slots) {
             Err(err) => err.emit(out),
             Ok(AdmitOutcome::RejectWithDone { reuse, finish }) => {
                 Self::emit_admission_resume(
@@ -1350,7 +1352,8 @@ impl<E: EngineCore> BatchedEngineBackend for BatchedEngineDriver<E> {
                 return self.finish_record(st, FinishReason::Cancel, out);
             }
             if st.tail_off() == 0 {
-                if let Some(new_reuse) = self.core.refresh_lazy_prefix(&mut st) {
+                let busy_slots = self.busy_mask();
+                if let Some(new_reuse) = self.core.refresh_lazy_prefix(&mut st, &busy_slots) {
                     if new_reuse > st.reuse {
                         st.reuse = new_reuse;
                         st.prefill_pos = new_reuse;
@@ -1531,7 +1534,7 @@ mod tests {
             _id: SlotId,
             req: SlotRequest,
             _frame: Option<Vec<u8>>,
-            _busy: bool,
+            _busy_slots: &[bool],
         ) -> Result<AdmitOutcome<Self::SlotState>, SlotRequestError> {
             if req.is_vision() {
                 return Ok(AdmitOutcome::PendingVision {
