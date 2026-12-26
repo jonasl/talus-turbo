@@ -50,10 +50,8 @@ struct NemochonkCli {
     max_context: usize,
     max_chunk: usize,
     batch: usize,
-    kv_pool_tokens: usize,
-    kv_grow: Option<bool>,
+    kv_config: talus_mem::KvConfig,
     kv_format: u32,
-    kv_idle_evict_s: u64,
     mtp_gguf: Option<PathBuf>,
     mtp_depth: usize,
     mtp_draft_vocab: usize,
@@ -85,10 +83,7 @@ fn parse_args(argv: &[String]) -> Result<NemochonkCli, String> {
     let mut max_context: usize = 32768;
     let mut max_chunk: usize = 2048;
     let mut batch: usize = 1;
-    let mut kv_pool_tokens: usize = 0;
-    let mut kv_grow: Option<bool> = None;
-    let mut kv_format: u32 = 0;
-    let mut kv_idle_evict_s: u64 = 0;
+    let mut kv_config = talus_mem::KvConfig::default();
     let mut mtp_gguf: Option<PathBuf> = None;
     let mut mtp_depth: Option<usize> = None;
     let mut mtp_draft_vocab: usize = 49152;
@@ -166,36 +161,7 @@ fn parse_args(argv: &[String]) -> Result<NemochonkCli, String> {
                     .map_err(|_| format!("talus-nemochonk: invalid integer for {a}: {v}"))?
                     .clamp(1, MAX_BATCH_SLOTS);
             }
-            "--kv-pool-tokens" => {
-                let v = next(&mut i, a)?;
-                kv_pool_tokens = v
-                    .trim()
-                    .parse::<usize>()
-                    .map_err(|_| format!("talus-nemochonk: invalid integer for {a}: {v}"))?;
-            }
-            "--kv-grow" => {
-                kv_grow = Some(true);
-            }
-            "--no-kv-grow" => {
-                kv_grow = Some(false);
-            }
-            "--kv-idle-evict" => {
-                let v = next(&mut i, a)?;
-                kv_idle_evict_s = v
-                    .trim()
-                    .parse::<u64>()
-                    .map_err(|_| format!("talus-nemochonk: invalid integer for {a}: {v}"))?;
-            }
-            "--kv" => {
-                let v = next(&mut i, a)?;
-                let parsed = talus_core_api::KvFormat::parse(&v)
-                    .map_err(|e| format!("talus-nemochonk: {e}"))?;
-                kv_format = parsed.tkn_abi_id().ok_or_else(|| {
-                    format!(
-                        "talus-nemochonk: unsupported --kv format {v} (fp16|int8|q4_0|k8v4|rht_k4v4|rht_k4v2|rht_k2v2)"
-                    )
-                })?;
-            }
+            _ if talus_mem::parse_kv_arg("talus-nemochonk", argv, &mut i, &mut kv_config)? => {}
             "--mtp-gguf" => {
                 mtp_gguf = Some(PathBuf::from(next(&mut i, a)?));
             }
@@ -387,16 +353,34 @@ fn parse_args(argv: &[String]) -> Result<NemochonkCli, String> {
     }
     let (dflash_str, drafter_mode) =
         crate::dflash::parse_drafter_cli(argv, "TALUS_NEMOCHONK_DFLASH")?;
+    let kv_fmt_enum = kv_config.format_or(talus_core_api::KvFormat::F16);
+    kv_config.validate_format(
+        "talus-nemochonk",
+        &[
+            talus_core_api::KvFormat::F16,
+            talus_core_api::KvFormat::Int8,
+            talus_core_api::KvFormat::Q4,
+            talus_core_api::KvFormat::Hybrid,
+            talus_core_api::KvFormat::RhtK4V4,
+            talus_core_api::KvFormat::RhtK4V2,
+            talus_core_api::KvFormat::RhtK2V2,
+        ],
+        false,
+    )?;
+    let kv_format = kv_fmt_enum.tkn_abi_id().ok_or_else(|| {
+        format!(
+            "talus-nemochonk: unsupported --kv format {}",
+            kv_fmt_enum.as_str()
+        )
+    })?;
     let dflash_path = dflash_str.map(PathBuf::from);
     Ok(NemochonkCli {
         model,
         max_context,
         max_chunk,
         batch,
-        kv_pool_tokens,
-        kv_grow,
+        kv_config,
         kv_format,
-        kv_idle_evict_s,
         mtp_gguf,
         mtp_depth,
         mtp_draft_vocab,
@@ -3085,7 +3069,8 @@ impl EngineCore for NemochonkCore<'_> {
                 }
                 ShedClass::KvPoolIdle => {
                     let protected = pressure_protected_from_mask(busy, &[]);
-                    let ev = self.eng.evict_idle_caches(&protected);
+                    let (ev, kv_freed) = self.eng.shrink_idle_caches_lru(&protected, rem);
+                    freed = freed.saturating_add(kv_freed);
                     for s in ev {
                         self.pool_ctl.mark_freed(s);
                         evicted.push(s);
@@ -3675,15 +3660,16 @@ pub fn run(argv: &[String], parse_ids: fn(&str) -> Result<Vec<i32>, String>) -> 
     } else {
         1
     };
-    let kv_grow = cfg.kv_grow.unwrap_or(cfg.serve && cfg.batch > 1);
+    let kv_grow = cfg.kv_config.elastic_grow();
     let opt = NemochonkOptions {
         max_context: cfg.max_context,
         max_chunk: cfg.max_chunk,
         n_sessions,
-        kv_pool_tokens: cfg.kv_pool_tokens,
+        kv_pool_tokens: cfg.kv_config.pool_tokens,
         kv_grow,
         kv_format: cfg.kv_format,
-        kv_idle_evict_s: cfg.kv_idle_evict_s,
+        kv_idle_evict_s: cfg.kv_config.idle_evict_s,
+        kv_config: Some(cfg.kv_config.clone()),
         mtp_gguf: cfg.mtp_gguf.clone(),
         mtp_draft_vocab: cfg.mtp_draft_vocab,
         mtp_draft_vocab_en: cfg.mtp_draft_vocab_en,
@@ -3759,7 +3745,7 @@ pub fn run(argv: &[String], parse_ids: fn(&str) -> Result<Vec<i32>, String>) -> 
         cfg.batch,
         super::kv_format_name(cfg.kv_format),
         kv_grow,
-        cfg.kv_idle_evict_s,
+        cfg.kv_config.idle_evict_s,
         eng.kv_bytes() as f64 / (1024.0 * 1024.0),
         eng.has_mtp(),
         cfg.mtp_depth,

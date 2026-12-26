@@ -142,6 +142,8 @@ pub struct NemochonkOptions {
     pub kv_format: u32,
     /// Idle session eviction timeout in seconds (`--kv-idle-evict S`; `0` = off).
     pub kv_idle_evict_s: u64,
+    /// Optional unified KV config (`talus_mem::kv::KvConfig`); drives growth policy & pooling.
+    pub kv_config: Option<talus_mem::KvConfig>,
     /// Optional path to NemoChonk MTP GGUF (`--mtp-gguf PATH`).
     pub mtp_gguf: Option<PathBuf>,
     /// Draft vocabulary size used for MTP LM head (`0` = full `n_vocab`, default `49152`).
@@ -186,6 +188,7 @@ impl Default for NemochonkOptions {
             kv_grow: false,
             kv_format: 0,
             kv_idle_evict_s: 0,
+            kv_config: None,
             mtp_gguf: None,
             mtp_draft_vocab: 49152,
             mtp_draft_vocab_en: true,
@@ -635,6 +638,7 @@ struct SessionState {
     snapshots: Vec<GdpSnapshot>,
     /// Populated by `prepare_prefix_with_imgs` on an exact full-prompt hit with a cached greedy token.
     exact_greedy_tok: Option<i32>,
+    last_active: std::time::Instant,
 }
 
 impl SessionState {
@@ -1379,6 +1383,7 @@ impl NemochonkEngine {
                     live_img_keys: Vec::new(),
                     snapshots: Vec::new(),
                     exact_greedy_tok: None,
+                    last_active: std::time::Instant::now(),
                 });
             } else {
                 let (gdp, mqa, mtp_kv, mtp_pending_h) = Self::alloc_session_buffers(
@@ -1411,6 +1416,7 @@ impl NemochonkEngine {
                     live_img_keys: Vec::new(),
                     snapshots: Vec::new(),
                     exact_greedy_tok: None,
+                    last_active: std::time::Instant::now(),
                 });
             }
         }
@@ -2554,9 +2560,40 @@ impl NemochonkEngine {
         std::mem::take(&mut self.pressure_evictions)
     }
 
-    /// Releases the least-cached idle sessions needed for `projected_rows`, never releasing a
-    /// protected or pinned session.  Candidate order is least live tokens first, then slot index;
-    /// this keeps the policy deterministic without adding another clock to the GPU engine.
+    /// Releases idle, unpinned, non-protected sessions in **LRU (`last_active`) order** until
+    /// `freed >= target_bytes` (or all idle sessions if `target_bytes == 0`).
+    /// Returns `(evicted_sessions, exact_freed_bytes)`.
+    pub fn shrink_idle_caches_lru(
+        &mut self,
+        protected: &[usize],
+        target_bytes: u64,
+    ) -> (Vec<usize>, u64) {
+        let mut cands: Vec<(std::time::Instant, usize)> = self
+            .sessions
+            .iter()
+            .enumerate()
+            .filter(|(idx, sess)| !sess.lazy && !sess.pinned && !protected.contains(idx))
+            .map(|(idx, sess)| (sess.last_active, idx))
+            .collect();
+        cands.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let mut evicted = Vec::new();
+        let mut freed = 0u64;
+        for (_, session) in cands {
+            if target_bytes > 0 && freed >= target_bytes {
+                break;
+            }
+            let before = self.kv_bytes() as u64;
+            if self.free_session(session) {
+                let delta = before.saturating_sub(self.kv_bytes() as u64);
+                freed = freed.saturating_add(delta);
+                evicted.push(session);
+            }
+        }
+        (evicted, freed)
+    }
+
+    /// Releases the least-recently-used idle sessions needed for `projected_rows`, never releasing
+    /// a protected or pinned session (matches `talus_mem::kv::KvPoolLedger`).
     fn evict_idle_for_pressure(&mut self, extra_protected: &[usize], projected_rows: usize) {
         if !self.pressure_eviction_enabled || self.opts.kv_pool_tokens == 0 {
             return;
@@ -2574,8 +2611,8 @@ impl NemochonkEngine {
             .collect();
         candidates.sort_by(|a, b| {
             self.sessions[a.0]
-                .pos
-                .cmp(&self.sessions[b.0].pos)
+                .last_active
+                .cmp(&self.sessions[b.0].last_active)
                 .then_with(|| a.0.cmp(&b.0))
         });
         let victims = kv_pool_pressure_victims(
@@ -2702,6 +2739,7 @@ impl NemochonkEngine {
     pub fn activate(&mut self, session: usize) {
         debug_assert!(session < self.sessions.len());
         self.active_session = session;
+        self.sessions[session].last_active = std::time::Instant::now();
     }
 
     pub fn pos(&self) -> usize {
@@ -2858,23 +2896,18 @@ impl NemochonkEngine {
             });
         }
 
-        // A lazy session's initial allocation and a doubling growth step use the same plan.  The
-        // caller checks the complete replacement before committing any buffers.
-        let base_rows = if sess.lazy {
-            sess.initial_rows
-        } else {
-            sess.cap_rows
-        };
-        let mut planned_cap = if needed_rows <= base_rows {
-            base_rows
-        } else {
-            let mut cap = base_rows.max(INITIAL_KV_ROWS);
-            while cap < needed_rows {
-                cap = cap.saturating_mul(2);
-            }
-            cap
-        };
-        planned_cap = planned_cap.min(sess.cap_limit);
+        let growth_policy =
+            self.opts
+                .kv_config
+                .as_ref()
+                .map(|c| c.growth)
+                .unwrap_or(talus_mem::KvGrowthPolicy {
+                    initial_rows: INITIAL_KV_ROWS,
+                    ..talus_mem::KvGrowthPolicy::default()
+                });
+        let current_cap = if sess.lazy { 0 } else { sess.cap_rows };
+        let planned_cap =
+            talus_mem::plan_kv_growth(growth_policy, current_cap, needed_rows, sess.cap_limit, 256);
         Ok(planned_cap)
     }
 
