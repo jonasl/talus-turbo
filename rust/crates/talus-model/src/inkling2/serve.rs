@@ -20,12 +20,14 @@ use talus_sched::{
     PrefillScheduler,
 };
 use talus_spec::confpre::ConfPrefix;
-use talus_spec::sampling::{sample_from_logits, Mt19937_64, SampCfg};
+use talus_spec::sampling::{
+    decide_sparse_row, make_dist_sparse, sample_from_logits, Mt19937_64, SampCfg, SpecRowDecision,
+};
 use talus_spec::{copy_cfg_from_env, copy_enabled, CopyProposer};
 use talus_state::session_file::{
     format_restored_line, format_saved_line, format_serr_line, SessionError, SessionStatus,
 };
-use talus_text::json_grammar::Matcher;
+use talus_text::json_grammar::{mask_has, Matcher};
 
 use crate::grammar::{self, GrammarCtx};
 use crate::inkling2::engine::{
@@ -52,6 +54,11 @@ struct Inkling2Cli {
     tokens: Option<String>,
     max_new: usize,
     eos_ids: Vec<i32>,
+    temp: f32,
+    top_p: f32,
+    top_k: i32,
+    min_p: f32,
+    seed: u64,
 }
 
 fn parse_args(argv: &[String]) -> Result<Inkling2Cli, String> {
@@ -79,6 +86,11 @@ fn parse_args(argv: &[String]) -> Result<Inkling2Cli, String> {
     let mut tokens: Option<String> = None;
     let mut max_new: usize = 128;
     let mut eos_ids: Vec<i32> = Vec::new();
+    let mut temp: f32 = 0.0;
+    let mut top_p: f32 = 1.0;
+    let mut top_k: i32 = 0;
+    let mut min_p: f32 = 0.0;
+    let mut seed: u64 = 0;
 
     let mut i = 1usize;
     while i < argv.len() {
@@ -168,6 +180,42 @@ fn parse_args(argv: &[String]) -> Result<Inkling2Cli, String> {
                     }
                 }
             }
+            "--greedy" => temp = 0.0,
+            "--temp" | "--temperature" => {
+                let v = next(&mut i, a)?;
+                temp = v
+                    .trim()
+                    .parse()
+                    .map_err(|_| format!("talus-inkling2: invalid {a}: {v}"))?;
+            }
+            "--top-p" => {
+                let v = next(&mut i, a)?;
+                top_p = v
+                    .trim()
+                    .parse()
+                    .map_err(|_| format!("talus-inkling2: invalid {a}: {v}"))?;
+            }
+            "--top-k" => {
+                let v = next(&mut i, a)?;
+                top_k = v
+                    .trim()
+                    .parse()
+                    .map_err(|_| format!("talus-inkling2: invalid {a}: {v}"))?;
+            }
+            "--min-p" => {
+                let v = next(&mut i, a)?;
+                min_p = v
+                    .trim()
+                    .parse()
+                    .map_err(|_| format!("talus-inkling2: invalid {a}: {v}"))?;
+            }
+            "--seed" => {
+                let v = next(&mut i, a)?;
+                seed = v
+                    .trim()
+                    .parse()
+                    .map_err(|_| format!("talus-inkling2: invalid {a}: {v}"))?;
+            }
             "--conversation-cache-mib" => {
                 let v = next(&mut i, a)?;
                 conv_cache_mib = v
@@ -232,6 +280,11 @@ fn parse_args(argv: &[String]) -> Result<Inkling2Cli, String> {
         tokens,
         max_new,
         eos_ids,
+        temp,
+        top_p,
+        top_k,
+        min_p,
+        seed,
     })
 }
 
@@ -279,6 +332,152 @@ fn sample_or_grammar(
         })
     } else {
         Some(sample_from_logits(logits, samp, hist, rng))
+    }
+}
+
+struct SpecVerifyOutcome {
+    accepted: usize,
+    emitted: Vec<i32>,
+    stop_reason: Option<&'static str>,
+}
+
+/// Lossless speculative verification over `logits_rows` (`drafts.len() + 1` rows).
+///
+/// Supports greedy (`samp.is_greedy()`), exact lossless sampled rejection sampling
+/// (`temperature > 0` via `make_dist_sparse` + `decide_sparse_row` with either full stochastic
+/// proposal `q_draft` (`min(1, p/q)`, residual `max(0, p - q)`) or point-mass `q(draft) = 1`),
+/// and optional JSON-schema grammar masking (`matcher`, advancing on each emitted token).
+#[allow(clippy::too_many_arguments)]
+fn verify_spec_rows(
+    logits_rows: &[Vec<f32>],
+    drafts: &[i32],
+    q_draft: Option<&[Vec<(i32, f64)>]>,
+    samp: &SampCfg,
+    generated: &mut Vec<i32>,
+    rng: &mut Mt19937_64,
+    mut matcher: Option<&mut Matcher>,
+    ignore_eos: bool,
+    eos_ids: &[i32],
+    max_new: usize,
+) -> SpecVerifyOutcome {
+    let is_sampled = !samp.is_greedy();
+    let mut accepted = 0usize;
+    let mut emitted = Vec::with_capacity(logits_rows.len());
+    let mut stop_reason: Option<&'static str> = None;
+    let mut idx = Vec::new();
+    let mut probs = Vec::new();
+    let mut masked = Vec::new();
+    let vocab_len = logits_rows.first().map_or(0, Vec::len);
+    let mut q_dense = if is_sampled && q_draft.is_some() {
+        vec![0.0f64; vocab_len]
+    } else {
+        Vec::new()
+    };
+
+    for (i, row) in logits_rows.iter().enumerate() {
+        let is_draft_row = i < drafts.len();
+        let (tok_opt, row_accepted) = if is_draft_row && is_sampled {
+            let q_row_opt = q_draft.and_then(|qr| qr.get(i));
+            if let Some(qr) = q_row_opt {
+                for &(tid, qp) in qr {
+                    if let Some(slot) = q_dense.get_mut(tid as usize) {
+                        *slot = qp;
+                    }
+                }
+            }
+            let res = {
+                let q_lookup =
+                    |tid: i32| -> f64 { q_dense.get(tid as usize).copied().unwrap_or(0.0) };
+                let q_at: Option<&dyn Fn(i32) -> f64> = if q_row_opt.is_some() {
+                    Some(&q_lookup)
+                } else {
+                    None
+                };
+                if let Some(m) = matcher.as_deref() {
+                    let mask = m.mask();
+                    masked.clear();
+                    let mut any_allowed = false;
+                    for (tid, &v) in row.iter().enumerate() {
+                        if mask_has(&mask, tid) {
+                            masked.push(v);
+                            any_allowed = true;
+                        } else {
+                            masked.push(f32::NEG_INFINITY);
+                        }
+                    }
+                    if !any_allowed {
+                        (None, false)
+                    } else {
+                        make_dist_sparse(
+                            &masked,
+                            masked.len() as i32,
+                            samp,
+                            generated,
+                            &mut idx,
+                            &mut probs,
+                        );
+                        match decide_sparse_row(&idx, &mut probs, drafts[i], q_at, rng) {
+                            SpecRowDecision::Accept
+                                if drafts[i] >= 0 && mask_has(&mask, drafts[i] as usize) =>
+                            {
+                                (Some(drafts[i]), true)
+                            }
+                            SpecRowDecision::Reject(t) if t >= 0 && mask_has(&mask, t as usize) => {
+                                (Some(t), false)
+                            }
+                            _ => (sample_or_grammar(row, samp, generated, rng, Some(m)), false),
+                        }
+                    }
+                } else {
+                    make_dist_sparse(row, row.len() as i32, samp, generated, &mut idx, &mut probs);
+                    match decide_sparse_row(&idx, &mut probs, drafts[i], q_at, rng) {
+                        SpecRowDecision::Accept => (Some(drafts[i]), true),
+                        SpecRowDecision::Reject(t) => (Some(t), false),
+                    }
+                }
+            };
+            if let Some(qr) = q_row_opt {
+                for &(tid, _) in qr {
+                    if let Some(slot) = q_dense.get_mut(tid as usize) {
+                        *slot = 0.0;
+                    }
+                }
+            }
+            res
+        } else {
+            let t_opt = sample_or_grammar(row, samp, generated, rng, matcher.as_deref());
+            let acc = is_draft_row && t_opt == Some(drafts[i]);
+            (t_opt, acc)
+        };
+
+        let Some(tok) = tok_opt else {
+            stop_reason = Some("stop");
+            break;
+        };
+        if !ignore_eos && eos_ids.contains(&tok) {
+            stop_reason = Some("stop");
+            break;
+        }
+        if let Some(m) = matcher.as_deref_mut() {
+            let _ = m.advance(tok as u32);
+        }
+        emitted.push(tok);
+        generated.push(tok);
+        if generated.len() >= max_new {
+            stop_reason = Some("length");
+            break;
+        }
+        if row_accepted {
+            accepted += 1;
+        } else {
+            break;
+        }
+    }
+
+    SpecVerifyOutcome {
+        accepted,
+        emitted,
+        stop_reason,
     }
 }
 
@@ -1088,14 +1287,14 @@ impl BatchedEngineBackend for Inkling2Backend {
         }
 
         let dec_t0 = Instant::now();
-        // Solo greedy lossless hybrid speculative verify: CopyProposer first (prompt/edit matches),
-        // then generic DSpark Block-8 Recurrent Markov drafter when loaded.
+        // Solo lossless hybrid speculative verify (greedy, sampled temp > 0, and grammar-constrained):
+        // CopyProposer first (prompt/edit matches), then DSpark / FEAG3M01 drafter when loaded.
         if dec_slots.len() == 1 {
             let s = dec_slots[0];
             let anchor = dec_toks[0];
             let pos0 = self.eng.sessions[s].n_seen;
             let mut drafts = Vec::new();
-            let (max_d, greedy_ok, maybe_copy) = {
+            let (max_d, is_sampled, maybe_copy) = {
                 let a = self.slots[s].as_ref().unwrap();
                 let room = a
                     .max_new
@@ -1103,13 +1302,13 @@ impl BatchedEngineBackend for Inkling2Backend {
                     .saturating_sub(1);
                 let ctx_room = self.eng.opts.max_ctx.saturating_sub(pos0 + 1);
                 let max_d = room.min(ctx_room).min(MAX_VERIFY_TOKENS - 1);
-                let greedy_ok = a.samp.is_greedy() && a.matcher.is_none();
-                let cm = if greedy_ok && max_d >= 2 {
+                let is_sampled = !a.samp.is_greedy();
+                let cm = if max_d >= 2 {
                     a.copy_proposer.as_ref().and_then(|cp| {
                         cp.propose(
                             &[],
                             max_d,
-                            false,
+                            is_sampled,
                             false,
                             |t| !a.ignore_eos && a.eos_ids.contains(&t),
                             &mut drafts,
@@ -1118,15 +1317,61 @@ impl BatchedEngineBackend for Inkling2Backend {
                 } else {
                     None
                 };
-                (max_d.min(MAX_BATCH_SLOTS - 1), greedy_ok, cm)
+                (max_d.min(MAX_BATCH_SLOTS - 1), is_sampled, cm)
             };
             let used_copy = maybe_copy.is_some() && drafts.len() >= 2;
-            if !used_copy && greedy_ok && max_d >= 1 && self.eng.dspark.is_some() {
-                if let Ok(Some((ds_ids, confs))) = self.eng.draft_dspark(s, anchor, pos0) {
-                    let k = ds_ids.len().min(max_d);
-                    let keep = ConfPrefix::from_env("INKLING2").keep(&confs, k, false);
+            let mut q_draft_rows: Option<Vec<Vec<(i32, f64)>>> = None;
+            if !used_copy && max_d >= 1 && self.eng.dspark.is_some() {
+                let mut used_sampled_feag = false;
+                if is_sampled {
+                    let a = self.slots[s].as_mut().unwrap();
+                    if let Ok(Some(batch)) = self.eng.draft_dspark_sampled(
+                        s,
+                        anchor,
+                        pos0,
+                        max_d,
+                        &a.samp,
+                        &mut a.rng,
+                        a.matcher.as_ref(),
+                        a.ignore_eos,
+                        &a.eos_ids,
+                    ) {
+                        drafts = batch.ids;
+                        q_draft_rows = Some(batch.q_rows);
+                        used_sampled_feag = true;
+                    }
+                }
+                if !used_sampled_feag {
+                    if let Ok(Some((ds_ids, confs))) = self.eng.draft_dspark(s, anchor, pos0) {
+                        let k = ds_ids.len().min(max_d);
+                        let cp_rule = ConfPrefix::from_env("INKLING2");
+                        let keep = cp_rule.keep(&confs, k, is_sampled);
+                        // On MoE targets, m=2 verify costs ~1.45x plain m=1 decode; skip verify if
+                        // the drafter itself reports <50% confidence on token 0 (and decay EMA).
+                        let skip_low_conf = cp_rule.cuts(is_sampled)
+                            && keep <= 1
+                            && confs.first().copied().unwrap_or(1.0) < 0.50;
+                        drafts.clear();
+                        if skip_low_conf {
+                            if let Some(ref dr) = self.eng.dspark {
+                                dr.record_outcome(s, 0, 1);
+                            }
+                        } else {
+                            drafts.extend(ds_ids.into_iter().take(keep));
+                        }
+                    }
+                }
+            }
+            // Fast-path grammar check: if the very first draft token is disallowed by the active
+            // schema mask, skip speculative verify and run normal single-token decode directly.
+            if !drafts.is_empty() {
+                let first_ok = self.slots[s]
+                    .as_ref()
+                    .and_then(|a| a.matcher.as_ref())
+                    .map(|m| drafts[0] >= 0 && mask_has(&m.mask(), drafts[0] as usize))
+                    .unwrap_or(true);
+                if !first_ok {
                     drafts.clear();
-                    drafts.extend(ds_ids.into_iter().take(keep));
                 }
             }
             if !drafts.is_empty() {
@@ -1136,51 +1381,45 @@ impl BatchedEngineBackend for Inkling2Backend {
                 if let Ok(logits_rows) = self.eng.verify_window(s, &window) {
                     let a = self.slots[s].as_mut().unwrap();
                     a.spec_offered += drafts.len() as i64;
-                    let mut accepted = 0usize;
-                    let mut emitted = Vec::new();
-                    let mut stop_reason: Option<&'static str> = None;
-                    for (i, row) in logits_rows.iter().enumerate() {
-                        let tok = sample_from_logits(row, &a.samp, &a.generated, &mut a.rng);
-                        if !a.ignore_eos && a.eos_ids.contains(&tok) {
-                            stop_reason = Some("stop");
-                            break;
-                        }
-                        emitted.push(tok);
-                        a.generated.push(tok);
-                        if let Some(cp) = a.copy_proposer.as_mut() {
+                    let outcome = verify_spec_rows(
+                        &logits_rows,
+                        &drafts,
+                        q_draft_rows.as_deref(),
+                        &a.samp,
+                        &mut a.generated,
+                        &mut a.rng,
+                        a.matcher.as_mut(),
+                        a.ignore_eos,
+                        &a.eos_ids,
+                        a.max_new,
+                    );
+                    let accepted = outcome.accepted;
+                    a.spec_accepted += accepted as i64;
+                    if let Some(cp) = a.copy_proposer.as_mut() {
+                        for &tok in &outcome.emitted {
                             cp.push(tok);
-                        }
-                        if a.generated.len() >= a.max_new {
-                            stop_reason = Some("length");
-                            break;
-                        }
-                        if i < drafts.len() && tok == drafts[i] {
-                            accepted += 1;
-                            a.spec_accepted += 1;
-                        } else {
-                            break;
                         }
                     }
                     if used_copy {
                         if let (Some(cp), Some(cm)) = (a.copy_proposer.as_mut(), maybe_copy) {
-                            cp.observe(&cm, drafts.len(), accepted, true);
+                            cp.observe(&cm, drafts.len(), accepted, false);
                         }
                     } else if let Some(ref dr) = self.eng.dspark {
                         dr.record_outcome(s, accepted, drafts.len());
                     }
-                    // O(1) on-GPU ShortConv-4 trace rollback + DSpark tap commit (zero re-prefill!).
+                    // O(1) on-GPU ShortConv-4 trace rollback + DSpark/FEAG3 tap commit (zero re-prefill!).
                     let _ = self.eng.commit_verify(s, pos0, accepted + 1, window.len());
                     let is_b = a.is_batch;
-                    for &t in &emitted {
+                    for &t in &outcome.emitted {
                         if is_b {
                             write_bt_line(out, s, t)?;
                         } else {
                             write_token_line(out, t)?;
                         }
                     }
-                    if let Some(reason) = stop_reason {
+                    if let Some(reason) = outcome.stop_reason {
                         self.finish_slot(s, reason, out)?;
-                    } else if let Some(&last_t) = emitted.last() {
+                    } else if let Some(&last_t) = outcome.emitted.last() {
                         self.slots[s].as_mut().unwrap().next_tok = Some(last_t);
                     }
                     self.interleaver
@@ -1422,11 +1661,15 @@ pub fn run(argv: &[String], parse_ids: fn(&str) -> std::result::Result<Vec<i32>,
     }
     let pf_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let samp = SampCfg {
-        temp: 0.0,
+        temp: cli.temp,
+        top_p: cli.top_p,
+        top_k: cli.top_k,
+        min_p: cli.min_p,
         ..SampCfg::default()
     };
+    let is_sampled = !samp.is_greedy();
     let mut rng = Mt19937_64::default();
-    rng.seed(0);
+    rng.seed(cli.seed);
     let mut gen = Vec::new();
     let mut spec_acc = 0usize;
     let mut spec_off = 0usize;
@@ -1437,6 +1680,7 @@ pub fn run(argv: &[String], parse_ids: fn(&str) -> std::result::Result<Vec<i32>,
             gen.push(first);
         }
     }
+    let prof_spec = std::env::var_os("TALUS_INKLING2_PROF").is_some();
     while gen.len() < cli.max_new && !gen.is_empty() {
         let anchor = *gen.last().unwrap();
         let pos0 = eng.sessions[0].n_seen;
@@ -1446,20 +1690,66 @@ pub fn run(argv: &[String], parse_ids: fn(&str) -> std::result::Result<Vec<i32>,
             .min(eng.opts.max_ctx.saturating_sub(pos0 + 1))
             .min(MAX_BATCH_SLOTS - 1);
         if eng.dspark.is_some() && max_d >= 1 {
-            let (ds_ids, confs) = match eng.draft_dspark(0, anchor, pos0) {
-                Ok(Some(v)) => v,
-                Ok(None) => (Vec::new(), Vec::new()),
-                Err(e) => {
-                    eprintln!("talus-inkling2: dspark draft failed: {e}");
-                    return 1;
+            let td0 = Instant::now();
+            let mut q_draft_rows: Option<Vec<Vec<(i32, f64)>>> = None;
+            let (drafts, k, keep) = if is_sampled {
+                match eng.draft_dspark_sampled(
+                    0, anchor, pos0, max_d, &samp, &mut rng, None, false, &eos_ids,
+                ) {
+                    Ok(Some(batch)) => {
+                        let k = batch.ids.len();
+                        q_draft_rows = Some(batch.q_rows);
+                        (batch.ids, k, k)
+                    }
+                    Ok(None) => (Vec::new(), 0, 0),
+                    Err(e) => {
+                        eprintln!("talus-inkling2: sampled feag3 draft failed: {e}");
+                        return 1;
+                    }
+                }
+            } else {
+                let (ds_ids, confs) = match eng.draft_dspark(0, anchor, pos0) {
+                    Ok(Some(v)) => v,
+                    Ok(None) => (Vec::new(), Vec::new()),
+                    Err(e) => {
+                        eprintln!("talus-inkling2: dspark draft failed: {e}");
+                        return 1;
+                    }
+                };
+                let k = ds_ids.len().min(max_d);
+                let cp_rule = ConfPrefix::from_env("INKLING2");
+                let keep = cp_rule.keep(&confs, k, false);
+                let skip_low_conf = cp_rule.cuts(false)
+                    && keep <= 1
+                    && confs.first().copied().unwrap_or(1.0) < 0.50;
+                if skip_low_conf {
+                    if let Some(ref dr) = eng.dspark {
+                        dr.record_outcome(0, 0, 1);
+                    }
+                    (Vec::new(), k, 0)
+                } else {
+                    (ds_ids.into_iter().take(keep).collect(), k, keep)
                 }
             };
-            let k = ds_ids.len().min(max_d);
-            let keep = ConfPrefix::from_env("INKLING2").keep(&confs, k, false);
-            let drafts: Vec<i32> = ds_ids.into_iter().take(keep).collect();
+            let draft_ms = td0.elapsed().as_secs_f64() * 1000.0;
+            if drafts.is_empty() {
+                let tok = match eng.decode_slots(&[0], &[anchor]) {
+                    Ok(v) => sample_from_logits(&v[0], &samp, &gen, &mut rng),
+                    Err(e) => {
+                        eprintln!("talus-inkling2: decode failed: {e}");
+                        return 1;
+                    }
+                };
+                if eos_ids.contains(&tok) {
+                    break;
+                }
+                gen.push(tok);
+                continue;
+            }
             let mut window = Vec::with_capacity(1 + drafts.len());
             window.push(anchor);
             window.extend_from_slice(&drafts);
+            let tv0 = Instant::now();
             let rows = match eng.verify_window(0, &window) {
                 Ok(r) => r,
                 Err(e) => {
@@ -1467,32 +1757,44 @@ pub fn run(argv: &[String], parse_ids: fn(&str) -> std::result::Result<Vec<i32>,
                     return 1;
                 }
             };
+            let verify_ms = tv0.elapsed().as_secs_f64() * 1000.0;
             spec_off += drafts.len();
-            let mut accepted = 0usize;
-            let mut stopped = false;
-            for (i, lg) in rows.iter().enumerate() {
-                let tok = sample_from_logits(lg, &samp, &gen, &mut rng);
-                if eos_ids.contains(&tok) {
-                    stopped = true;
-                    break;
-                }
-                gen.push(tok);
-                if gen.len() >= cli.max_new {
-                    stopped = true;
-                    break;
-                }
-                if i < drafts.len() && tok == drafts[i] {
-                    accepted += 1;
-                    spec_acc += 1;
-                } else {
-                    break;
-                }
-            }
+            let ts0 = Instant::now();
+            let outcome = verify_spec_rows(
+                &rows,
+                &drafts,
+                q_draft_rows.as_deref(),
+                &samp,
+                &mut gen,
+                &mut rng,
+                None,
+                false,
+                &eos_ids,
+                cli.max_new,
+            );
+            let samp_ms = ts0.elapsed().as_secs_f64() * 1000.0;
+            spec_acc += outcome.accepted;
+            let tc0 = Instant::now();
             if let Some(ref dr) = eng.dspark {
-                dr.record_outcome(0, accepted, drafts.len());
+                dr.record_outcome(0, outcome.accepted, drafts.len());
             }
-            let _ = eng.commit_verify(0, pos0, accepted + 1, window.len());
-            if stopped {
+            let _ = eng.commit_verify(0, pos0, outcome.accepted + 1, window.len());
+            let commit_ms = tc0.elapsed().as_secs_f64() * 1000.0;
+            if prof_spec {
+                eprintln!(
+                    "PROF spec: k={} keep={} m={} acc={}/{} | draft={:.1}ms verify={:.1}ms samp={:.2}ms commit={:.1}ms",
+                    k,
+                    keep,
+                    window.len(),
+                    outcome.accepted,
+                    drafts.len(),
+                    draft_ms,
+                    verify_ms,
+                    samp_ms,
+                    commit_ms
+                );
+            }
+            if outcome.stop_reason.is_some() {
                 break;
             }
         } else {
@@ -1528,4 +1830,213 @@ pub fn run(argv: &[String], parse_ids: fn(&str) -> std::result::Result<Vec<i32>,
         gen.len() as f64 / (dec_ms / 1000.0).max(1e-6)
     );
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use talus_text::json_grammar::{compile, Vocab};
+
+    #[test]
+    fn verify_spec_rows_greedy_accept_reject_and_bonus() {
+        let samp = SampCfg {
+            temp: 0.0,
+            ..SampCfg::default()
+        };
+        let mut rng = Mt19937_64::default();
+        rng.seed(42);
+        // 3 draft rows + 1 bonus row over 4-token vocab
+        let rows = vec![
+            vec![0.0, 5.0, 1.0, 0.0], // argmax 1 (matches draft 0)
+            vec![0.0, 0.0, 6.0, 1.0], // argmax 2 (matches draft 1)
+            vec![4.0, 0.0, 0.0, 1.0], // argmax 0 (mismatches draft 2 = 3)
+            vec![0.0, 0.0, 0.0, 9.0], // bonus (not reached)
+        ];
+        let mut gen = Vec::new();
+        let out = verify_spec_rows(
+            &rows,
+            &[1, 2, 3],
+            None,
+            &samp,
+            &mut gen,
+            &mut rng,
+            None,
+            false,
+            &[99],
+            16,
+        );
+        assert_eq!(out.accepted, 2);
+        assert_eq!(out.emitted, vec![1, 2, 0]);
+        assert_eq!(gen, vec![1, 2, 0]);
+        assert_eq!(out.stop_reason, None);
+
+        // Full accept emits all drafts + bonus token
+        let rows_all = vec![
+            vec![0.0, 5.0, 0.0, 0.0],
+            vec![0.0, 0.0, 5.0, 0.0],
+            vec![0.0, 0.0, 0.0, 5.0],
+        ];
+        let mut gen2 = Vec::new();
+        let out2 = verify_spec_rows(
+            &rows_all,
+            &[1, 2],
+            None,
+            &samp,
+            &mut gen2,
+            &mut rng,
+            None,
+            false,
+            &[99],
+            16,
+        );
+        assert_eq!(out2.accepted, 2);
+        assert_eq!(out2.emitted, vec![1, 2, 3]);
+        assert_eq!(out2.stop_reason, None);
+    }
+
+    #[test]
+    fn verify_spec_rows_sampled_is_lossless_marginal_distribution() {
+        let samp = SampCfg {
+            temp: 1.0,
+            top_p: 1.0,
+            top_k: 0,
+            min_p: 0.0,
+            ..SampCfg::default()
+        };
+        let row0 = vec![0.2f32, 1.4, -0.3, 0.7];
+        let row1 = vec![0.0f32, 0.0, 0.0, 5.0];
+        let rows = vec![row0.clone(), row1];
+
+        // Exact softmax probabilities for row0
+        let max_v = row0.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let exps: Vec<f64> = row0.iter().map(|&v| ((v - max_v) as f64).exp()).collect();
+        let sum_e: f64 = exps.iter().sum();
+        let target_p: Vec<f64> = exps.iter().map(|&e| e / sum_e).collect();
+
+        // 1. Point-mass draft token 0 (non-argmax) must yield exact target distribution p.
+        let mut counts = [0usize; 4];
+        let n_trials = 20_000usize;
+        let mut rng = Mt19937_64::default();
+        rng.seed(12345);
+        for _ in 0..n_trials {
+            let mut gen = Vec::new();
+            let out = verify_spec_rows(
+                &rows,
+                &[0],
+                None,
+                &samp,
+                &mut gen,
+                &mut rng,
+                None,
+                false,
+                &[99],
+                16,
+            );
+            assert!(!out.emitted.is_empty());
+            counts[out.emitted[0] as usize] += 1;
+        }
+        for (tok, &tp) in target_p.iter().enumerate() {
+            let emp = counts[tok] as f64 / n_trials as f64;
+            assert!(
+                (emp - tp).abs() < 0.015,
+                "point-mass tok {tok}: empirical {emp:.4} vs target {tp:.4}"
+            );
+        }
+
+        // 2. Stochastic shortlist proposal q (supported only on {0, 1, 2}, q(3)=0) must STILL
+        //    yield exact target distribution p over all 4 tokens including out-of-shortlist tok 3!
+        let q_shortlist = vec![vec![(0, 0.20), (1, 0.55), (2, 0.25)]];
+        let mut counts_q = [0usize; 4];
+        let mut total_acc = 0usize;
+        for _ in 0..n_trials {
+            let u = rng.uniform_01();
+            let d = if u < 0.20 {
+                0
+            } else if u < 0.75 {
+                1
+            } else {
+                2
+            };
+            let mut gen = Vec::new();
+            let out = verify_spec_rows(
+                &rows,
+                &[d],
+                Some(&q_shortlist),
+                &samp,
+                &mut gen,
+                &mut rng,
+                None,
+                false,
+                &[99],
+                16,
+            );
+            total_acc += out.accepted;
+            counts_q[out.emitted[0] as usize] += 1;
+        }
+        for (tok, &tp) in target_p.iter().enumerate() {
+            let emp = counts_q[tok] as f64 / n_trials as f64;
+            assert!(
+                (emp - tp).abs() < 0.015,
+                "shortlist-q tok {tok}: empirical {emp:.4} vs target {tp:.4}"
+            );
+        }
+        let expected_acc = target_p[0].min(0.20) + target_p[1].min(0.55) + target_p[2].min(0.25);
+        let emp_acc = total_acc as f64 / n_trials as f64;
+        assert!(
+            (emp_acc - expected_acc).abs() < 0.015,
+            "acceptance {emp_acc:.4} vs theoretical sum_min {expected_acc:.4}"
+        );
+    }
+
+    #[test]
+    fn verify_spec_rows_grammar_masks_disallowed_draft_and_advances() {
+        // Tiny JSON vocab: 0="{", 1="}", 2="\"a\"", 3=":", 4="1", 5=EOS, 6="BAD"
+        let toks: [&[u8]; 7] = [b"{", b"}", b"\"a\"", b":", b"1", b"", b"BAD"];
+        let vocab = Arc::new(Vocab::new(
+            toks.len(),
+            |id| {
+                let i = id as usize;
+                (i < toks.len() && i != 5).then(|| toks[i].to_vec())
+            },
+            &[5],
+        ));
+        let g = Arc::new(
+            compile(r#"{"type":"object","properties":{"a":{"type":"integer"}},"required":["a"]}"#)
+                .unwrap(),
+        );
+        let mut matcher = Matcher::new(g, vocab);
+        let samp = SampCfg {
+            temp: 1.0,
+            top_p: 1.0,
+            ..SampCfg::default()
+        };
+        let mut rng = Mt19937_64::default();
+        rng.seed(7);
+
+        // Row 0 favors "{" (0) strongly; Row 1 favors "BAD" (6) + "\"a\"" (2), draft proposes "BAD" (6)
+        // Grammar must accept "{" (0), advance matcher, then reject "BAD" (6) and emit "\"a\"" (2).
+        let rows = vec![
+            vec![10.0, -5.0, -5.0, -5.0, -5.0, -5.0, 20.0], // 6 is disallowed; 0 is only legal start
+            vec![-5.0, -5.0, 10.0, -5.0, -5.0, -5.0, 20.0], // 6 is disallowed; 2 is legal after "{"
+            vec![0.0; 7],
+        ];
+        let mut gen = Vec::new();
+        let out = verify_spec_rows(
+            &rows,
+            &[0, 6],
+            None,
+            &samp,
+            &mut gen,
+            &mut rng,
+            Some(&mut matcher),
+            false,
+            &[5],
+            16,
+        );
+        assert_eq!(out.accepted, 1);
+        assert_eq!(out.emitted, vec![0, 2]);
+        assert_eq!(out.stop_reason, None);
+        // Matcher must have advanced past "{" and "\"a\"", so ":" (3) is now allowed.
+        assert!(mask_has(&matcher.mask(), 3));
+    }
 }

@@ -23,12 +23,22 @@ use talus_core_api::{CoreError, Result};
 use talus_hip::DevBuf;
 use talus_kernels::FfiKernelBackend;
 use talus_kernels_sys::*;
+use talus_spec::sampling::{draw_dist_sparse, make_dist_sparse, Mt19937_64, SampCfg};
+use talus_text::json_grammar::{mask_has, Matcher};
 
 use crate::inkling2::ffi::{check_tki, Tki};
 use crate::inkling2::fv51::Fv51GlobalWeights;
 
 pub const FEAG3_MAGIC: &[u8; 8] = b"FEAG3M01";
 pub const FEAG3_MAX_DRAFT_K: usize = 7;
+
+/// Stochastic draft batch for lossless Leviathan rejection sampling (`temperature > 0`):
+/// each step carries its drawn target token ID and its sparse sorted `(target_tok_id, q_prob)`
+/// proposal distribution over the drafter's 32K shortlist (implicit `0.0` outside the shortlist).
+pub struct SampledDraftBatch {
+    pub ids: Vec<i32>,
+    pub q_rows: Vec<Vec<(i32, f64)>>,
+}
 
 fn invalid(reason: impl Into<String>) -> CoreError {
     CoreError::InvalidArgument {
@@ -309,6 +319,7 @@ pub struct Feag3Runtime {
     pub draft_k: usize,
     slab: DevBuf,
     vocab_ids: usize,
+    vocab_ids_host: Vec<i32>,
     tap_norm: [usize; 4],
     fuse_ch_weight: usize,
     step_bias: usize,
@@ -348,6 +359,7 @@ pub struct Feag3Runtime {
     logits: DevBuf,           // [shortlist_size] f32
 
     draft_graphs: Mutex<HashMap<(usize, usize), SendGraphExec>>,
+    step_graphs: Mutex<HashMap<(usize, usize), SendGraphExec>>,
     fixed_k: Option<usize>,
     ema_acc: Mutex<Vec<f32>>,
     use_graphs: bool,
@@ -356,11 +368,13 @@ pub struct Feag3Runtime {
 
 impl Drop for Feag3Runtime {
     fn drop(&mut self) {
-        if let Ok(mut gs) = self.draft_graphs.lock() {
-            for (_, SendGraphExec(exec)) in gs.drain() {
-                if !exec.is_null() {
-                    unsafe {
-                        let _ = hipGraphExecDestroy(exec);
+        for map in [&self.draft_graphs, &self.step_graphs] {
+            if let Ok(mut gs) = map.lock() {
+                for (_, SendGraphExec(exec)) in gs.drain() {
+                    if !exec.is_null() {
+                        unsafe {
+                            let _ = hipGraphExecDestroy(exec);
+                        }
                     }
                 }
             }
@@ -410,12 +424,18 @@ impl Feag3Runtime {
                 "feag3 slab H2D",
             )?;
         }
-        drop(raw);
-
         let off = |name: &str| -> Result<usize> {
             let e = hdr.require(name)?;
             Ok((e.offset - slab_start) as usize)
         };
+
+        let vocab_ids_off = off("vocab_ids")?;
+        let vocab_ids_bytes = &raw[vocab_ids_off..vocab_ids_off + meta.shortlist_size * 4];
+        let vocab_ids_host: Vec<i32> = vocab_ids_bytes
+            .chunks_exact(4)
+            .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        drop(raw);
 
         let mut layers = Vec::with_capacity(3);
         for l in 0..3 {
@@ -504,7 +524,8 @@ impl Feag3Runtime {
             meta: meta.clone(),
             draft_k,
             slab,
-            vocab_ids: off("vocab_ids")?,
+            vocab_ids: vocab_ids_off,
+            vocab_ids_host,
             tap_norm: [
                 off("tap_norm.0")?,
                 off("tap_norm.1")?,
@@ -544,6 +565,7 @@ impl Feag3Runtime {
             draft_v_buf,
             logits: mk(meta.shortlist_size * 4)?,
             draft_graphs: Mutex::new(HashMap::new()),
+            step_graphs: Mutex::new(HashMap::new()),
             fixed_k,
             ema_acc: Mutex::new(vec![0.85f32; n_slots]),
             use_graphs,
@@ -561,17 +583,19 @@ impl Feag3Runtime {
                 ema.swap(a, b);
             }
         }
-        if let Ok(mut gs) = self.draft_graphs.lock() {
-            let to_drop: Vec<(usize, usize)> = gs
-                .keys()
-                .copied()
-                .filter(|&(s, _)| s == a || s == b)
-                .collect();
-            for k in to_drop {
-                if let Some(SendGraphExec(exec)) = gs.remove(&k) {
-                    if !exec.is_null() {
-                        unsafe {
-                            let _ = hipGraphExecDestroy(exec);
+        for map in [&self.draft_graphs, &self.step_graphs] {
+            if let Ok(mut gs) = map.lock() {
+                let to_drop: Vec<(usize, usize)> = gs
+                    .keys()
+                    .copied()
+                    .filter(|&(s, _)| s == a || s == b)
+                    .collect();
+                for k in to_drop {
+                    if let Some(SendGraphExec(exec)) = gs.remove(&k) {
+                        if !exec.is_null() {
+                            unsafe {
+                                let _ = hipGraphExecDestroy(exec);
+                            }
                         }
                     }
                 }
@@ -755,21 +779,21 @@ impl Feag3Runtime {
         Ok(())
     }
 
-    /// Draft `draft_k` autoregressive tokens from `anchor_tok` at position `apos` inside ONE
-    /// captured HIP graph (zero inter-step host syncs).
+    /// Emit one autoregressive FEAG3M01 step `s` into `stream`.
+    /// When `with_top1` is true, appends `tki_feag_shortlist_top1` (greedy chain); otherwise
+    /// appends `tki_softcap` so `self.logits` is ready for stochastic sampling on host.
     #[allow(clippy::too_many_arguments)]
-    pub fn draft_chain(
+    fn emit_draft_step(
         &self,
         slot: usize,
-        anchor_tok: i32,
-        apos: usize,
+        s: usize,
         fv: &Fv51GlobalWeights,
         token_embd_norm: &DevBuf,
         tki: &Tki,
         backend: &FfiKernelBackend,
         stream: hipStream_t,
-    ) -> Result<(Vec<i32>, Vec<f32>)> {
-        let k_steps = self.choose_k(slot);
+        with_top1: bool,
+    ) -> Result<()> {
         let d = self.meta.hidden;
         let q_dim = self.meta.n_head * self.meta.head_dim;
         let kv_dim = self.meta.n_kv * self.meta.head_dim;
@@ -777,42 +801,6 @@ impl Feag3Runtime {
         let st = &self.slots[slot];
         let tk = backend.lib();
         let ctx = backend.raw_ctx();
-
-        // 0. Upload anchor_tok, apos, and step positions [apos..apos+K) outside graph.
-        let apos_i32 = apos as i32;
-        let step_pos_host: Vec<i32> = (0..k_steps).map(|s| (apos + s) as i32).collect();
-        unsafe {
-            hip_ok(
-                hipMemcpyAsync(
-                    self.tok_buf.as_mut_ptr(),
-                    &anchor_tok as *const i32 as *const c_void,
-                    4,
-                    hipMemcpyHostToDevice,
-                    stream,
-                ),
-                "feag anchor H2D",
-            )?;
-            hip_ok(
-                hipMemcpyAsync(
-                    self.apos_dev.as_mut_ptr(),
-                    &apos_i32 as *const i32 as *const c_void,
-                    4,
-                    hipMemcpyHostToDevice,
-                    stream,
-                ),
-                "feag apos H2D",
-            )?;
-            hip_ok(
-                hipMemcpyAsync(
-                    self.step_pos_dev.as_mut_ptr(),
-                    step_pos_host.as_ptr() as *const c_void,
-                    k_steps * 4,
-                    hipMemcpyHostToDevice,
-                    stream,
-                ),
-                "feag step_pos H2D",
-            )?;
-        }
 
         let rms_copy = |src: *const f32, dst: *mut f32, w: *const f32| -> Result<()> {
             unsafe {
@@ -873,350 +861,417 @@ impl Feag3Runtime {
             }
         };
 
+        unsafe {
+            let tok_in_ptr = (self.tok_buf.as_ptr() as *const i32).add(s);
+            let pos_ptr = (self.step_pos_dev.as_ptr() as *const i32).add(s);
+            // 1. Target FV51 embed + token_embd_norm
+            check_tki(
+                (tki.tki_fv51_embed)(
+                    fv.ptr(fv.embed_tier_of_tok) as *const u8,
+                    fv.ptr(fv.embed_row_of_tok) as *const u32,
+                    fv.ptr(fv.embed_q4_q) as *const u8,
+                    fv.ptr(fv.embed_q4_sc),
+                    fv.ptr(fv.embed_q3_q) as *const u8,
+                    fv.ptr(fv.embed_q3_sc),
+                    fv.ptr(fv.embed_tail_p) as *const u8,
+                    fv.ptr(fv.embed_tail_al),
+                    fv.ptr(fv.embed_t0_w) as *const f32,
+                    fv.ptr(fv.embed_sg) as *const f32,
+                    fv.ptr(fv.embed_q9) as *const f32,
+                    fv.vocab_lut_i8.as_ptr() as *const i8,
+                    tok_in_ptr,
+                    self.emb.as_mut_ptr() as *mut f32,
+                    1,
+                    self.meta.vocab_size as c_int,
+                    fv.embed_tail_r as c_int,
+                    stream as *mut c_void,
+                ),
+                "feag embed",
+            )?;
+            rms_copy(
+                self.emb.as_ptr() as *const f32,
+                self.emb.as_mut_ptr() as *mut f32,
+                token_embd_norm.as_ptr() as *const f32,
+            )?;
+            // 2. Step input fusion (s==0: in_feat_last * gate_tgt; s>0: rms(h, rec_norm) * gate_rec)
+            if s == 0 {
+                check_tki(
+                    (tki.tki_feag_step_input)(
+                        self.emb.as_ptr() as *const f32,
+                        st.in_feat_last.as_ptr() as *const f32,
+                        std::ptr::null(),
+                        self.ptr(self.gate_tgt) as *const f32,
+                        self.ptr(self.step_bias) as *const f32,
+                        self.h.as_mut_ptr() as *mut f32,
+                        d as c_int,
+                        self.meta.rms_eps,
+                        stream as *mut c_void,
+                    ),
+                    "feag step_input s0",
+                )?;
+            } else {
+                check_tki(
+                    (tki.tki_feag_step_input)(
+                        self.emb.as_ptr() as *const f32,
+                        self.h.as_ptr() as *const f32,
+                        self.ptr(self.rec_norm) as *const f32,
+                        self.ptr(self.gate_rec) as *const f32,
+                        self.ptr(self.step_bias) as *const f32,
+                        self.h.as_mut_ptr() as *mut f32,
+                        d as c_int,
+                        self.meta.rms_eps,
+                        stream as *mut c_void,
+                    ),
+                    "feag step_input s+",
+                )?;
+            }
+
+            // 3. 3 NF4 pre-norm transformer layers
+            for l in 0..3 {
+                let lw = &self.layers[l];
+                let win = self.meta.layer_windows.get(l).copied().unwrap_or(1024);
+                rms_copy(
+                    self.h.as_ptr() as *const f32,
+                    self.hn.as_mut_ptr() as *mut f32,
+                    self.ptr(lw.in_norm) as *const f32,
+                )?;
+                check_tki(
+                    (tki.tki_f32_to_f16)(
+                        self.hn.as_ptr() as *const f32,
+                        self.x_f16.as_mut_ptr(),
+                        d as c_int,
+                        stream as *mut c_void,
+                    ),
+                    "feag attn f16",
+                )?;
+                nf4_1(
+                    lw.q_pay,
+                    lw.q_sc,
+                    self.x_f16.as_ptr(),
+                    self.q.as_mut_ptr() as *mut f32,
+                    d,
+                    q_dim,
+                )?;
+                nf4_1(
+                    lw.k_pay,
+                    lw.k_sc,
+                    self.x_f16.as_ptr(),
+                    self.k.as_mut_ptr() as *mut f32,
+                    d,
+                    kv_dim,
+                )?;
+                nf4_1(
+                    lw.v_pay,
+                    lw.v_sc,
+                    self.x_f16.as_ptr(),
+                    self.v.as_mut_ptr() as *mut f32,
+                    d,
+                    kv_dim,
+                )?;
+                check_tki(
+                    (tki.tki_dspark_rmsnorm_rope)(
+                        self.q.as_mut_ptr() as *mut f32,
+                        self.ptr(lw.q_norm) as *const f32,
+                        pos_ptr,
+                        self.meta.rope_theta,
+                        self.meta.rms_eps,
+                        1,
+                        self.meta.n_head as c_int,
+                        self.meta.head_dim as c_int,
+                        stream as *mut c_void,
+                    ),
+                    "feag q rope",
+                )?;
+                check_tki(
+                    (tki.tki_dspark_rmsnorm_rope)(
+                        self.k.as_mut_ptr() as *mut f32,
+                        self.ptr(lw.k_norm) as *const f32,
+                        pos_ptr,
+                        self.meta.rope_theta,
+                        self.meta.rms_eps,
+                        1,
+                        self.meta.n_kv as c_int,
+                        self.meta.head_dim as c_int,
+                        stream as *mut c_void,
+                    ),
+                    "feag k rope",
+                )?;
+                // Append draft (k, v) at slot s
+                hip_ok(
+                    hipMemcpyAsync(
+                        (self.draft_k_buf[l].as_mut_ptr() as *mut f32).add(s * kv_dim)
+                            as *mut c_void,
+                        self.k.as_ptr(),
+                        kv_dim * 4,
+                        hipMemcpyDeviceToDevice,
+                        stream,
+                    ),
+                    "feag append draft_k",
+                )?;
+                hip_ok(
+                    hipMemcpyAsync(
+                        (self.draft_v_buf[l].as_mut_ptr() as *mut f32).add(s * kv_dim)
+                            as *mut c_void,
+                        self.v.as_ptr(),
+                        kv_dim * 4,
+                        hipMemcpyDeviceToDevice,
+                        stream,
+                    ),
+                    "feag append draft_v",
+                )?;
+                check_tki(
+                    (tki.tki_feag_attn_step)(
+                        self.q.as_ptr() as *const f32,
+                        st.ctx_k[l].as_ptr(),
+                        st.ctx_v[l].as_ptr(),
+                        self.draft_k_buf[l].as_ptr() as *const f32,
+                        self.draft_v_buf[l].as_ptr() as *const f32,
+                        self.apos_dev.as_ptr() as *const i32,
+                        (s + 1) as c_int,
+                        win as c_int,
+                        self.meta.n_head as c_int,
+                        self.meta.n_kv as c_int,
+                        self.meta.head_dim as c_int,
+                        self.attn_out.as_mut_ptr() as *mut f32,
+                        stream as *mut c_void,
+                    ),
+                    "feag attn_step",
+                )?;
+                check_tki(
+                    (tki.tki_f32_to_f16)(
+                        self.attn_out.as_ptr() as *const f32,
+                        self.x_f16.as_mut_ptr(),
+                        q_dim as c_int,
+                        stream as *mut c_void,
+                    ),
+                    "feag o f16",
+                )?;
+                nf4_1(
+                    lw.o_pay,
+                    lw.o_sc,
+                    self.x_f16.as_ptr(),
+                    self.proj.as_mut_ptr() as *mut f32,
+                    q_dim,
+                    d,
+                )?;
+                check_tki(
+                    (tki.tki_add)(
+                        self.h.as_ptr() as *const f32,
+                        self.proj.as_ptr() as *const f32,
+                        self.h.as_mut_ptr() as *mut f32,
+                        d as c_int,
+                        stream as *mut c_void,
+                    ),
+                    "feag attn add",
+                )?;
+
+                // SwiGLU MLP
+                rms_copy(
+                    self.h.as_ptr() as *const f32,
+                    self.hn.as_mut_ptr() as *mut f32,
+                    self.ptr(lw.post_norm) as *const f32,
+                )?;
+                check_tki(
+                    (tki.tki_f32_to_f16)(
+                        self.hn.as_ptr() as *const f32,
+                        self.x_f16.as_mut_ptr(),
+                        d as c_int,
+                        stream as *mut c_void,
+                    ),
+                    "feag mlp f16",
+                )?;
+                nf4_1(
+                    lw.gate_pay,
+                    lw.gate_sc,
+                    self.x_f16.as_ptr(),
+                    self.gate.as_mut_ptr() as *mut f32,
+                    d,
+                    inter,
+                )?;
+                nf4_1(
+                    lw.up_pay,
+                    lw.up_sc,
+                    self.x_f16.as_ptr(),
+                    self.up.as_mut_ptr() as *mut f32,
+                    d,
+                    inter,
+                )?;
+                check_tki(
+                    (tki.tki_dspark_swiglu)(
+                        self.gate.as_ptr() as *const f32,
+                        self.up.as_ptr() as *const f32,
+                        self.act.as_mut_ptr() as *mut f32,
+                        inter as c_int,
+                        stream as *mut c_void,
+                    ),
+                    "feag swiglu",
+                )?;
+                check_tki(
+                    (tki.tki_f32_to_f16)(
+                        self.act.as_ptr() as *const f32,
+                        self.x_f16.as_mut_ptr(),
+                        inter as c_int,
+                        stream as *mut c_void,
+                    ),
+                    "feag dn f16",
+                )?;
+                nf4_1(
+                    lw.down_pay,
+                    lw.down_sc,
+                    self.x_f16.as_ptr(),
+                    self.proj.as_mut_ptr() as *mut f32,
+                    inter,
+                    d,
+                )?;
+                check_tki(
+                    (tki.tki_add)(
+                        self.h.as_ptr() as *const f32,
+                        self.proj.as_ptr() as *const f32,
+                        self.h.as_mut_ptr() as *mut f32,
+                        d as c_int,
+                        stream as *mut c_void,
+                    ),
+                    "feag mlp add",
+                )?;
+            }
+
+            // 4. Final norm + 32,826 shortlist LM head (head.t1 + head.t0)
+            rms_copy(
+                self.h.as_ptr() as *const f32,
+                self.hn.as_mut_ptr() as *mut f32,
+                self.ptr(self.out_norm) as *const f32,
+            )?;
+            check_tki(
+                (tki.tki_fv51_r51_2304)(
+                    self.hn.as_ptr() as *const f32,
+                    fv.ptr(fv.head_sg) as *const f32,
+                    fv.ptr(fv.head_q9) as *const f32,
+                    self.x_f16.as_mut_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    1,
+                    stream as *mut c_void,
+                ),
+                "feag head r51",
+            )?;
+            check_tki(
+                (tki.tki_fv51_nf4_g128)(
+                    fv.ptr(fv.head_t1_pay),
+                    fv.ptr(fv.head_t1_sc),
+                    self.x_f16.as_ptr(),
+                    self.logits.as_mut_ptr() as *mut f32,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    0,
+                    1,
+                    d as c_int,
+                    fv.head_n4 as c_int,
+                    self.meta.shortlist_size as c_int,
+                    stream as *mut c_void,
+                ),
+                "feag head t1",
+            )?;
+            check_tki(
+                (tki.tki_fv51_lmhead_t0)(
+                    fv.ptr(fv.head_t0_w),
+                    self.hn.as_ptr() as *const f32,
+                    std::ptr::null(),
+                    fv.head_n4 as c_int,
+                    self.logits.as_mut_ptr() as *mut f32,
+                    1,
+                    fv.head_n0 as c_int,
+                    self.meta.shortlist_size as c_int,
+                    self.meta.shortlist_size as c_int,
+                    stream as *mut c_void,
+                ),
+                "feag head t0",
+            )?;
+            if with_top1 {
+                let tok_out_ptr = (self.tok_buf.as_mut_ptr() as *mut i32).add(s + 1);
+                let conf_out_ptr = (self.conf_buf.as_mut_ptr() as *mut f32).add(s);
+                check_tki(
+                    (tki.tki_feag_shortlist_top1)(
+                        self.logits.as_ptr() as *const f32,
+                        self.ptr(self.vocab_ids) as *const i32,
+                        self.meta.shortlist_size as c_int,
+                        self.meta.softcap,
+                        tok_out_ptr,
+                        conf_out_ptr,
+                        stream as *mut c_void,
+                    ),
+                    "feag shortlist_top1",
+                )?;
+            } else if self.meta.softcap > 0.0 {
+                check_tki(
+                    (tki.tki_softcap)(
+                        self.logits.as_mut_ptr() as *mut f32,
+                        self.meta.shortlist_size as c_int,
+                        self.meta.softcap,
+                        stream as *mut c_void,
+                    ),
+                    "feag logits softcap",
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Draft `draft_k` autoregressive tokens from `anchor_tok` at position `apos` inside ONE
+    /// captured HIP graph (zero inter-step host syncs).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draft_chain(
+        &self,
+        slot: usize,
+        anchor_tok: i32,
+        apos: usize,
+        fv: &Fv51GlobalWeights,
+        token_embd_norm: &DevBuf,
+        tki: &Tki,
+        backend: &FfiKernelBackend,
+        stream: hipStream_t,
+    ) -> Result<(Vec<i32>, Vec<f32>)> {
+        let k_steps = self.choose_k(slot);
+
+        // 0. Upload anchor_tok, apos, and step positions [apos..apos+K) outside graph.
+        let apos_i32 = apos as i32;
+        let step_pos_host: Vec<i32> = (0..k_steps).map(|s| (apos + s) as i32).collect();
+        unsafe {
+            hip_ok(
+                hipMemcpyAsync(
+                    self.tok_buf.as_mut_ptr(),
+                    &anchor_tok as *const i32 as *const c_void,
+                    4,
+                    hipMemcpyHostToDevice,
+                    stream,
+                ),
+                "feag anchor H2D",
+            )?;
+            hip_ok(
+                hipMemcpyAsync(
+                    self.apos_dev.as_mut_ptr(),
+                    &apos_i32 as *const i32 as *const c_void,
+                    4,
+                    hipMemcpyHostToDevice,
+                    stream,
+                ),
+                "feag apos H2D",
+            )?;
+            hip_ok(
+                hipMemcpyAsync(
+                    self.step_pos_dev.as_mut_ptr(),
+                    step_pos_host.as_ptr() as *const c_void,
+                    k_steps * 4,
+                    hipMemcpyHostToDevice,
+                    stream,
+                ),
+                "feag step_pos H2D",
+            )?;
+        }
+
         let emit_chain = || -> Result<()> {
             for s in 0..k_steps {
-                unsafe {
-                    let tok_in_ptr = (self.tok_buf.as_ptr() as *const i32).add(s);
-                    let pos_ptr = (self.step_pos_dev.as_ptr() as *const i32).add(s);
-                    // 1. Target FV51 embed + token_embd_norm
-                    check_tki(
-                        (tki.tki_fv51_embed)(
-                            fv.ptr(fv.embed_tier_of_tok) as *const u8,
-                            fv.ptr(fv.embed_row_of_tok) as *const u32,
-                            fv.ptr(fv.embed_q4_q) as *const u8,
-                            fv.ptr(fv.embed_q4_sc),
-                            fv.ptr(fv.embed_q3_q) as *const u8,
-                            fv.ptr(fv.embed_q3_sc),
-                            fv.ptr(fv.embed_tail_p) as *const u8,
-                            fv.ptr(fv.embed_tail_al),
-                            fv.ptr(fv.embed_t0_w) as *const f32,
-                            fv.ptr(fv.embed_sg) as *const f32,
-                            fv.ptr(fv.embed_q9) as *const f32,
-                            fv.vocab_lut_i8.as_ptr() as *const i8,
-                            tok_in_ptr,
-                            self.emb.as_mut_ptr() as *mut f32,
-                            1,
-                            self.meta.vocab_size as c_int,
-                            fv.embed_tail_r as c_int,
-                            stream as *mut c_void,
-                        ),
-                        "feag embed",
-                    )?;
-                    rms_copy(
-                        self.emb.as_ptr() as *const f32,
-                        self.emb.as_mut_ptr() as *mut f32,
-                        token_embd_norm.as_ptr() as *const f32,
-                    )?;
-                    // 2. Step input fusion (s==0: in_feat_last * gate_tgt; s>0: rms(h, rec_norm) * gate_rec)
-                    if s == 0 {
-                        check_tki(
-                            (tki.tki_feag_step_input)(
-                                self.emb.as_ptr() as *const f32,
-                                st.in_feat_last.as_ptr() as *const f32,
-                                std::ptr::null(),
-                                self.ptr(self.gate_tgt) as *const f32,
-                                self.ptr(self.step_bias) as *const f32,
-                                self.h.as_mut_ptr() as *mut f32,
-                                d as c_int,
-                                self.meta.rms_eps,
-                                stream as *mut c_void,
-                            ),
-                            "feag step_input s0",
-                        )?;
-                    } else {
-                        check_tki(
-                            (tki.tki_feag_step_input)(
-                                self.emb.as_ptr() as *const f32,
-                                self.h.as_ptr() as *const f32,
-                                self.ptr(self.rec_norm) as *const f32,
-                                self.ptr(self.gate_rec) as *const f32,
-                                self.ptr(self.step_bias) as *const f32,
-                                self.h.as_mut_ptr() as *mut f32,
-                                d as c_int,
-                                self.meta.rms_eps,
-                                stream as *mut c_void,
-                            ),
-                            "feag step_input s+",
-                        )?;
-                    }
-
-                    // 3. 3 NF4 pre-norm transformer layers
-                    for l in 0..3 {
-                        let lw = &self.layers[l];
-                        let win = self.meta.layer_windows.get(l).copied().unwrap_or(1024);
-                        rms_copy(
-                            self.h.as_ptr() as *const f32,
-                            self.hn.as_mut_ptr() as *mut f32,
-                            self.ptr(lw.in_norm) as *const f32,
-                        )?;
-                        check_tki(
-                            (tki.tki_f32_to_f16)(
-                                self.hn.as_ptr() as *const f32,
-                                self.x_f16.as_mut_ptr(),
-                                d as c_int,
-                                stream as *mut c_void,
-                            ),
-                            "feag attn f16",
-                        )?;
-                        nf4_1(
-                            lw.q_pay,
-                            lw.q_sc,
-                            self.x_f16.as_ptr(),
-                            self.q.as_mut_ptr() as *mut f32,
-                            d,
-                            q_dim,
-                        )?;
-                        nf4_1(
-                            lw.k_pay,
-                            lw.k_sc,
-                            self.x_f16.as_ptr(),
-                            self.k.as_mut_ptr() as *mut f32,
-                            d,
-                            kv_dim,
-                        )?;
-                        nf4_1(
-                            lw.v_pay,
-                            lw.v_sc,
-                            self.x_f16.as_ptr(),
-                            self.v.as_mut_ptr() as *mut f32,
-                            d,
-                            kv_dim,
-                        )?;
-                        check_tki(
-                            (tki.tki_dspark_rmsnorm_rope)(
-                                self.q.as_mut_ptr() as *mut f32,
-                                self.ptr(lw.q_norm) as *const f32,
-                                pos_ptr,
-                                self.meta.rope_theta,
-                                self.meta.rms_eps,
-                                1,
-                                self.meta.n_head as c_int,
-                                self.meta.head_dim as c_int,
-                                stream as *mut c_void,
-                            ),
-                            "feag q rope",
-                        )?;
-                        check_tki(
-                            (tki.tki_dspark_rmsnorm_rope)(
-                                self.k.as_mut_ptr() as *mut f32,
-                                self.ptr(lw.k_norm) as *const f32,
-                                pos_ptr,
-                                self.meta.rope_theta,
-                                self.meta.rms_eps,
-                                1,
-                                self.meta.n_kv as c_int,
-                                self.meta.head_dim as c_int,
-                                stream as *mut c_void,
-                            ),
-                            "feag k rope",
-                        )?;
-                        // Append draft (k, v) at slot s
-                        hip_ok(
-                            hipMemcpyAsync(
-                                (self.draft_k_buf[l].as_mut_ptr() as *mut f32).add(s * kv_dim)
-                                    as *mut c_void,
-                                self.k.as_ptr(),
-                                kv_dim * 4,
-                                hipMemcpyDeviceToDevice,
-                                stream,
-                            ),
-                            "feag append draft_k",
-                        )?;
-                        hip_ok(
-                            hipMemcpyAsync(
-                                (self.draft_v_buf[l].as_mut_ptr() as *mut f32).add(s * kv_dim)
-                                    as *mut c_void,
-                                self.v.as_ptr(),
-                                kv_dim * 4,
-                                hipMemcpyDeviceToDevice,
-                                stream,
-                            ),
-                            "feag append draft_v",
-                        )?;
-                        check_tki(
-                            (tki.tki_feag_attn_step)(
-                                self.q.as_ptr() as *const f32,
-                                st.ctx_k[l].as_ptr(),
-                                st.ctx_v[l].as_ptr(),
-                                self.draft_k_buf[l].as_ptr() as *const f32,
-                                self.draft_v_buf[l].as_ptr() as *const f32,
-                                self.apos_dev.as_ptr() as *const i32,
-                                (s + 1) as c_int,
-                                win as c_int,
-                                self.meta.n_head as c_int,
-                                self.meta.n_kv as c_int,
-                                self.meta.head_dim as c_int,
-                                self.attn_out.as_mut_ptr() as *mut f32,
-                                stream as *mut c_void,
-                            ),
-                            "feag attn_step",
-                        )?;
-                        check_tki(
-                            (tki.tki_f32_to_f16)(
-                                self.attn_out.as_ptr() as *const f32,
-                                self.x_f16.as_mut_ptr(),
-                                q_dim as c_int,
-                                stream as *mut c_void,
-                            ),
-                            "feag o f16",
-                        )?;
-                        nf4_1(
-                            lw.o_pay,
-                            lw.o_sc,
-                            self.x_f16.as_ptr(),
-                            self.proj.as_mut_ptr() as *mut f32,
-                            q_dim,
-                            d,
-                        )?;
-                        check_tki(
-                            (tki.tki_add)(
-                                self.h.as_ptr() as *const f32,
-                                self.proj.as_ptr() as *const f32,
-                                self.h.as_mut_ptr() as *mut f32,
-                                d as c_int,
-                                stream as *mut c_void,
-                            ),
-                            "feag attn add",
-                        )?;
-
-                        // SwiGLU MLP
-                        rms_copy(
-                            self.h.as_ptr() as *const f32,
-                            self.hn.as_mut_ptr() as *mut f32,
-                            self.ptr(lw.post_norm) as *const f32,
-                        )?;
-                        check_tki(
-                            (tki.tki_f32_to_f16)(
-                                self.hn.as_ptr() as *const f32,
-                                self.x_f16.as_mut_ptr(),
-                                d as c_int,
-                                stream as *mut c_void,
-                            ),
-                            "feag mlp f16",
-                        )?;
-                        nf4_1(
-                            lw.gate_pay,
-                            lw.gate_sc,
-                            self.x_f16.as_ptr(),
-                            self.gate.as_mut_ptr() as *mut f32,
-                            d,
-                            inter,
-                        )?;
-                        nf4_1(
-                            lw.up_pay,
-                            lw.up_sc,
-                            self.x_f16.as_ptr(),
-                            self.up.as_mut_ptr() as *mut f32,
-                            d,
-                            inter,
-                        )?;
-                        check_tki(
-                            (tki.tki_dspark_swiglu)(
-                                self.gate.as_ptr() as *const f32,
-                                self.up.as_ptr() as *const f32,
-                                self.act.as_mut_ptr() as *mut f32,
-                                inter as c_int,
-                                stream as *mut c_void,
-                            ),
-                            "feag swiglu",
-                        )?;
-                        check_tki(
-                            (tki.tki_f32_to_f16)(
-                                self.act.as_ptr() as *const f32,
-                                self.x_f16.as_mut_ptr(),
-                                inter as c_int,
-                                stream as *mut c_void,
-                            ),
-                            "feag dn f16",
-                        )?;
-                        nf4_1(
-                            lw.down_pay,
-                            lw.down_sc,
-                            self.x_f16.as_ptr(),
-                            self.proj.as_mut_ptr() as *mut f32,
-                            inter,
-                            d,
-                        )?;
-                        check_tki(
-                            (tki.tki_add)(
-                                self.h.as_ptr() as *const f32,
-                                self.proj.as_ptr() as *const f32,
-                                self.h.as_mut_ptr() as *mut f32,
-                                d as c_int,
-                                stream as *mut c_void,
-                            ),
-                            "feag mlp add",
-                        )?;
-                    }
-
-                    // 4. Final norm + 32,826 shortlist LM head (head.t1 + head.t0) + argmax/conf!
-                    // Keep self.h intact (pre-norm) for next step's rec_norm; normalize into self.hn.
-                    rms_copy(
-                        self.h.as_ptr() as *const f32,
-                        self.hn.as_mut_ptr() as *mut f32,
-                        self.ptr(self.out_norm) as *const f32,
-                    )?;
-                    check_tki(
-                        (tki.tki_fv51_r51_2304)(
-                            self.hn.as_ptr() as *const f32,
-                            fv.ptr(fv.head_sg) as *const f32,
-                            fv.ptr(fv.head_q9) as *const f32,
-                            self.x_f16.as_mut_ptr(),
-                            std::ptr::null(),
-                            std::ptr::null_mut(),
-                            1,
-                            stream as *mut c_void,
-                        ),
-                        "feag head r51",
-                    )?;
-                    check_tki(
-                        (tki.tki_fv51_nf4_g128)(
-                            fv.ptr(fv.head_t1_pay),
-                            fv.ptr(fv.head_t1_sc),
-                            self.x_f16.as_ptr(),
-                            self.logits.as_mut_ptr() as *mut f32,
-                            std::ptr::null(),
-                            std::ptr::null(),
-                            std::ptr::null(),
-                            0,
-                            1,
-                            d as c_int,
-                            fv.head_n4 as c_int,
-                            self.meta.shortlist_size as c_int,
-                            stream as *mut c_void,
-                        ),
-                        "feag head t1",
-                    )?;
-                    check_tki(
-                        (tki.tki_fv51_lmhead_t0)(
-                            fv.ptr(fv.head_t0_w),
-                            self.hn.as_ptr() as *const f32,
-                            std::ptr::null(),
-                            fv.head_n4 as c_int,
-                            self.logits.as_mut_ptr() as *mut f32,
-                            1,
-                            fv.head_n0 as c_int,
-                            self.meta.shortlist_size as c_int,
-                            self.meta.shortlist_size as c_int,
-                            stream as *mut c_void,
-                        ),
-                        "feag head t0",
-                    )?;
-                    let tok_out_ptr = (self.tok_buf.as_mut_ptr() as *mut i32).add(s + 1);
-                    let conf_out_ptr = (self.conf_buf.as_mut_ptr() as *mut f32).add(s);
-                    check_tki(
-                        (tki.tki_feag_shortlist_top1)(
-                            self.logits.as_ptr() as *const f32,
-                            self.ptr(self.vocab_ids) as *const i32,
-                            self.meta.shortlist_size as c_int,
-                            self.meta.softcap,
-                            tok_out_ptr,
-                            conf_out_ptr,
-                            stream as *mut c_void,
-                        ),
-                        "feag shortlist_top1",
-                    )?;
-                }
+                self.emit_draft_step(slot, s, fv, token_embd_norm, tki, backend, stream, true)?;
             }
             Ok(())
         };
@@ -1298,6 +1353,234 @@ impl Feag3Runtime {
             hip_ok(hipStreamSynchronize(stream), "feag sync")?;
         }
         Ok((toks, confs))
+    }
+
+    /// Draft up to `max_k` stochastic autoregressive tokens (`d ~ q_s`) using per-step captured
+    /// HIP graphs and exact sparse proposal distributions `q_s` for lossless Leviathan rejection
+    /// sampling (`min(1, p(d) / q(d))`, residual `max(0, p - q)`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draft_chain_sampled(
+        &self,
+        slot: usize,
+        anchor_tok: i32,
+        apos: usize,
+        max_k: usize,
+        samp: &SampCfg,
+        rng: &mut Mt19937_64,
+        matcher: Option<&Matcher>,
+        ignore_eos: bool,
+        eos_ids: &[i32],
+        fv: &Fv51GlobalWeights,
+        token_embd_norm: &DevBuf,
+        tki: &Tki,
+        backend: &FfiKernelBackend,
+        stream: hipStream_t,
+    ) -> Result<SampledDraftBatch> {
+        let k_steps = self.choose_k(slot).min(max_k).min(FEAG3_MAX_DRAFT_K);
+        if k_steps == 0 {
+            return Ok(SampledDraftBatch {
+                ids: Vec::new(),
+                q_rows: Vec::new(),
+            });
+        }
+
+        let apos_i32 = apos as i32;
+        let step_pos_host: Vec<i32> = (0..k_steps).map(|s| (apos + s) as i32).collect();
+        unsafe {
+            hip_ok(
+                hipMemcpyAsync(
+                    self.tok_buf.as_mut_ptr(),
+                    &anchor_tok as *const i32 as *const c_void,
+                    4,
+                    hipMemcpyHostToDevice,
+                    stream,
+                ),
+                "feag sampled anchor H2D",
+            )?;
+            hip_ok(
+                hipMemcpyAsync(
+                    self.apos_dev.as_mut_ptr(),
+                    &apos_i32 as *const i32 as *const c_void,
+                    4,
+                    hipMemcpyHostToDevice,
+                    stream,
+                ),
+                "feag sampled apos H2D",
+            )?;
+            hip_ok(
+                hipMemcpyAsync(
+                    self.step_pos_dev.as_mut_ptr(),
+                    step_pos_host.as_ptr() as *const c_void,
+                    k_steps * 4,
+                    hipMemcpyHostToDevice,
+                    stream,
+                ),
+                "feag sampled step_pos H2D",
+            )?;
+        }
+
+        let n_short = self.meta.shortlist_size;
+        let mut logits_host = vec![0.0f32; n_short];
+        let mut idx_sub = Vec::with_capacity(256);
+        let mut p_sub = Vec::with_capacity(256);
+        let mut ids = Vec::with_capacity(k_steps);
+        let mut q_rows = Vec::with_capacity(k_steps);
+        let mut cum_conf = 1.0f64;
+
+        for s in 0..k_steps {
+            // Replay or capture ONE per-step HIP graph for (slot, s)
+            let mut ran_graph = false;
+            if self.use_graphs {
+                if let Ok(mut gs) = self.step_graphs.lock() {
+                    if let Some(SendGraphExec(exec)) = gs.get(&(slot, s)) {
+                        unsafe {
+                            hip_ok(hipGraphLaunch(*exec, stream), "feag step graph launch")?;
+                        }
+                        ran_graph = true;
+                    } else {
+                        let mut graph: hipGraph_t = std::ptr::null_mut();
+                        let mut exec: hipGraphExec_t = std::ptr::null_mut();
+                        unsafe {
+                            if hipStreamBeginCapture(
+                                stream,
+                                hipStreamCaptureMode::hipStreamCaptureModeThreadLocal,
+                            )
+                            .is_success()
+                            {
+                                let cap_res = self.emit_draft_step(
+                                    slot,
+                                    s,
+                                    fv,
+                                    token_embd_norm,
+                                    tki,
+                                    backend,
+                                    stream,
+                                    false,
+                                );
+                                let end_rc = hipStreamEndCapture(stream, &mut graph);
+                                if cap_res.is_ok() && end_rc.is_success() && !graph.is_null() {
+                                    let inst_rc = hipGraphInstantiate(
+                                        &mut exec,
+                                        graph,
+                                        std::ptr::null_mut(),
+                                        std::ptr::null_mut(),
+                                        0,
+                                    );
+                                    let _ = hipGraphDestroy(graph);
+                                    if inst_rc.is_success() && !exec.is_null() {
+                                        gs.insert((slot, s), SendGraphExec(exec));
+                                        hip_ok(
+                                            hipGraphLaunch(exec, stream),
+                                            "feag step graph launch (first)",
+                                        )?;
+                                        ran_graph = true;
+                                    }
+                                } else if !graph.is_null() {
+                                    let _ = hipGraphDestroy(graph);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !ran_graph {
+                self.emit_draft_step(slot, s, fv, token_embd_norm, tki, backend, stream, false)?;
+            }
+
+            unsafe {
+                hip_ok(
+                    hipMemcpyAsync(
+                        logits_host.as_mut_ptr() as *mut c_void,
+                        self.logits.as_ptr(),
+                        n_short * 4,
+                        hipMemcpyDeviceToHost,
+                        stream,
+                    ),
+                    "feag sampled logits D2H",
+                )?;
+                hip_ok(hipStreamSynchronize(stream), "feag sampled sync")?;
+            }
+
+            // On step 0, if grammar is active, mask disallowed shortlist tokens so draft 0 is
+            // guaranteed grammar-legal (and any valid q stays 100% lossless in rejection sampling).
+            if s == 0 {
+                if let Some(m) = matcher {
+                    let mask = m.mask();
+                    let mut any = false;
+                    for (sub_i, slot_v) in logits_host.iter_mut().enumerate() {
+                        let tid = self.vocab_ids_host[sub_i];
+                        if tid >= 0 && mask_has(&mask, tid as usize) {
+                            any = true;
+                        } else {
+                            *slot_v = f32::NEG_INFINITY;
+                        }
+                    }
+                    if !any {
+                        break;
+                    }
+                }
+            }
+
+            make_dist_sparse(
+                &logits_host,
+                n_short as i32,
+                samp,
+                &[],
+                &mut idx_sub,
+                &mut p_sub,
+            );
+            if idx_sub.is_empty() {
+                break;
+            }
+            let p_tot: f64 = p_sub.iter().sum();
+            let sub_tok = if idx_sub.len() == 1 || p_tot <= 0.0 {
+                idx_sub[0]
+            } else {
+                draw_dist_sparse(&idx_sub, &p_sub, p_tot, rng)
+            };
+            let tok = self.vocab_ids_host[sub_tok as usize];
+            let inv_tot = if p_tot > 0.0 { 1.0 / p_tot } else { 1.0 };
+            let mut max_q = 0.0f64;
+            let mut q_row: Vec<(i32, f64)> = Vec::with_capacity(idx_sub.len());
+            for (&si, &pr) in idx_sub.iter().zip(p_sub.iter()) {
+                let qn = pr * inv_tot;
+                if qn > max_q {
+                    max_q = qn;
+                }
+                q_row.push((self.vocab_ids_host[si as usize], qn));
+            }
+
+            ids.push(tok);
+            q_rows.push(q_row);
+
+            if !ignore_eos && eos_ids.contains(&tok) {
+                break;
+            }
+            // Online lossless early-stop: stop drafting further steps once cumulative top-1
+            // certainty drops below 0.30 (saves both remaining FEAG3 GPU steps and MoE verify rows!).
+            // Since we only decide whether to draft step s+1 (never altering q_0..q_s or drawn
+            // tokens 0..s), Leviathan rejection sampling remains 100% exact in distribution.
+            cum_conf *= max_q;
+            if s + 1 < k_steps && cum_conf < 0.30 {
+                break;
+            }
+            if s + 1 < k_steps {
+                unsafe {
+                    hip_ok(
+                        hipMemcpyAsync(
+                            (self.tok_buf.as_mut_ptr() as *mut i32).add(s + 1) as *mut c_void,
+                            &tok as *const i32 as *const c_void,
+                            4,
+                            hipMemcpyHostToDevice,
+                            stream,
+                        ),
+                        "feag sampled next tok H2D",
+                    )?;
+                }
+            }
+        }
+
+        Ok(SampledDraftBatch { ids, q_rows })
     }
 }
 

@@ -144,7 +144,24 @@ __device__ __forceinline__ uint8_t lm4_quant(float u) {
 }
 
 __device__ __forceinline__ float lm4_dequant(uint8_t idx) {
-    return kLm4Centroids[idx & 0x0Fu];
+    const uint32_t i = idx & 0x0Fu;
+    const uint32_t m = (i >= 8u) ? (i - 8u) : (7u - i);
+    const float a0 = (m & 1u) ? 0.3881f : 0.1284f;
+    const float a1 = (m & 1u) ? 0.9424f : 0.6568f;
+    const float a2 = (m & 1u) ? 1.6180f : 1.2562f;
+    const float a3 = (m & 1u) ? 2.7326f : 2.0690f;
+    const float b0 = (m & 2u) ? a1 : a0;
+    const float b1 = (m & 2u) ? a3 : a2;
+    const float mag = (m & 4u) ? b1 : b0;
+    return (i >= 8u) ? mag : -mag;
+}
+
+__device__ __forceinline__ float lm4_lut16_lane(int lane) {
+    return lm4_dequant(static_cast<uint8_t>(lane & 15));
+}
+
+__device__ __forceinline__ float lm4_dequant_shfl(float lut16, uint8_t idx) {
+    return __shfl(lut16, static_cast<int>(idx & 0x0Fu), 16);
 }
 
 // Quantize unit-RMS scalar u into 2-bit Lloyd-Max index [0..3].
@@ -318,6 +335,79 @@ __device__ __forceinline__ void load_kv4_lds128(
     dst_k4[2] = __float2half(k2); dst_k4[3] = __float2half(k3);
     dst_v4[0] = __float2half(v0); dst_v4[1] = __float2half(v1);
     dst_v4[2] = __float2half(v2); dst_v4[3] = __float2half(v3);
+}
+
+// Compile-time vectorized 4-element decode + packed uint2 LDS writer (zero runtime format branches,
+// 1 aligned uint16_t load for 4-bit instead of 2 byte loads, 1-op ds_bpermute_b32 Lloyd-Max LUT,
+// 2 ds_write_b64 instead of 8 ds_write_b16!).
+template <int FMT, bool IS_V>
+__device__ __forceinline__ void load_vec4_f32_t(
+    const void* __restrict__ buf, const void* __restrict__ scale,
+    size_t base, size_t sidx, int d0, float lm4_lut,
+    float& o0, float& o1, float& o2, float& o3) {
+    if constexpr (FMT == TKV_FMT_INT8) {
+        const float sc = __half2float(static_cast<const __half*>(scale)[sidx]);
+        const char4 q = *reinterpret_cast<const char4*>(static_cast<const int8_t*>(buf) + base + d0);
+        o0 = static_cast<float>(q.x) * sc; o1 = static_cast<float>(q.y) * sc;
+        o2 = static_cast<float>(q.z) * sc; o3 = static_cast<float>(q.w) * sc;
+    } else if constexpr (FMT == TKV_FMT_Q4) {
+        const float sc = __half2float(static_cast<const __half*>(scale)[sidx]);
+        const uint16_t p = *reinterpret_cast<const uint16_t*>(
+            static_cast<const uint8_t*>(buf) + (base >> 1) + (static_cast<size_t>(d0) >> 1));
+        o0 = static_cast<float>(static_cast<int>(p & 0x0Fu) - 8) * sc;
+        o1 = static_cast<float>(static_cast<int>((p >> 4) & 0x0Fu) - 8) * sc;
+        o2 = static_cast<float>(static_cast<int>((p >> 8) & 0x0Fu) - 8) * sc;
+        o3 = static_cast<float>(static_cast<int>((p >> 12) & 0x0Fu) - 8) * sc;
+    } else if constexpr (FMT == TKV_FMT_RHT_K2V2 || (IS_V && FMT == TKV_FMT_RHT_K4V2)) {
+        const float sc = __half2float(static_cast<const __half*>(scale)[sidx]);
+        const uint8_t b = static_cast<const uint8_t*>(buf)[(base >> 2) + (static_cast<size_t>(d0) >> 2)];
+        o0 = lm2_dequant(b & 3u) * sc;
+        o1 = lm2_dequant((b >> 2) & 3u) * sc;
+        o2 = lm2_dequant((b >> 4) & 3u) * sc;
+        o3 = lm2_dequant(b >> 6) * sc;
+    } else if constexpr (FMT == TKV_FMT_RHT_K4V4 || (!IS_V && FMT == TKV_FMT_RHT_K4V2)) {
+        const float sc = __half2float(static_cast<const __half*>(scale)[sidx]);
+        const uint16_t p = *reinterpret_cast<const uint16_t*>(
+            static_cast<const uint8_t*>(buf) + (base >> 1) + (static_cast<size_t>(d0) >> 1));
+        o0 = lm4_dequant_shfl(lm4_lut, p & 0x0Fu) * sc;
+        o1 = lm4_dequant_shfl(lm4_lut, (p >> 4) & 0x0Fu) * sc;
+        o2 = lm4_dequant_shfl(lm4_lut, (p >> 8) & 0x0Fu) * sc;
+        o3 = lm4_dequant_shfl(lm4_lut, p >> 12) * sc;
+    } else {
+        const uint2 h2 = *reinterpret_cast<const uint2*>(static_cast<const __half*>(buf) + base + d0);
+        const __half2 a = *reinterpret_cast<const __half2*>(&h2.x);
+        const __half2 b = *reinterpret_cast<const __half2*>(&h2.y);
+        o0 = __low2float(a); o1 = __high2float(a);
+        o2 = __low2float(b); o3 = __high2float(b);
+    }
+}
+
+template <int FMT>
+__device__ __forceinline__ void load_kv4_lds128_t(
+    const void* __restrict__ k_buf, const void* __restrict__ v_buf,
+    const void* __restrict__ k_scale, const void* __restrict__ v_scale,
+    size_t row, int kvh, int n_kv, int l, float lm4_lut,
+    __half* dst_k4, __half* dst_v4) {
+    const size_t base = (row * static_cast<size_t>(n_kv) + static_cast<size_t>(kvh)) * 128u;
+    if constexpr (FMT == TKV_FMT_F16) {
+        const size_t off = base + static_cast<size_t>(l) * 4u;
+        *reinterpret_cast<uint2*>(dst_k4) = *reinterpret_cast<const uint2*>(static_cast<const __half*>(k_buf) + off);
+        *reinterpret_cast<uint2*>(dst_v4) = *reinterpret_cast<const uint2*>(static_cast<const __half*>(v_buf) + off);
+    } else {
+        const int d0 = l * 4;
+        const size_t sidx = (row * static_cast<size_t>(n_kv) + static_cast<size_t>(kvh)) * 2u + (l >> 4);
+        float k0, k1, k2, k3, v0, v1, v2, v3;
+        load_vec4_f32_t<FMT, false>(k_buf, k_scale, base, sidx, d0, lm4_lut, k0, k1, k2, k3);
+        load_vec4_f32_t<FMT, true>(v_buf, v_scale, base, sidx, d0, lm4_lut, v0, v1, v2, v3);
+        const __half2 kh0 = __floats2half2_rn(k0, k1);
+        const __half2 kh1 = __floats2half2_rn(k2, k3);
+        const __half2 vh0 = __floats2half2_rn(v0, v1);
+        const __half2 vh1 = __floats2half2_rn(v2, v3);
+        *reinterpret_cast<uint2*>(dst_k4) = make_uint2(
+            *reinterpret_cast<const uint32_t*>(&kh0), *reinterpret_cast<const uint32_t*>(&kh1));
+        *reinterpret_cast<uint2*>(dst_v4) = make_uint2(
+            *reinterpret_cast<const uint32_t*>(&vh0), *reinterpret_cast<const uint32_t*>(&vh1));
+    }
 }
 
 // Streaming single-block (16-element) K unpack for zero-spill WMMA prefill (compile-time FMT).

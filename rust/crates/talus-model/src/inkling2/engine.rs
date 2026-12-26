@@ -26,10 +26,12 @@ use talus_kernels::{quant_type_to_tk, FfiKernelBackend};
 use talus_kernels_sys::*;
 use talus_mem::kv_pool::SessionPoolController;
 use talus_mem::probe::conversation_mem_available;
+use talus_spec::sampling::{Mt19937_64, SampCfg};
 use talus_state::{AdmitOutcome, ConvCacheConfig, ConversationCache, ParkedEntry};
+use talus_text::json_grammar::Matcher;
 
 use crate::dspark::{DSparkRuntime, DSparkTargetVocab};
-use crate::inkling2::feag3::{is_feag3_weights, Feag3Runtime};
+use crate::inkling2::feag3::{is_feag3_weights, Feag3Runtime, SampledDraftBatch};
 use crate::inkling2::ffi::{
     check_tki, Tki, TkiAttnSlotDesc, TkiBlockPtrs12, TkiFPtr3, TkiMutFPtr3, TkiPtr3, TKI_KV_F16,
 };
@@ -510,8 +512,8 @@ struct Inkling2Scratch {
     pf_moe_idx: DevBuf,     // [max_T * top_k] i32 packed token indices for all active experts
     pf_moe_w: DevBuf,       // [max_T * top_k] f32 packed route weights for all active experts
     pf_moe_offsets: DevBuf, // [n_experts + 1] i32 GPU bucket prefix sums for grouped NVFP4 MoE
-    attn_split_sc: DevBuf,  // [MAX_BATCH_SLOTS * n_head * 16 * (head_dim + 2)] f32 split-KV scratch
-    taps: [DevBuf; 4],      // [4] of [max_T * D] f32 for DSpark taps [5, 23, 41, 48]
+    attn_split_sc: DevBuf, // [max(MAX_VERIFY_TOKENS, MAX_BATCH_SLOTS) * n_head * 64 * (head_dim + 2)] f32 split-KV scratch
+    taps: [DevBuf; 4],     // [4] of [max_T * D] f32 for DSpark taps [5, 23, 41, 48]
     // Per-step ShortConv-4 history trace for zero-recompute speculative verify rollback
     sc_k_trace: DevBuf, // [n_visits * MAX_BATCH_SLOTS * 3 * kv_dim] f32
     sc_v_trace: DevBuf, // [n_visits * MAX_BATCH_SLOTS * 3 * kv_dim] f32
@@ -596,7 +598,7 @@ impl Inkling2Scratch {
             pf_moe_offsets: mk((meta.n_experts + 1) * 4)?,
             attn_split_sc: mk(MAX_VERIFY_TOKENS.max(MAX_BATCH_SLOTS)
                 * meta.n_head
-                * 32
+                * 64
                 * (meta.head_dim + 2)
                 * 4)?,
             taps: [
@@ -2024,6 +2026,48 @@ impl Inkling2Engine {
         Ok(Some(res))
     }
 
+    /// Draft stochastic speculative tokens (`d ~ q_s`) with exact sparse proposal distributions
+    /// when a native `FEAG3M01` drafter is loaded (`temperature > 0`). Returns `Ok(None)` for
+    /// non-FEAG3 drafters so callers fall back to greedy/point-mass `draft_dspark`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draft_dspark_sampled(
+        &self,
+        slot: usize,
+        anchor_tok: i32,
+        apos: usize,
+        max_k: usize,
+        samp: &SampCfg,
+        rng: &mut Mt19937_64,
+        matcher: Option<&Matcher>,
+        ignore_eos: bool,
+        eos_ids: &[i32],
+    ) -> Result<Option<SampledDraftBatch>> {
+        let Some(Inkling2Drafter::Feag3(ref fe)) = self.dspark else {
+            return Ok(None);
+        };
+        let fv = self
+            .weights
+            .fv51()
+            .ok_or_else(|| invalid("FEAG3M01 drafter requires FV51MAC1 weights"))?;
+        let batch = fe.draft_chain_sampled(
+            slot,
+            anchor_tok,
+            apos,
+            max_k,
+            samp,
+            rng,
+            matcher,
+            ignore_eos,
+            eos_ids,
+            fv,
+            &self.weights.token_embd_norm,
+            &self.tki,
+            &self.backend,
+            self.stream,
+        )?;
+        Ok(Some(batch))
+    }
+
     /// Snapshot all 48 visits' ShortConv-4 histories of `slot` into host/device memory for exact
     /// speculative-verify rollback.
     pub fn snapshot_sconv(&self, slot: usize) -> Result<Vec<Vec<u8>>> {
@@ -2355,7 +2399,7 @@ impl Inkling2Engine {
             bp
         };
 
-        let prof = std::env::var_os("TALUS_INKLING2_PROF").is_some();
+        let prof = !self.use_graphs && std::env::var_os("TALUS_INKLING2_PROF").is_some();
         let mut t_attn_res = 0.0f64;
         let mut t_qkv = 0.0f64;
         let mut t_sconv_qkvr = 0.0f64;
@@ -2365,6 +2409,7 @@ impl Inkling2Engine {
         let mut t_moe_nvfp4 = 0.0f64;
         let mut t_moe_q8 = 0.0f64;
         let mut t_mlp_sconv = 0.0f64;
+        let mut t_lmhead = 0.0f64;
         let sync_ms = |stream: hipStream_t, t0: Instant| -> f64 {
             unsafe {
                 let _ = hipStreamSynchronize(stream);
@@ -3269,7 +3314,7 @@ impl Inkling2Engine {
                             }
                         }
                     }
-                    let n_split_pf = if is_swa { 16 } else { 32 };
+                    let n_split_pf = if is_swa { 16 } else { 64 };
                     check_tki(
                         (eng.tki.tki_attn_prefill_seq_dev_split)(
                             eng.sc.q.as_ptr() as *const f32,
@@ -3326,7 +3371,7 @@ impl Inkling2Engine {
                         ),
                         "kv_store_slots",
                     )?;
-                    let n_split_dec = if is_swa { 16 } else { 32 };
+                    let n_split_dec = if is_swa { 16 } else { 64 };
                     check_tki(
                         (eng.tki.tki_attn_decode_slots_split)(
                             eng.sc.q.as_ptr() as *const f32,
@@ -4709,6 +4754,7 @@ impl Inkling2Engine {
                 } else {
                     (self.sc.mlp_in.as_ptr() as *const f32, n_tok)
                 };
+                let tp_lm = Instant::now();
                 match &self.weights.vocab {
                     Inkling2VocabWeights::Gguf { output, .. } => {
                         self.project_q(
@@ -4820,6 +4866,9 @@ impl Inkling2Engine {
                         )?;
                     }
                 }
+                if prof {
+                    t_lmhead += sync_ms(s, tp_lm);
+                }
             }
         }
 
@@ -4832,9 +4881,10 @@ impl Inkling2Engine {
                 + t_mlp_prep
                 + t_moe_nvfp4
                 + t_moe_q8
-                + t_mlp_sconv;
+                + t_mlp_sconv
+                + t_lmhead;
             eprintln!(
-                "PROF n_tok={n_tok:4}: total={sum:7.1}ms | res+lc={t_attn_res:6.1} qkv={t_qkv:6.1} sc+qkvr={t_sconv_qkvr:6.1} attn={t_attn:6.1} wo+sc={t_wo:6.1} mlp_prep={t_mlp_prep:6.1} moe_fp4={t_moe_nvfp4:6.1} moe_q8={t_moe_q8:6.1} mlp_sc={t_mlp_sconv:6.1}"
+                "PROF n_tok={n_tok:4}: total={sum:7.1}ms | res+lc={t_attn_res:6.1} qkv={t_qkv:6.1} sc+qkvr={t_sconv_qkvr:6.1} attn={t_attn:6.1} wo+sc={t_wo:6.1} mlp_prep={t_mlp_prep:6.1} moe_fp4={t_moe_nvfp4:6.1} moe_q8={t_moe_q8:6.1} mlp_sc={t_mlp_sconv:6.1} lmhead={t_lmhead:5.1}"
             );
         }
 

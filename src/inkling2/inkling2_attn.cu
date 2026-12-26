@@ -66,6 +66,20 @@ __device__ __forceinline__ size_t phys_row_of(
     return static_cast<size_t>(logical_pos);
 }
 
+__device__ __forceinline__ size_t phys_row_fast(
+    int logical_pos, int kv_cap, int is_swa, int swa_mask,
+    const int32_t* page_table, int chunk_shift) {
+    if (is_swa) {
+        return static_cast<size_t>(swa_mask ? (logical_pos & swa_mask) : (logical_pos % kv_cap));
+    }
+    if (page_table != nullptr && chunk_shift > 0) {
+        const int c = logical_pos >> chunk_shift;
+        const int off = logical_pos & ((1 << chunk_shift) - 1);
+        return (static_cast<size_t>(page_table[c]) << chunk_shift) + static_cast<size_t>(off);
+    }
+    return static_cast<size_t>(logical_pos);
+}
+
 __global__ void __launch_bounds__(32) k_kv_store_slots(
     const float* __restrict__ k_in,
     const float* __restrict__ v_in,
@@ -325,11 +339,12 @@ __global__ void __launch_bounds__(32) k_attn_decode_split_p1(
     dst[2 + d0 + 3] = o3;
 }
 
-// GQA-3 Shared Split-KV Decode Pass 1 (head_dim == 128, n_head == n_kv * 3):
-// 3 waves (96 threads) share ONE 8 KB LDS load of K/V[16][128] -> 3x fewer global KV reads
-// and full CU saturation on BOTH SWA (n_split=8) and Global (n_split=32)!
+// GQA-3 Shared Split-KV Decode Pass 1 (templated on compile-time FMT, head_dim == 128, n_head == n_kv * 3):
+// 24-token LDS tiles (24*32 = 768 = 8*96 exact -> 0 wasted threads), 1-op ds_bpermute_b32 Lloyd-Max LUT,
+// vectorized uint2 LDS stores, hoisted swa_mask & tile_has_rel, and log2-scaled exp2f inner loop.
 // Grid: (n_kv, n_split, B), Block: 96 (3 waves x 32 lanes).
-__global__ void __launch_bounds__(96, 6) k_attn_decode_gqa3_split_p1(
+template <int FMT>
+__global__ void __launch_bounds__(96, 4) k_attn_decode_gqa3_split_p1(
     const float* __restrict__ q,
     const float* __restrict__ r,
     const float* __restrict__ sinks,
@@ -338,7 +353,7 @@ __global__ void __launch_bounds__(96, 6) k_attn_decode_gqa3_split_p1(
     float* __restrict__ split_scratch,
     int B, int n_head, int n_kv,
     int d_rel, int rel_extent, int swa_win,
-    int is_swa, int kv_fmt, int chunk_shift, int n_split) {
+    int is_swa, int chunk_shift, int n_split) {
     const int kvh = blockIdx.x;
     const int sp = blockIdx.y;
     const int b = blockIdx.z;
@@ -369,80 +384,175 @@ __global__ void __launch_bounds__(96, 6) k_attn_decode_gqa3_split_p1(
         return;
     }
 
+    constexpr float kLog2E = 1.4426950408889634f;
+    constexpr float kLn2   = 0.6931471805599453f;
+    constexpr float kAttnScaleLog2 = 0.08838834764831845f * kLog2E;
+
     float4 qv = *reinterpret_cast<const float4*>(
         q + (static_cast<size_t>(b) * n_head + h) * 128u + d0);
-    const int fmt = is_swa ? TKI_KV_F16 : kv_fmt;
-    if (talus::kv::is_rht_format(fmt)) {
+    if constexpr (FMT == TKI_KV_RHT_K4V4 || FMT == TKI_KV_RHT_K4V2 || FMT == TKI_KV_RHT_K2V2) {
         talus::kv::rht128_fwd(qv.x, qv.y, qv.z, qv.w, lane, talus::kv::kRhtSeedQK);
     }
-    const float attn_scale = 0.08838834764831845f; // 1 / sqrt(128)
-    const __half2 qha = __floats2half2_rn(qv.x * attn_scale, qv.y * attn_scale);
-    const __half2 qhb = __floats2half2_rn(qv.z * attn_scale, qv.w * attn_scale);
+    const __half2 qha = __floats2half2_rn(qv.x * kAttnScaleLog2, qv.y * kAttnScaleLog2);
+    const __half2 qhb = __floats2half2_rn(qv.z * kAttnScaleLog2, qv.w * kAttnScaleLog2);
     const float r_lane = (lane < d_rel)
-        ? r[(static_cast<size_t>(b) * n_head + h) * d_rel + lane]
+        ? (r[(static_cast<size_t>(b) * n_head + h) * d_rel + lane] * kLog2E)
         : 0.0f;
 
-    float h_max = (sp == 0) ? sinks[static_cast<size_t>(b) * n_head + h] : -1e30f;
+    float h_max = (sp == 0) ? (sinks[static_cast<size_t>(b) * n_head + h] * kLog2E) : -1e30f;
     float h_sum = (sp == 0) ? 1.0f : 0.0f;
     float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
 
-    __shared__ __half s_k[16][128]; // 4 KB
-    __shared__ __half s_v[16][128]; // 4 KB
+    const float lm4_lut = (FMT == TKI_KV_RHT_K4V4 || FMT == TKI_KV_RHT_K4V2)
+        ? talus::kv::lm4_lut16_lane(lane) : 0.0f;
+    const int swa_mask = (is_swa && sl.kv_cap > 0 && (sl.kv_cap & (sl.kv_cap - 1)) == 0)
+        ? (sl.kv_cap - 1) : 0;
 
-    for (int kp_tile = kp0_sp; kp_tile < kp1_sp; kp_tile += 16) {
-        const int n_tile = min(16, kp1_sp - kp_tile);
-        // 96 threads cooperatively load n_tile x 128 K and V into LDS once for all 3 Q heads!
+    constexpr int kTile = 24;
+    __shared__ __half s_k[kTile][128]; // 6 KB
+    __shared__ __half s_v[kTile][128]; // 6 KB
+
+    for (int kp_tile = kp0_sp; kp_tile < kp1_sp; kp_tile += kTile) {
+        const int n_tile = min(kTile, kp1_sp - kp_tile);
+        // 96 threads cooperatively load 24*32 = 768 vec4s in 8 exact full-wave passes!
         for (int idx = tid; idx < n_tile * 32; idx += 96) {
             const int j = idx >> 5;
             const int l = idx & 31;
-            const size_t row = phys_row_of(kp_tile + j, sl.kv_cap, is_swa, sl.page_table, chunk_shift);
-            load_kv4_lds128(sl.k_buf, sl.v_buf, sl.k_scale, sl.v_scale, row, kvh, n_kv, fmt, l,
-                            &s_k[j][l * 4], &s_v[j][l * 4]);
+            const size_t row = phys_row_fast(kp_tile + j, sl.kv_cap, is_swa, swa_mask, sl.page_table, chunk_shift);
+            talus::kv::load_kv4_lds128_t<FMT>(sl.k_buf, sl.v_buf, sl.k_scale, sl.v_scale,
+                                              row, kvh, n_kv, l, lm4_lut,
+                                              &s_k[j][l * 4], &s_v[j][l * 4]);
         }
         __syncthreads();
 
-        for (int j = 0; j < n_tile; ++j) {
-            const uint2 kh2 = *reinterpret_cast<const uint2*>(&s_k[j][d0]);
-            const uint2 vh2 = *reinterpret_cast<const uint2*>(&s_v[j][d0]);
-            const __half2 ka = *reinterpret_cast<const __half2*>(&kh2.x);
-            const __half2 kb = *reinterpret_cast<const __half2*>(&kh2.y);
-            const __half2 va = *reinterpret_cast<const __half2*>(&vh2.x);
-            const __half2 vb = *reinterpret_cast<const __half2*>(&vh2.y);
-            const float v0 = __low2float(va), v1 = __high2float(va);
-            const float v2 = __low2float(vb), v3 = __high2float(vb);
+        // Hoist rel_extent check per tile: skips rel_proj_t loads & wave16_sum on >85% of 32K global tiles!
+        const bool tile_has_rel = (pos - (kp_tile + n_tile - 1)) < rel_extent;
+        if (tile_has_rel) {
+            for (int j = 0; j < n_tile; ++j) {
+                const uint2 kh2 = *reinterpret_cast<const uint2*>(&s_k[j][d0]);
+                const uint2 vh2 = *reinterpret_cast<const uint2*>(&s_v[j][d0]);
+                const __half2 ka = *reinterpret_cast<const __half2*>(&kh2.x);
+                const __half2 kb = *reinterpret_cast<const __half2*>(&kh2.y);
+                const __half2 va = *reinterpret_cast<const __half2*>(&vh2.x);
+                const __half2 vb = *reinterpret_cast<const __half2*>(&vh2.y);
+                const float v0 = __low2float(va), v1 = __high2float(va);
+                const float v2 = __low2float(vb), v3 = __high2float(vb);
 
-            float dot = wave32_sum(attn_dot2_f16(qha, ka, attn_dot2_f16(qhb, kb, 0.0f)));
+                float dot = wave32_sum(attn_dot2_f16(qha, ka, attn_dot2_f16(qhb, kb, 0.0f)));
 
-            const int dist = pos - (kp_tile + j);
-            float rbias = 0.0f;
-            if (dist < rel_extent) {
-                const float rp = (lane < d_rel) ? rel_proj_t[static_cast<size_t>(dist) * d_rel + lane] : 0.0f;
-                rbias = __shfl(wave16_sum(r_lane * rp), 0, 32);
+                const int dist = pos - (kp_tile + j);
+                float rbias = 0.0f;
+                if (dist < rel_extent) {
+                    const float rp = (lane < d_rel) ? rel_proj_t[static_cast<size_t>(dist) * d_rel + lane] : 0.0f;
+                    rbias = __shfl(wave16_sum(r_lane * rp), 0, 32);
+                }
+
+                const float sc = dot + rbias;
+                if (sc > h_max) {
+                    const float exp_old = (h_sum > 0.0f) ? exp2f(h_max - sc) : 0.0f;
+                    h_sum = h_sum * exp_old + 1.0f;
+                    o0 = fmaf(o0, exp_old, v0);
+                    o1 = fmaf(o1, exp_old, v1);
+                    o2 = fmaf(o2, exp_old, v2);
+                    o3 = fmaf(o3, exp_old, v3);
+                    h_max = sc;
+                } else {
+                    const float w = exp2f(sc - h_max);
+                    h_sum += w;
+                    o0 = fmaf(w, v0, o0);
+                    o1 = fmaf(w, v1, o1);
+                    o2 = fmaf(w, v2, o2);
+                    o3 = fmaf(w, v3, o3);
+                }
             }
+        } else {
+            int j = 0;
+            for (; j + 3 < n_tile; j += 4) {
+                const uint2 k0h = *reinterpret_cast<const uint2*>(&s_k[j + 0][d0]);
+                const uint2 k1h = *reinterpret_cast<const uint2*>(&s_k[j + 1][d0]);
+                const uint2 k2h = *reinterpret_cast<const uint2*>(&s_k[j + 2][d0]);
+                const uint2 k3h = *reinterpret_cast<const uint2*>(&s_k[j + 3][d0]);
 
-            const float sc = dot + rbias;
-            if (sc > h_max) {
-                const float exp_old = (h_sum > 0.0f) ? __expf(h_max - sc) : 0.0f;
-                h_sum = h_sum * exp_old + 1.0f;
-                o0 = fmaf(o0, exp_old, v0);
-                o1 = fmaf(o1, exp_old, v1);
-                o2 = fmaf(o2, exp_old, v2);
-                o3 = fmaf(o3, exp_old, v3);
-                h_max = sc;
-            } else {
-                const float w = __expf(sc - h_max);
-                h_sum += w;
-                o0 = fmaf(w, v0, o0);
-                o1 = fmaf(w, v1, o1);
-                o2 = fmaf(w, v2, o2);
-                o3 = fmaf(w, v3, o3);
+                float s0 = attn_dot2_f16(qha, *reinterpret_cast<const __half2*>(&k0h.x),
+                           attn_dot2_f16(qhb, *reinterpret_cast<const __half2*>(&k0h.y), 0.0f));
+                float s1 = attn_dot2_f16(qha, *reinterpret_cast<const __half2*>(&k1h.x),
+                           attn_dot2_f16(qhb, *reinterpret_cast<const __half2*>(&k1h.y), 0.0f));
+                float s2 = attn_dot2_f16(qha, *reinterpret_cast<const __half2*>(&k2h.x),
+                           attn_dot2_f16(qhb, *reinterpret_cast<const __half2*>(&k2h.y), 0.0f));
+                float s3 = attn_dot2_f16(qha, *reinterpret_cast<const __half2*>(&k3h.x),
+                           attn_dot2_f16(qhb, *reinterpret_cast<const __half2*>(&k3h.y), 0.0f));
+
+                // 4-way pipelined wave32 reduction (hides 4x ds_bpermute / ds_swizzle latency!)
+                s0 += __shfl_xor(s0, 16, 32); s1 += __shfl_xor(s1, 16, 32);
+                s2 += __shfl_xor(s2, 16, 32); s3 += __shfl_xor(s3, 16, 32);
+                s0 += __shfl_xor(s0,  8, 32); s1 += __shfl_xor(s1,  8, 32);
+                s2 += __shfl_xor(s2,  8, 32); s3 += __shfl_xor(s3,  8, 32);
+                s0 += __shfl_xor(s0,  4, 32); s1 += __shfl_xor(s1,  4, 32);
+                s2 += __shfl_xor(s2,  4, 32); s3 += __shfl_xor(s3,  4, 32);
+                s0 += __shfl_xor(s0,  2, 32); s1 += __shfl_xor(s1,  2, 32);
+                s2 += __shfl_xor(s2,  2, 32); s3 += __shfl_xor(s3,  2, 32);
+                s0 += __shfl_xor(s0,  1, 32); s1 += __shfl_xor(s1,  1, 32);
+                s2 += __shfl_xor(s2,  1, 32); s3 += __shfl_xor(s3,  1, 32);
+
+                const uint2 v0h = *reinterpret_cast<const uint2*>(&s_v[j + 0][d0]);
+                const uint2 v1h = *reinterpret_cast<const uint2*>(&s_v[j + 1][d0]);
+                const uint2 v2h = *reinterpret_cast<const uint2*>(&s_v[j + 2][d0]);
+                const uint2 v3h = *reinterpret_cast<const uint2*>(&s_v[j + 3][d0]);
+
+                const float m4 = fmaxf(fmaxf(s0, s1), fmaxf(s2, s3));
+                const float new_max = fmaxf(h_max, m4);
+                const float eo = (h_sum > 0.0f) ? exp2f(h_max - new_max) : 0.0f;
+                const float w0 = exp2f(s0 - new_max);
+                const float w1 = exp2f(s1 - new_max);
+                const float w2 = exp2f(s2 - new_max);
+                const float w3 = exp2f(s3 - new_max);
+                h_max = new_max;
+                h_sum = h_sum * eo + (w0 + w1 + w2 + w3);
+
+                const __half2 v0a = *reinterpret_cast<const __half2*>(&v0h.x), v0b = *reinterpret_cast<const __half2*>(&v0h.y);
+                const __half2 v1a = *reinterpret_cast<const __half2*>(&v1h.x), v1b = *reinterpret_cast<const __half2*>(&v1h.y);
+                const __half2 v2a = *reinterpret_cast<const __half2*>(&v2h.x), v2b = *reinterpret_cast<const __half2*>(&v2h.y);
+                const __half2 v3a = *reinterpret_cast<const __half2*>(&v3h.x), v3b = *reinterpret_cast<const __half2*>(&v3h.y);
+
+                o0 = fmaf(w3, __low2float(v3a),  fmaf(w2, __low2float(v2a),  fmaf(w1, __low2float(v1a),  fmaf(w0, __low2float(v0a),  o0 * eo))));
+                o1 = fmaf(w3, __high2float(v3a), fmaf(w2, __high2float(v2a), fmaf(w1, __high2float(v1a), fmaf(w0, __high2float(v0a), o1 * eo))));
+                o2 = fmaf(w3, __low2float(v3b),  fmaf(w2, __low2float(v2b),  fmaf(w1, __low2float(v1b),  fmaf(w0, __low2float(v0b),  o2 * eo))));
+                o3 = fmaf(w3, __high2float(v3b), fmaf(w2, __high2float(v2b), fmaf(w1, __high2float(v1b), fmaf(w0, __high2float(v0b), o3 * eo))));
+            }
+            for (; j < n_tile; ++j) {
+                const uint2 kh2 = *reinterpret_cast<const uint2*>(&s_k[j][d0]);
+                const uint2 vh2 = *reinterpret_cast<const uint2*>(&s_v[j][d0]);
+                const __half2 ka = *reinterpret_cast<const __half2*>(&kh2.x);
+                const __half2 kb = *reinterpret_cast<const __half2*>(&kh2.y);
+                const __half2 va = *reinterpret_cast<const __half2*>(&vh2.x);
+                const __half2 vb = *reinterpret_cast<const __half2*>(&vh2.y);
+                const float v0 = __low2float(va), v1 = __high2float(va);
+                const float v2 = __low2float(vb), v3 = __high2float(vb);
+
+                const float sc = wave32_sum(attn_dot2_f16(qha, ka, attn_dot2_f16(qhb, kb, 0.0f)));
+                if (sc > h_max) {
+                    const float exp_old = (h_sum > 0.0f) ? exp2f(h_max - sc) : 0.0f;
+                    h_sum = h_sum * exp_old + 1.0f;
+                    o0 = fmaf(o0, exp_old, v0);
+                    o1 = fmaf(o1, exp_old, v1);
+                    o2 = fmaf(o2, exp_old, v2);
+                    o3 = fmaf(o3, exp_old, v3);
+                    h_max = sc;
+                } else {
+                    const float w = exp2f(sc - h_max);
+                    h_sum += w;
+                    o0 = fmaf(w, v0, o0);
+                    o1 = fmaf(w, v1, o1);
+                    o2 = fmaf(w, v2, o2);
+                    o3 = fmaf(w, v3, o3);
+                }
             }
         }
         __syncthreads();
     }
 
     if (lane == 0) {
-        dst[0] = h_max;
+        dst[0] = (h_sum > 0.0f) ? (h_max * kLn2) : -1e30f;
         dst[1] = h_sum;
     }
     dst[2 + d0 + 0] = o0;
@@ -451,11 +561,11 @@ __global__ void __launch_bounds__(96, 6) k_attn_decode_gqa3_split_p1(
     dst[2 + d0 + 3] = o3;
 }
 
-// GQA-3 Shared Split-KV Speculative Verify Pass 1 (T = 1..15, head_dim == 128, n_head == n_kv * 3):
-// Up to 8 query tokens x 3 GQA heads = 24 queries share ONE 8 KB LDS load of K/V[16][128]!
-// Reduces 32K global KV traffic for an 8-token FEAG3 verify step by 24x (48x with INT8 KV!).
-// Grid: (n_kv, n_split, (T + 7) / 8), Block: 384 (12 waves = 4 base tokens x 3 GQA heads;
-// each wave processes 2 tokens [t0 + q_loc, t0 + q_loc + 4] when T > 4!).
+// GQA-3 Shared Split-KV Speculative Verify Pass 1 (templated on FMT, T = 1..15, head_dim == 128, n_head == n_kv * 3):
+// Up to 8 query tokens x 3 GQA heads = 24 queries share ONE 12 KB LDS load of K/V[24][128]!
+// 24*32 = 768 = 2*384 exact full-wave passes, hoisted rel_extent & interior-tile fast path!
+// Grid: (n_kv, n_split, (T + 7) / 8), Block: 384 (12 waves = 4 base tokens x 3 GQA heads).
+template <int FMT>
 __global__ void __launch_bounds__(384, 2) k_attn_verify_gqa3_split_p1(
     const float* __restrict__ q,
     const float* __restrict__ r,
@@ -470,7 +580,7 @@ __global__ void __launch_bounds__(384, 2) k_attn_verify_gqa3_split_p1(
     const int32_t* __restrict__ pos_dev,
     int pos0, int T, int n_head, int n_kv,
     int d_rel, int rel_extent, int swa_win, int kv_cap,
-    int is_swa, int kv_fmt, int chunk_shift, int n_split) {
+    int is_swa, int chunk_shift, int n_split) {
     const int kvh = blockIdx.x;
     const int sp = blockIdx.y;
     const int t0 = blockIdx.z * 8;
@@ -519,9 +629,11 @@ __global__ void __launch_bounds__(384, 2) k_attn_verify_gqa3_split_p1(
     const int ks_a = is_swa ? max(0, pos_a - swa_win + 1) : 0;
     const int ks_b = is_swa ? max(0, pos_b - swa_win + 1) : 0;
 
-    const float attn_scale = 0.08838834764831845f;
-    const int fmt = is_swa ? TKI_KV_F16 : kv_fmt;
-    const bool use_rht = talus::kv::is_rht_format(fmt);
+    constexpr float kLog2E = 1.4426950408889634f;
+    constexpr float kLn2   = 0.6931471805599453f;
+    constexpr float kAttnScaleLog2 = 0.08838834764831845f * kLog2E;
+    constexpr bool kUseRht = (FMT == TKI_KV_RHT_K4V4 || FMT == TKI_KV_RHT_K4V2 || FMT == TKI_KV_RHT_K2V2);
+
     __half2 qha0 = __float2half2_rn(0.0f), qha1 = __float2half2_rn(0.0f);
     __half2 qhb0 = __float2half2_rn(0.0f), qhb1 = __float2half2_rn(0.0f);
     float ra_lane = 0.0f, rb_lane = 0.0f;
@@ -529,91 +641,204 @@ __global__ void __launch_bounds__(384, 2) k_attn_verify_gqa3_split_p1(
     float mb = -1e30f, sb = 0.0f;
     if (va) {
         float4 qva = *reinterpret_cast<const float4*>(q + (static_cast<size_t>(ta) * n_head + h) * 128u + d0);
-        if (use_rht) talus::kv::rht128_fwd(qva.x, qva.y, qva.z, qva.w, lane, talus::kv::kRhtSeedQK);
-        qha0 = __floats2half2_rn(qva.x * attn_scale, qva.y * attn_scale);
-        qha1 = __floats2half2_rn(qva.z * attn_scale, qva.w * attn_scale);
-        if (lane < d_rel) ra_lane = r[(static_cast<size_t>(ta) * n_head + h) * d_rel + lane];
-        if (sp == 0) { ma = sinks[static_cast<size_t>(ta) * n_head + h]; sa = 1.0f; }
+        if constexpr (kUseRht) talus::kv::rht128_fwd(qva.x, qva.y, qva.z, qva.w, lane, talus::kv::kRhtSeedQK);
+        qha0 = __floats2half2_rn(qva.x * kAttnScaleLog2, qva.y * kAttnScaleLog2);
+        qha1 = __floats2half2_rn(qva.z * kAttnScaleLog2, qva.w * kAttnScaleLog2);
+        if (lane < d_rel) ra_lane = r[(static_cast<size_t>(ta) * n_head + h) * d_rel + lane] * kLog2E;
+        if (sp == 0) { ma = sinks[static_cast<size_t>(ta) * n_head + h] * kLog2E; sa = 1.0f; }
     }
     if (vb) {
         float4 qvb = *reinterpret_cast<const float4*>(q + (static_cast<size_t>(tb) * n_head + h) * 128u + d0);
-        if (use_rht) talus::kv::rht128_fwd(qvb.x, qvb.y, qvb.z, qvb.w, lane, talus::kv::kRhtSeedQK);
-        qhb0 = __floats2half2_rn(qvb.x * attn_scale, qvb.y * attn_scale);
-        qhb1 = __floats2half2_rn(qvb.z * attn_scale, qvb.w * attn_scale);
-        if (lane < d_rel) rb_lane = r[(static_cast<size_t>(tb) * n_head + h) * d_rel + lane];
-        if (sp == 0) { mb = sinks[static_cast<size_t>(tb) * n_head + h]; sb = 1.0f; }
+        if constexpr (kUseRht) talus::kv::rht128_fwd(qvb.x, qvb.y, qvb.z, qvb.w, lane, talus::kv::kRhtSeedQK);
+        qhb0 = __floats2half2_rn(qvb.x * kAttnScaleLog2, qvb.y * kAttnScaleLog2);
+        qhb1 = __floats2half2_rn(qvb.z * kAttnScaleLog2, qvb.w * kAttnScaleLog2);
+        if (lane < d_rel) rb_lane = r[(static_cast<size_t>(tb) * n_head + h) * d_rel + lane] * kLog2E;
+        if (sp == 0) { mb = sinks[static_cast<size_t>(tb) * n_head + h] * kLog2E; sb = 1.0f; }
     }
     float oa0 = 0.0f, oa1 = 0.0f, oa2 = 0.0f, oa3 = 0.0f;
     float ob0 = 0.0f, ob1 = 0.0f, ob2 = 0.0f, ob3 = 0.0f;
 
-    __shared__ __half s_k[16][128]; // 4 KB
-    __shared__ __half s_v[16][128]; // 4 KB
+    const float lm4_lut = (FMT == TKI_KV_RHT_K4V4 || FMT == TKI_KV_RHT_K4V2)
+        ? talus::kv::lm4_lut16_lane(lane) : 0.0f;
+    const int swa_mask = (is_swa && kv_cap > 0 && (kv_cap & (kv_cap - 1)) == 0)
+        ? (kv_cap - 1) : 0;
 
-    for (int kp_tile = kp0_sp; kp_tile < kp1_sp; kp_tile += 16) {
-        const int n_tile = min(16, kp1_sp - kp_tile);
+    constexpr int kTile = 24;
+    __shared__ __half s_k[kTile][128]; // 6 KB
+    __shared__ __half s_v[kTile][128]; // 6 KB
+
+    for (int kp_tile = kp0_sp; kp_tile < kp1_sp; kp_tile += kTile) {
+        const int n_tile = min(kTile, kp1_sp - kp_tile);
+        // 384 threads cooperatively load 24*32 = 768 vec4s in 2 exact full-wave passes!
         for (int idx = tid; idx < n_tile * 32; idx += 384) {
             const int j = idx >> 5;
             const int l = idx & 31;
-            const size_t row = phys_row_of(kp_tile + j, kv_cap, is_swa, page_table, chunk_shift);
-            load_kv4_lds128(k_buf, v_buf, k_scale, v_scale, row, kvh, n_kv, fmt, l,
-                            &s_k[j][l * 4], &s_v[j][l * 4]);
+            const size_t row = phys_row_fast(kp_tile + j, kv_cap, is_swa, swa_mask, page_table, chunk_shift);
+            talus::kv::load_kv4_lds128_t<FMT>(k_buf, v_buf, k_scale, v_scale,
+                                              row, kvh, n_kv, l, lm4_lut,
+                                              &s_k[j][l * 4], &s_v[j][l * 4]);
         }
         __syncthreads();
 
         if (va || vb) {
-            for (int j = 0; j < n_tile; ++j) {
-                const int kp = kp_tile + j;
-                const uint2 kh2 = *reinterpret_cast<const uint2*>(&s_k[j][d0]);
-                const uint2 vh2 = *reinterpret_cast<const uint2*>(&s_v[j][d0]);
-                const __half2 ka = *reinterpret_cast<const __half2*>(&kh2.x);
-                const __half2 kb = *reinterpret_cast<const __half2*>(&kh2.y);
-                const __half2 va_h = *reinterpret_cast<const __half2*>(&vh2.x);
-                const __half2 vb_h = *reinterpret_cast<const __half2*>(&vh2.y);
-                const float v0 = __low2float(va_h), v1 = __high2float(va_h);
-                const float v2 = __low2float(vb_h), v3 = __high2float(vb_h);
+            const int kp_end = kp_tile + n_tile - 1;
+            const bool tile_has_rel =
+                (va && (pos_a - kp_end) < rel_extent) ||
+                (vb && (pos_b - kp_end) < rel_extent);
+            const bool fast_both = va && vb && !tile_has_rel &&
+                kp_tile >= ks_a && kp_end <= pos_a &&
+                kp_tile >= ks_b && kp_end <= pos_b;
+            if (fast_both) {
+                int j = 0;
+                for (; j + 1 < n_tile; j += 2) {
+                    const uint2 k0h = *reinterpret_cast<const uint2*>(&s_k[j + 0][d0]);
+                    const uint2 k1h = *reinterpret_cast<const uint2*>(&s_k[j + 1][d0]);
+                    const __half2 k0a = *reinterpret_cast<const __half2*>(&k0h.x);
+                    const __half2 k0b = *reinterpret_cast<const __half2*>(&k0h.y);
+                    const __half2 k1a = *reinterpret_cast<const __half2*>(&k1h.x);
+                    const __half2 k1b = *reinterpret_cast<const __half2*>(&k1h.y);
 
-                if (va && kp >= ks_a && kp <= pos_a) {
-                    float dot = wave32_sum(attn_dot2_f16(qha0, ka, attn_dot2_f16(qha1, kb, 0.0f)));
-                    const int dist = pos_a - kp;
-                    float rbias = 0.0f;
-                    if (dist < rel_extent) {
-                        const float rp = (lane < d_rel) ? rel_proj_t[static_cast<size_t>(dist) * d_rel + lane] : 0.0f;
-                        rbias = __shfl(wave16_sum(ra_lane * rp), 0, 32);
-                    }
-                    const float sc = dot + rbias;
-                    if (sc > ma) {
-                        const float eo = (sa > 0.0f) ? __expf(ma - sc) : 0.0f;
+                    float sa0 = attn_dot2_f16(qha0, k0a, attn_dot2_f16(qha1, k0b, 0.0f));
+                    float sa1 = attn_dot2_f16(qha0, k1a, attn_dot2_f16(qha1, k1b, 0.0f));
+                    float sb0 = attn_dot2_f16(qhb0, k0a, attn_dot2_f16(qhb1, k0b, 0.0f));
+                    float sb1 = attn_dot2_f16(qhb0, k1a, attn_dot2_f16(qhb1, k1b, 0.0f));
+
+                    // 4-way pipelined wave32 reduction across (ta, tb) x (j, j+1)!
+                    sa0 += __shfl_xor(sa0, 16, 32); sa1 += __shfl_xor(sa1, 16, 32);
+                    sb0 += __shfl_xor(sb0, 16, 32); sb1 += __shfl_xor(sb1, 16, 32);
+                    sa0 += __shfl_xor(sa0,  8, 32); sa1 += __shfl_xor(sa1,  8, 32);
+                    sb0 += __shfl_xor(sb0,  8, 32); sb1 += __shfl_xor(sb1,  8, 32);
+                    sa0 += __shfl_xor(sa0,  4, 32); sa1 += __shfl_xor(sa1,  4, 32);
+                    sb0 += __shfl_xor(sb0,  4, 32); sb1 += __shfl_xor(sb1,  4, 32);
+                    sa0 += __shfl_xor(sa0,  2, 32); sa1 += __shfl_xor(sa1,  2, 32);
+                    sb0 += __shfl_xor(sb0,  2, 32); sb1 += __shfl_xor(sb1,  2, 32);
+                    sa0 += __shfl_xor(sa0,  1, 32); sa1 += __shfl_xor(sa1,  1, 32);
+                    sb0 += __shfl_xor(sb0,  1, 32); sb1 += __shfl_xor(sb1,  1, 32);
+
+                    const uint2 v0h = *reinterpret_cast<const uint2*>(&s_v[j + 0][d0]);
+                    const uint2 v1h = *reinterpret_cast<const uint2*>(&s_v[j + 1][d0]);
+                    const __half2 v0a = *reinterpret_cast<const __half2*>(&v0h.x), v0b = *reinterpret_cast<const __half2*>(&v0h.y);
+                    const __half2 v1a = *reinterpret_cast<const __half2*>(&v1h.x), v1b = *reinterpret_cast<const __half2*>(&v1h.y);
+                    const float v00 = __low2float(v0a), v01 = __high2float(v0a), v02 = __low2float(v0b), v03 = __high2float(v0b);
+                    const float v10 = __low2float(v1a), v11 = __high2float(v1a), v12 = __low2float(v1b), v13 = __high2float(v1b);
+
+                    const float nma = fmaxf(ma, fmaxf(sa0, sa1));
+                    const float eoa = (sa > 0.0f) ? exp2f(ma - nma) : 0.0f;
+                    const float wa0 = exp2f(sa0 - nma), wa1 = exp2f(sa1 - nma);
+                    ma = nma;
+                    sa = sa * eoa + (wa0 + wa1);
+                    oa0 = fmaf(wa1, v10, fmaf(wa0, v00, oa0 * eoa));
+                    oa1 = fmaf(wa1, v11, fmaf(wa0, v01, oa1 * eoa));
+                    oa2 = fmaf(wa1, v12, fmaf(wa0, v02, oa2 * eoa));
+                    oa3 = fmaf(wa1, v13, fmaf(wa0, v03, oa3 * eoa));
+
+                    const float nmb = fmaxf(mb, fmaxf(sb0, sb1));
+                    const float eob = (sb > 0.0f) ? exp2f(mb - nmb) : 0.0f;
+                    const float wb0 = exp2f(sb0 - nmb), wb1 = exp2f(sb1 - nmb);
+                    mb = nmb;
+                    sb = sb * eob + (wb0 + wb1);
+                    ob0 = fmaf(wb1, v10, fmaf(wb0, v00, ob0 * eob));
+                    ob1 = fmaf(wb1, v11, fmaf(wb0, v01, ob1 * eob));
+                    ob2 = fmaf(wb1, v12, fmaf(wb0, v02, ob2 * eob));
+                    ob3 = fmaf(wb1, v13, fmaf(wb0, v03, ob3 * eob));
+                }
+                for (; j < n_tile; ++j) {
+                    const uint2 kh2 = *reinterpret_cast<const uint2*>(&s_k[j][d0]);
+                    const uint2 vh2 = *reinterpret_cast<const uint2*>(&s_v[j][d0]);
+                    const __half2 ka = *reinterpret_cast<const __half2*>(&kh2.x);
+                    const __half2 kb = *reinterpret_cast<const __half2*>(&kh2.y);
+                    const __half2 va_h = *reinterpret_cast<const __half2*>(&vh2.x);
+                    const __half2 vb_h = *reinterpret_cast<const __half2*>(&vh2.y);
+                    const float v0 = __low2float(va_h), v1 = __high2float(va_h);
+                    const float v2 = __low2float(vb_h), v3 = __high2float(vb_h);
+
+                    const float sca = wave32_sum(attn_dot2_f16(qha0, ka, attn_dot2_f16(qha1, kb, 0.0f)));
+                    if (sca > ma) {
+                        const float eo = (sa > 0.0f) ? exp2f(ma - sca) : 0.0f;
                         sa = sa * eo + 1.0f;
                         oa0 = fmaf(oa0, eo, v0); oa1 = fmaf(oa1, eo, v1);
                         oa2 = fmaf(oa2, eo, v2); oa3 = fmaf(oa3, eo, v3);
-                        ma = sc;
+                        ma = sca;
                     } else {
-                        const float w = __expf(sc - ma);
+                        const float w = exp2f(sca - ma);
                         sa += w;
                         oa0 = fmaf(w, v0, oa0); oa1 = fmaf(w, v1, oa1);
                         oa2 = fmaf(w, v2, oa2); oa3 = fmaf(w, v3, oa3);
                     }
-                }
-                if (vb && kp >= ks_b && kp <= pos_b) {
-                    float dot = wave32_sum(attn_dot2_f16(qhb0, ka, attn_dot2_f16(qhb1, kb, 0.0f)));
-                    const int dist = pos_b - kp;
-                    float rbias = 0.0f;
-                    if (dist < rel_extent) {
-                        const float rp = (lane < d_rel) ? rel_proj_t[static_cast<size_t>(dist) * d_rel + lane] : 0.0f;
-                        rbias = __shfl(wave16_sum(rb_lane * rp), 0, 32);
-                    }
-                    const float sc = dot + rbias;
-                    if (sc > mb) {
-                        const float eo = (sb > 0.0f) ? __expf(mb - sc) : 0.0f;
+
+                    const float scb = wave32_sum(attn_dot2_f16(qhb0, ka, attn_dot2_f16(qhb1, kb, 0.0f)));
+                    if (scb > mb) {
+                        const float eo = (sb > 0.0f) ? exp2f(mb - scb) : 0.0f;
                         sb = sb * eo + 1.0f;
                         ob0 = fmaf(ob0, eo, v0); ob1 = fmaf(ob1, eo, v1);
                         ob2 = fmaf(ob2, eo, v2); ob3 = fmaf(ob3, eo, v3);
-                        mb = sc;
+                        mb = scb;
                     } else {
-                        const float w = __expf(sc - mb);
+                        const float w = exp2f(scb - mb);
                         sb += w;
                         ob0 = fmaf(w, v0, ob0); ob1 = fmaf(w, v1, ob1);
                         ob2 = fmaf(w, v2, ob2); ob3 = fmaf(w, v3, ob3);
+                    }
+                }
+            } else {
+                for (int j = 0; j < n_tile; ++j) {
+                    const int kp = kp_tile + j;
+                    const uint2 kh2 = *reinterpret_cast<const uint2*>(&s_k[j][d0]);
+                    const uint2 vh2 = *reinterpret_cast<const uint2*>(&s_v[j][d0]);
+                    const __half2 ka = *reinterpret_cast<const __half2*>(&kh2.x);
+                    const __half2 kb = *reinterpret_cast<const __half2*>(&kh2.y);
+                    const __half2 va_h = *reinterpret_cast<const __half2*>(&vh2.x);
+                    const __half2 vb_h = *reinterpret_cast<const __half2*>(&vh2.y);
+                    const float v0 = __low2float(va_h), v1 = __high2float(va_h);
+                    const float v2 = __low2float(vb_h), v3 = __high2float(vb_h);
+
+                    if (va && kp >= ks_a && kp <= pos_a) {
+                        float dot = wave32_sum(attn_dot2_f16(qha0, ka, attn_dot2_f16(qha1, kb, 0.0f)));
+                        float rbias = 0.0f;
+                        if (tile_has_rel) {
+                            const int dist = pos_a - kp;
+                            if (dist < rel_extent) {
+                                const float rp = (lane < d_rel) ? rel_proj_t[static_cast<size_t>(dist) * d_rel + lane] : 0.0f;
+                                rbias = __shfl(wave16_sum(ra_lane * rp), 0, 32);
+                            }
+                        }
+                        const float sc = dot + rbias;
+                        if (sc > ma) {
+                            const float eo = (sa > 0.0f) ? exp2f(ma - sc) : 0.0f;
+                            sa = sa * eo + 1.0f;
+                            oa0 = fmaf(oa0, eo, v0); oa1 = fmaf(oa1, eo, v1);
+                            oa2 = fmaf(oa2, eo, v2); oa3 = fmaf(oa3, eo, v3);
+                            ma = sc;
+                        } else {
+                            const float w = exp2f(sc - ma);
+                            sa += w;
+                            oa0 = fmaf(w, v0, oa0); oa1 = fmaf(w, v1, oa1);
+                            oa2 = fmaf(w, v2, oa2); oa3 = fmaf(w, v3, oa3);
+                        }
+                    }
+                    if (vb && kp >= ks_b && kp <= pos_b) {
+                        float dot = wave32_sum(attn_dot2_f16(qhb0, ka, attn_dot2_f16(qhb1, kb, 0.0f)));
+                        float rbias = 0.0f;
+                        if (tile_has_rel) {
+                            const int dist = pos_b - kp;
+                            if (dist < rel_extent) {
+                                const float rp = (lane < d_rel) ? rel_proj_t[static_cast<size_t>(dist) * d_rel + lane] : 0.0f;
+                                rbias = __shfl(wave16_sum(rb_lane * rp), 0, 32);
+                            }
+                        }
+                        const float sc = dot + rbias;
+                        if (sc > mb) {
+                            const float eo = (sb > 0.0f) ? exp2f(mb - sc) : 0.0f;
+                            sb = sb * eo + 1.0f;
+                            ob0 = fmaf(ob0, eo, v0); ob1 = fmaf(ob1, eo, v1);
+                            ob2 = fmaf(ob2, eo, v2); ob3 = fmaf(ob3, eo, v3);
+                            mb = sc;
+                        } else {
+                            const float w = exp2f(sc - mb);
+                            sb += w;
+                            ob0 = fmaf(w, v0, ob0); ob1 = fmaf(w, v1, ob1);
+                            ob2 = fmaf(w, v2, ob2); ob3 = fmaf(w, v3, ob3);
+                        }
                     }
                 }
             }
@@ -623,12 +848,12 @@ __global__ void __launch_bounds__(384, 2) k_attn_verify_gqa3_split_p1(
 
     if (va) {
         float* da = split_scratch + ((static_cast<size_t>(ta) * n_head + h) * n_split + sp) * stride;
-        if (lane == 0) { da[0] = ma; da[1] = sa; }
+        if (lane == 0) { da[0] = (sa > 0.0f) ? (ma * kLn2) : -1e30f; da[1] = sa; }
         da[2 + d0 + 0] = oa0; da[2 + d0 + 1] = oa1; da[2 + d0 + 2] = oa2; da[2 + d0 + 3] = oa3;
     }
     if (vb) {
         float* db = split_scratch + ((static_cast<size_t>(tb) * n_head + h) * n_split + sp) * stride;
-        if (lane == 0) { db[0] = mb; db[1] = sb; }
+        if (lane == 0) { db[0] = (sb > 0.0f) ? (mb * kLn2) : -1e30f; db[1] = sb; }
         db[2 + d0 + 0] = ob0; db[2 + d0 + 1] = ob1; db[2 + d0 + 2] = ob2; db[2 + d0 + 3] = ob3;
     }
 }
@@ -1203,10 +1428,21 @@ int tki_attn_decode_slots_split(const float* q, const float* r, const float* sin
     hipStream_t s = static_cast<hipStream_t>(stream);
     if (head_dim == 128 && n_head == n_kv * 3) {
         dim3 g1(static_cast<unsigned>(n_kv), static_cast<unsigned>(n_split), static_cast<unsigned>(B));
-        hipLaunchKernelGGL(k_attn_decode_gqa3_split_p1, g1, dim3(96), 0, s,
-                           q, r, sinks, rel_proj_t, slots_dev, split_scratch,
-                           B, n_head, n_kv, d_rel, rel_extent, swa_win,
-                           is_swa, kv_fmt, chunk_shift, n_split);
+        const int eff_fmt = is_swa ? TKI_KV_F16 : kv_fmt;
+#define LAUNCH_DEC_GQA3(F) \
+    hipLaunchKernelGGL(k_attn_decode_gqa3_split_p1<F>, g1, dim3(96), 0, s, \
+                       q, r, sinks, rel_proj_t, slots_dev, split_scratch, \
+                       B, n_head, n_kv, d_rel, rel_extent, swa_win, \
+                       is_swa, chunk_shift, n_split)
+        switch (eff_fmt) {
+            case TKI_KV_INT8:     LAUNCH_DEC_GQA3(TKI_KV_INT8);     break;
+            case TKI_KV_Q4:       LAUNCH_DEC_GQA3(TKI_KV_Q4);       break;
+            case TKI_KV_RHT_K4V4: LAUNCH_DEC_GQA3(TKI_KV_RHT_K4V4); break;
+            case TKI_KV_RHT_K4V2: LAUNCH_DEC_GQA3(TKI_KV_RHT_K4V2); break;
+            case TKI_KV_RHT_K2V2: LAUNCH_DEC_GQA3(TKI_KV_RHT_K2V2); break;
+            default:              LAUNCH_DEC_GQA3(TKI_KV_F16);      break;
+        }
+#undef LAUNCH_DEC_GQA3
     } else {
         dim3 g1(static_cast<unsigned>(n_head), static_cast<unsigned>(n_split), static_cast<unsigned>(B));
         hipLaunchKernelGGL(k_attn_decode_split_p1, g1, dim3(32), 0, s,
@@ -1275,11 +1511,22 @@ int tki_attn_prefill_seq_dev_split(const float* q, const float* r, const float* 
     if (head_dim == 128 && n_head == n_kv * 3 && split_scratch != nullptr && n_split >= 1) {
         dim3 g1(static_cast<unsigned>(n_kv), static_cast<unsigned>(n_split),
                 static_cast<unsigned>((T + 7) / 8));
-        hipLaunchKernelGGL(k_attn_verify_gqa3_split_p1, g1, dim3(384), 0, s,
-                           q, r, sinks, rel_proj_t,
-                           k_buf, v_buf, k_scale, v_scale, page_table, split_scratch,
-                           pos_dev, 0, T, n_head, n_kv, d_rel, rel_extent, swa_win, kv_cap,
-                           is_swa, kv_fmt, chunk_shift, n_split);
+        const int eff_fmt = (is_swa || k_scale == nullptr || v_scale == nullptr) ? TKI_KV_F16 : kv_fmt;
+#define LAUNCH_VER_GQA3(F) \
+    hipLaunchKernelGGL(k_attn_verify_gqa3_split_p1<F>, g1, dim3(384), 0, s, \
+                       q, r, sinks, rel_proj_t, \
+                       k_buf, v_buf, k_scale, v_scale, page_table, split_scratch, \
+                       pos_dev, 0, T, n_head, n_kv, d_rel, rel_extent, swa_win, kv_cap, \
+                       is_swa, chunk_shift, n_split)
+        switch (eff_fmt) {
+            case TKI_KV_INT8:     LAUNCH_VER_GQA3(TKI_KV_INT8);     break;
+            case TKI_KV_Q4:       LAUNCH_VER_GQA3(TKI_KV_Q4);       break;
+            case TKI_KV_RHT_K4V4: LAUNCH_VER_GQA3(TKI_KV_RHT_K4V4); break;
+            case TKI_KV_RHT_K4V2: LAUNCH_VER_GQA3(TKI_KV_RHT_K4V2); break;
+            case TKI_KV_RHT_K2V2: LAUNCH_VER_GQA3(TKI_KV_RHT_K2V2); break;
+            default:              LAUNCH_VER_GQA3(TKI_KV_F16);      break;
+        }
+#undef LAUNCH_VER_GQA3
         const int apply_rht_inv = (!is_swa && talus::kv::is_rht_format(kv_fmt)) ? 1 : 0;
         dim3 g2(static_cast<unsigned>(n_head), static_cast<unsigned>(T));
         hipLaunchKernelGGL(k_attn_decode_split_p2, g2, dim3(32), 0, s,

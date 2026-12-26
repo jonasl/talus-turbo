@@ -368,6 +368,148 @@ fn argmax_slice(x: &[f32], n: usize) -> i32 {
 /// Returns `(candidates, total_mass)` where each candidate's `p` holds its unnormalized
 /// probability mass and `total_mass` is the sum of `p` over the retained candidates.
 fn build_filtered_candidates(x: &[f32], n: usize, cfg: &SampCfg) -> (Vec<Cand>, f64) {
+    if n == 0 {
+        return (Vec::new(), 0.0);
+    }
+
+    // Fast path when top_k == 0 on large vocabularies (e.g. 200K+): avoid sorting the entire
+    // vocabulary! Any logit below max_val - 36*temp has exp(...) < 2.3e-16 (below f64 epsilon).
+    if cfg.top_k <= 0 && n > 64 {
+        let mut best_id = 0usize;
+        let mut max_val = x[0];
+        for (i, &v) in x.iter().enumerate().take(n).skip(1) {
+            if v > max_val {
+                max_val = v;
+                best_id = i;
+            }
+        }
+        if !max_val.is_finite() {
+            return (
+                vec![Cand {
+                    id: best_id as i32,
+                    p: 1.0,
+                }],
+                1.0,
+            );
+        }
+        let temp = cfg.temp as f64;
+        let inv_t = 1.0f64 / temp;
+        let max_f = max_val as f64;
+
+        // When top_p >= 1.0, no sort is needed at all (min_p compares directly against p_max = 1.0).
+        if cfg.top_p >= 1.0 {
+            let min_p = if cfg.min_p > 0.0 {
+                cfg.min_p as f64
+            } else {
+                0.0
+            };
+            let min_log = if min_p > 0.0 {
+                min_p.ln().max(-22.0)
+            } else {
+                -22.0
+            };
+            // Pre-filter in f32: exp(-22) = 2.8e-10 (below f32 precision relative to sum >= 1.0)
+            // so we skip 95%+ of a 200K vocab without calling exp().
+            let cutoff_f32 = (max_f + (min_log - 1e-4) * temp) as f32;
+            let inv_t_f32 = (1.0f64 / temp) as f32;
+            let min_p_f32 = min_p as f32;
+            let mut cands: Vec<Cand> = Vec::with_capacity(512);
+            let mut sum = 0.0f64;
+            for (i, &v) in x.iter().enumerate().take(n) {
+                if v < cutoff_f32 {
+                    continue;
+                }
+                let pf = ((v - max_val) * inv_t_f32).exp();
+                if pf >= min_p_f32 && pf > 0.0 {
+                    cands.push(Cand {
+                        id: i as i32,
+                        p: pf,
+                    });
+                    sum += pf as f64;
+                }
+            }
+            if cands.is_empty() || sum <= 0.0 || !sum.is_finite() {
+                return (
+                    vec![Cand {
+                        id: best_id as i32,
+                        p: 1.0,
+                    }],
+                    1.0,
+                );
+            }
+            let inv_sum = 1.0 / sum;
+            let mut tot = 0.0f64;
+            for c in &mut cands {
+                let pn = (c.p as f64) * inv_sum;
+                c.p = pn as f32;
+                tot += pn;
+            }
+            return (cands, tot);
+        }
+
+        // top_p < 1.0 with top_k == 0: prune tail with exp < 2.3e-16 BEFORE sorting!
+        let cutoff_f = max_f - 36.0 * temp;
+        let mut cands: Vec<Cand> = Vec::with_capacity(128);
+        for (i, &v) in x.iter().enumerate().take(n) {
+            if (v as f64) >= cutoff_f {
+                cands.push(Cand { id: i as i32, p: v });
+            }
+        }
+        if cands.is_empty() {
+            return (
+                vec![Cand {
+                    id: best_id as i32,
+                    p: 1.0,
+                }],
+                1.0,
+            );
+        }
+        cands.sort_unstable_by(cmp_cand_desc);
+        let max_l = (cands[0].p as f64) * inv_t;
+        let mut sum = 0.0f64;
+        let mut probs: Vec<f64> = Vec::with_capacity(cands.len());
+        for c in &cands {
+            let p = (((c.p as f64) * inv_t) - max_l).exp();
+            probs.push(p);
+            sum += p;
+        }
+        if sum <= 0.0 || !sum.is_finite() {
+            cands.truncate(1);
+            cands[0].p = 1.0;
+            return (cands, 1.0);
+        }
+        let inv_sum = 1.0 / sum;
+        for p in &mut probs {
+            *p *= inv_sum;
+        }
+        let mut m = cands.len();
+        let mut cum = 0.0f64;
+        for (i, &p) in probs.iter().enumerate() {
+            cum += p;
+            if cum >= cfg.top_p as f64 {
+                m = i + 1;
+                break;
+            }
+        }
+        if cfg.min_p > 0.0 {
+            let thr = probs[0] * (cfg.min_p as f64);
+            let mut i = 1usize;
+            while i < m && probs[i] >= thr {
+                i += 1;
+            }
+            m = i;
+        }
+        m = m.max(1);
+        cands.truncate(m);
+        probs.truncate(m);
+        let mut tot = 0.0f64;
+        for (c, &p) in cands.iter_mut().zip(probs.iter()) {
+            c.p = p as f32;
+            tot += p;
+        }
+        return (cands, tot);
+    }
+
     let k = if cfg.top_k > 0 {
         (cfg.top_k as usize).min(n)
     } else {

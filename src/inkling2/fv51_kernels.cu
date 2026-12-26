@@ -2873,9 +2873,9 @@ __global__ void __launch_bounds__(256) k_feag_step_input(
     }
 }
 
-// Causal single-token GQA attention: Grid (n_head, 1, 1), Block 128 (4 waves x 32 lanes).
-// Each lane owns 4 dims of head_dim=128; 4 waves split KV positions and merge via online softmax.
-__global__ void __launch_bounds__(128) k_feag_attn_step(
+// Causal single-token GQA attention: Grid (n_head, 1, 1), Block 512 (16 waves x 32 lanes).
+// Hoisted pow2 ctx_mask (zero integer % div!), hardware v_dot2_f32_f16, 4-way pipelined wave32_sum + exp2f!
+__global__ void __launch_bounds__(512) k_feag_attn_step(
     const float* __restrict__ q,
     const __half* __restrict__ ctx_k_f16,
     const __half* __restrict__ ctx_v_f16,
@@ -2888,7 +2888,7 @@ __global__ void __launch_bounds__(128) k_feag_attn_step(
     const int h = static_cast<int>(blockIdx.x);
     if (h >= n_head) return;
     const int tid = static_cast<int>(threadIdx.x);
-    const int wave = tid >> 5;
+    const int wave = tid >> 5;   // 0..15
     const int lane = tid & 31;
     const int kh = h / (n_head / n_kv);
     const int kv_dim = n_kv * head_dim;
@@ -2896,58 +2896,130 @@ __global__ void __launch_bounds__(128) k_feag_attn_step(
     const int apos = *apos_dev;
     const int c0 = (apos > ctx_cap) ? (apos - ctx_cap) : 0;
     const int n_ctx = apos - c0;
-    const int total = n_ctx + n_draft;
+    const int ctx_mask = (ctx_cap > 0 && (ctx_cap & (ctx_cap - 1)) == 0) ? (ctx_cap - 1) : 0;
 
-    const float scale = rsqrtf(static_cast<float>(head_dim));
+    constexpr float kLog2E = 1.4426950408889634f;
+    const float scale_l2 = rsqrtf(static_cast<float>(head_dim)) * kLog2E;
     const float4 qv = reinterpret_cast<const float4*>(q + static_cast<size_t>(h) * head_dim)[lane];
+    const float4 qs = make_float4(qv.x * scale_l2, qv.y * scale_l2, qv.z * scale_l2, qv.w * scale_l2);
+    const half4_t qh = { __floats2half2_rn(qs.x, qs.y), __floats2half2_rn(qs.z, qs.w) };
 
     float m = -1e30f;
     float l = 0.0f;
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
 
-    for (int idx = wave; idx < total; idx += 4) {
-        float4 kv, vv;
-        if (idx < n_ctx) {
-            const int slot = (c0 + idx) % ctx_cap;
-            const size_t base = static_cast<size_t>(slot) * kv_dim + static_cast<size_t>(kh) * head_dim;
-            const half4_t kh4 = reinterpret_cast<const half4_t*>(ctx_k_f16 + base)[lane];
-            const half4_t vh4 = reinterpret_cast<const half4_t*>(ctx_v_f16 + base)[lane];
-            kv = load_half4_as_f4(kh4);
-            vv = load_half4_as_f4(vh4);
-        } else {
-            const int ds = idx - n_ctx;
-            const size_t base = static_cast<size_t>(ds) * kv_dim + static_cast<size_t>(kh) * head_dim;
-            kv = reinterpret_cast<const float4*>(draft_k + base)[lane];
-            vv = reinterpret_cast<const float4*>(draft_v + base)[lane];
-        }
-        float dot = fmaf(qv.x, kv.x, fmaf(qv.y, kv.y, fmaf(qv.z, kv.z, qv.w * kv.w)));
-        dot = wave32_sum(dot) * scale;
-        const float m_new = fmaxf(m, dot);
-        const float alpha = __expf(m - m_new);
-        const float p = __expf(dot - m_new);
-        l = l * alpha + p;
-        a0 = fmaf(p, vv.x, a0 * alpha);
-        a1 = fmaf(p, vv.y, a1 * alpha);
-        a2 = fmaf(p, vv.z, a2 * alpha);
-        a3 = fmaf(p, vv.w, a3 * alpha);
+    const size_t kh_off = static_cast<size_t>(kh) * head_dim;
+
+    // 1. Context KV loop (4-way pipelined wave32_sum + branchless exp2f)
+    int idx = wave;
+    for (; idx + 48 < n_ctx; idx += 64) {
+        const int i0 = c0 + idx;
+        const int i1 = c0 + idx + 16;
+        const int i2 = c0 + idx + 32;
+        const int i3 = c0 + idx + 48;
+        const size_t s0 = static_cast<size_t>(ctx_mask ? (i0 & ctx_mask) : (i0 % ctx_cap)) * kv_dim + kh_off;
+        const size_t s1 = static_cast<size_t>(ctx_mask ? (i1 & ctx_mask) : (i1 % ctx_cap)) * kv_dim + kh_off;
+        const size_t s2 = static_cast<size_t>(ctx_mask ? (i2 & ctx_mask) : (i2 % ctx_cap)) * kv_dim + kh_off;
+        const size_t s3 = static_cast<size_t>(ctx_mask ? (i3 & ctx_mask) : (i3 % ctx_cap)) * kv_dim + kh_off;
+
+        const half4_t k0 = reinterpret_cast<const half4_t*>(ctx_k_f16 + s0)[lane];
+        const half4_t k1 = reinterpret_cast<const half4_t*>(ctx_k_f16 + s1)[lane];
+        const half4_t k2 = reinterpret_cast<const half4_t*>(ctx_k_f16 + s2)[lane];
+        const half4_t k3 = reinterpret_cast<const half4_t*>(ctx_k_f16 + s3)[lane];
+
+        float d0 = dot4_f32_h4(qh, k0, 0.0f);
+        float d1 = dot4_f32_h4(qh, k1, 0.0f);
+        float d2 = dot4_f32_h4(qh, k2, 0.0f);
+        float d3 = dot4_f32_h4(qh, k3, 0.0f);
+
+        d0 += __shfl_xor(d0, 16, 32); d1 += __shfl_xor(d1, 16, 32);
+        d2 += __shfl_xor(d2, 16, 32); d3 += __shfl_xor(d3, 16, 32);
+        d0 += __shfl_xor(d0,  8, 32); d1 += __shfl_xor(d1,  8, 32);
+        d2 += __shfl_xor(d2,  8, 32); d3 += __shfl_xor(d3,  8, 32);
+        d0 += __shfl_xor(d0,  4, 32); d1 += __shfl_xor(d1,  4, 32);
+        d2 += __shfl_xor(d2,  4, 32); d3 += __shfl_xor(d3,  4, 32);
+        d0 += __shfl_xor(d0,  2, 32); d1 += __shfl_xor(d1,  2, 32);
+        d2 += __shfl_xor(d2,  2, 32); d3 += __shfl_xor(d3,  2, 32);
+        d0 += __shfl_xor(d0,  1, 32); d1 += __shfl_xor(d1,  1, 32);
+        d2 += __shfl_xor(d2,  1, 32); d3 += __shfl_xor(d3,  1, 32);
+
+        const float4 v0 = load_half4_as_f4(reinterpret_cast<const half4_t*>(ctx_v_f16 + s0)[lane]);
+        const float4 v1 = load_half4_as_f4(reinterpret_cast<const half4_t*>(ctx_v_f16 + s1)[lane]);
+        const float4 v2 = load_half4_as_f4(reinterpret_cast<const half4_t*>(ctx_v_f16 + s2)[lane]);
+        const float4 v3 = load_half4_as_f4(reinterpret_cast<const half4_t*>(ctx_v_f16 + s3)[lane]);
+
+        const float m_new = fmaxf(m, fmaxf(fmaxf(d0, d1), fmaxf(d2, d3)));
+        const float eo = (l > 0.0f) ? exp2f(m - m_new) : 0.0f;
+        const float w0 = exp2f(d0 - m_new);
+        const float w1 = exp2f(d1 - m_new);
+        const float w2 = exp2f(d2 - m_new);
+        const float w3 = exp2f(d3 - m_new);
         m = m_new;
+        l = l * eo + (w0 + w1 + w2 + w3);
+        a0 = fmaf(w3, v3.x, fmaf(w2, v2.x, fmaf(w1, v1.x, fmaf(w0, v0.x, a0 * eo))));
+        a1 = fmaf(w3, v3.y, fmaf(w2, v2.y, fmaf(w1, v1.y, fmaf(w0, v0.y, a1 * eo))));
+        a2 = fmaf(w3, v3.z, fmaf(w2, v2.z, fmaf(w1, v1.z, fmaf(w0, v0.z, a2 * eo))));
+        a3 = fmaf(w3, v3.w, fmaf(w2, v2.w, fmaf(w1, v1.w, fmaf(w0, v0.w, a3 * eo))));
+    }
+    for (; idx < n_ctx; idx += 16) {
+        const int ii = c0 + idx;
+        const size_t base = static_cast<size_t>(ctx_mask ? (ii & ctx_mask) : (ii % ctx_cap)) * kv_dim + kh_off;
+        const half4_t kh4 = reinterpret_cast<const half4_t*>(ctx_k_f16 + base)[lane];
+        const float4 vv = load_half4_as_f4(reinterpret_cast<const half4_t*>(ctx_v_f16 + base)[lane]);
+        const float dot = wave32_sum(dot4_f32_h4(qh, kh4, 0.0f));
+        if (dot > m) {
+            const float eo = (l > 0.0f) ? exp2f(m - dot) : 0.0f;
+            l = l * eo + 1.0f;
+            a0 = fmaf(a0, eo, vv.x); a1 = fmaf(a1, eo, vv.y);
+            a2 = fmaf(a2, eo, vv.z); a3 = fmaf(a3, eo, vv.w);
+            m = dot;
+        } else {
+            const float w = exp2f(dot - m);
+            l += w;
+            a0 = fmaf(w, vv.x, a0); a1 = fmaf(w, vv.y, a1);
+            a2 = fmaf(w, vv.z, a2); a3 = fmaf(w, vv.w, a3);
+        }
     }
 
-    __shared__ float s_m[4];
-    __shared__ float s_l[4];
-    __shared__ float4 s_a[4][32];
+    // 2. Draft KV tail (1..7 tokens, handled by waves 0..n_draft-1)
+    if (wave < n_draft) {
+        const size_t base = static_cast<size_t>(wave) * kv_dim + kh_off;
+        const float4 kv = reinterpret_cast<const float4*>(draft_k + base)[lane];
+        const float4 vv = reinterpret_cast<const float4*>(draft_v + base)[lane];
+        const float dot = wave32_sum(fmaf(qs.x, kv.x, fmaf(qs.y, kv.y, fmaf(qs.z, kv.z, qs.w * kv.w))));
+        if (dot > m) {
+            const float eo = (l > 0.0f) ? exp2f(m - dot) : 0.0f;
+            l = l * eo + 1.0f;
+            a0 = fmaf(a0, eo, vv.x); a1 = fmaf(a1, eo, vv.y);
+            a2 = fmaf(a2, eo, vv.z); a3 = fmaf(a3, eo, vv.w);
+            m = dot;
+        } else {
+            const float w = exp2f(dot - m);
+            l += w;
+            a0 = fmaf(w, vv.x, a0); a1 = fmaf(w, vv.y, a1);
+            a2 = fmaf(w, vv.z, a2); a3 = fmaf(w, vv.w, a3);
+        }
+    }
+
+    __shared__ float s_m[16];
+    __shared__ float s_l[16];
+    __shared__ float4 s_a[16][32];
     if (lane == 0) { s_m[wave] = m; s_l[wave] = l; }
     s_a[wave][lane] = make_float4(a0, a1, a2, a3);
     __syncthreads();
 
     if (wave == 0) {
-        const float mg = fmaxf(fmaxf(s_m[0], s_m[1]), fmaxf(s_m[2], s_m[3]));
+        float mg = -1e30f;
+#pragma unroll
+        for (int w = 0; w < 16; ++w) {
+            if (s_l[w] > 0.0f) mg = fmaxf(mg, s_m[w]);
+        }
         float lg = 0.0f;
         float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
 #pragma unroll
-        for (int w = 0; w < 4; ++w) {
+        for (int w = 0; w < 16; ++w) {
             if (s_l[w] > 0.0f) {
-                const float sc = __expf(s_m[w] - mg);
+                const float sc = exp2f(s_m[w] - mg);
                 lg += s_l[w] * sc;
                 const float4 av = s_a[w][lane];
                 o0 = fmaf(sc, av.x, o0);
@@ -2963,23 +3035,23 @@ __global__ void __launch_bounds__(128) k_feag_attn_step(
 }
 
 // Single-block softcap + argmax + softmax top-1 probability over 32,826 shortlist logits.
-// Grid (1, 1, 1), Block 256 (8 waves x 32 lanes).
-__global__ void __launch_bounds__(256) k_feag_shortlist_top1(
+// Grid (1, 1, 1), Block 1024 (32 waves x 32 lanes): skips monotone tanhf in Pass 1!
+__global__ void __launch_bounds__(1024) k_feag_shortlist_top1(
     const float* __restrict__ logits,
     const int32_t* __restrict__ vocab_ids,
     int n_vocab, float softcap,
     int32_t* __restrict__ out_tok,
     float* __restrict__ out_conf) {
     const int tid = static_cast<int>(threadIdx.x);
-    const int wave = tid >> 5;
+    const int wave = tid >> 5; // 0..31
     const int lane = tid & 31;
     const float inv_cap = (softcap > 0.0f) ? (1.0f / softcap) : 0.0f;
 
+    // Pass 1: tanhf is strictly increasing, so argmax on raw logits == argmax on softcapped logits!
     float best_v = -1e30f;
     int best_i = 0;
-    for (int i = tid; i < n_vocab; i += 256) {
-        float v = logits[i];
-        if (softcap > 0.0f) v = softcap * tanhf(v * inv_cap);
+    for (int i = tid; i < n_vocab; i += 1024) {
+        const float v = logits[i];
         if (v > best_v) {
             best_v = v;
             best_i = i;
@@ -2995,40 +3067,50 @@ __global__ void __launch_bounds__(256) k_feag_shortlist_top1(
             best_i = oi;
         }
     }
-    __shared__ float s_val[8];
-    __shared__ int s_idx[8];
+    __shared__ float s_val[32];
+    __shared__ int s_idx[32];
     if (lane == 0) { s_val[wave] = best_v; s_idx[wave] = best_i; }
     __syncthreads();
     __shared__ float s_max;
     __shared__ int s_best;
-    if (tid == 0) {
-        float mv = s_val[0]; int mi = s_idx[0];
-        for (int w = 1; w < 8; ++w) {
-            if (s_val[w] > mv || (s_val[w] == mv && s_idx[w] < mi)) {
-                mv = s_val[w]; mi = s_idx[w];
+    if (wave == 0) {
+        float mv = s_val[lane];
+        int mi = s_idx[lane];
+#pragma unroll
+        for (int s = 16; s >= 1; s >>= 1) {
+            const float ov = __shfl_xor(mv, s, 32);
+            const int oi = __shfl_xor(mi, s, 32);
+            if (ov > mv || (ov == mv && oi < mi)) {
+                mv = ov;
+                mi = oi;
             }
         }
-        s_max = mv;
-        s_best = mi;
+        if (lane == 0) {
+            s_max = (softcap > 0.0f) ? (softcap * tanhf(mv * inv_cap)) : mv;
+            s_best = mi;
+        }
     }
     __syncthreads();
 
-    // Softmax denominator for top-1 confidence
+    // Softmax denominator for top-1 confidence (log2-scaled exp2f!)
+    constexpr float kLog2E = 1.4426950408889634f;
     const float mx = s_max;
     float sum_exp = 0.0f;
-    for (int i = tid; i < n_vocab; i += 256) {
+    for (int i = tid; i < n_vocab; i += 1024) {
         float v = logits[i];
         if (softcap > 0.0f) v = softcap * tanhf(v * inv_cap);
-        sum_exp += __expf(v - mx);
+        const float d = v - mx;
+        if (d > -20.0f) sum_exp += exp2f(d * kLog2E);
     }
     sum_exp = wave32_sum(sum_exp);
     if (lane == 0) s_val[wave] = sum_exp;
     __syncthreads();
-    if (tid == 0) {
-        const float tot = s_val[0] + s_val[1] + s_val[2] + s_val[3] +
-                          s_val[4] + s_val[5] + s_val[6] + s_val[7];
-        *out_tok = vocab_ids[s_best];
-        *out_conf = 1.0f / fmaxf(tot, 1.0f);
+    if (wave == 0) {
+        const float tot = wave32_sum(s_val[lane]);
+        if (lane == 0) {
+            *out_tok = vocab_ids[s_best];
+            *out_conf = 1.0f / fmaxf(tot, 1.0f);
+        }
     }
 }
 
@@ -3602,7 +3684,7 @@ int tki_feag_attn_step(const float* q, const void* ctx_k_f16, const void* ctx_v_
                        const int32_t* apos_dev, int n_draft, int ctx_cap,
                        int n_head, int n_kv, int head_dim,
                        float* out, void* stream) {
-    hipLaunchKernelGGL(k_feag_attn_step, dim3(n_head), dim3(128), 0,
+    hipLaunchKernelGGL(k_feag_attn_step, dim3(n_head), dim3(512), 0,
                        static_cast<hipStream_t>(stream),
                        q, static_cast<const __half*>(ctx_k_f16), static_cast<const __half*>(ctx_v_f16),
                        draft_k, draft_v, apos_dev, n_draft, ctx_cap, n_head, n_kv, head_dim, out);
@@ -3612,7 +3694,7 @@ int tki_feag_attn_step(const float* q, const void* ctx_k_f16, const void* ctx_v_
 int tki_feag_shortlist_top1(const float* logits, const int32_t* vocab_ids,
                             int n_vocab, float softcap,
                             int32_t* out_tok, float* out_conf, void* stream) {
-    hipLaunchKernelGGL(k_feag_shortlist_top1, dim3(1), dim3(256), 0,
+    hipLaunchKernelGGL(k_feag_shortlist_top1, dim3(1), dim3(1024), 0,
                        static_cast<hipStream_t>(stream),
                        logits, vocab_ids, n_vocab, softcap, out_tok, out_conf);
     return static_cast<int>(hipGetLastError());
