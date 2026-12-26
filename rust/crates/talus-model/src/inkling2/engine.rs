@@ -116,7 +116,7 @@ impl Inkling2Drafter {
 }
 
 pub const MAX_BATCH_SLOTS: usize = 8;
-pub const MAX_VERIFY_TOKENS: usize = 16;
+pub const MAX_VERIFY_TOKENS: usize = 32;
 pub const INITIAL_KV_ROWS: usize = 2048;
 
 fn invalid(reason: impl Into<String>) -> CoreError {
@@ -600,7 +600,7 @@ impl Inkling2Scratch {
             pf_moe_idx: mk(max_t * meta.top_k * 4)?,
             pf_moe_w: mk(max_t * meta.top_k * 4)?,
             pf_moe_offsets: mk((meta.n_experts + 1) * 4)?,
-            attn_split_sc: mk(MAX_VERIFY_TOKENS.max(MAX_BATCH_SLOTS)
+            attn_split_sc: mk(16usize.max(MAX_BATCH_SLOTS)
                 * meta.n_head
                 * 64
                 * (meta.head_dim + 2)
@@ -2822,7 +2822,7 @@ impl Inkling2Engine {
                         if n_tok >= 32 {
                             // Try async XDNA2 NPU offload for og_proj (3x1024 = 3072 cols) FIRST so it
                             // overlaps 100% with GPU q/rel/k/v + sconv4 + qkvr + kv_store!
-                            if prefill_seq.is_some() {
+                            if prefill_seq.is_some() && !all_logits {
                                 if let Some(ref npu) = eng.fv51_npu {
                                     if npu.attn_og_on
                                         && n_tok >= npu.attn_min_t
@@ -3477,7 +3477,7 @@ impl Inkling2Engine {
                         )?;
                         if n_tok >= 32 {
                             let mut o_npu_done = false;
-                            if prefill_seq.is_some() {
+                            if prefill_seq.is_some() && !all_logits {
                                 if let Some(ref npu) = eng.fv51_npu {
                                     if npu.attn_o_on
                                         && n_tok >= npu.attn_min_t

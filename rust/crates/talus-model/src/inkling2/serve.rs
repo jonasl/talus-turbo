@@ -20,6 +20,7 @@ use talus_sched::{
     PrefillScheduler,
 };
 use talus_spec::confpre::ConfPrefix;
+use talus_spec::copy::{adaptive_copy_window_cap, copy_env_f64, CopyMatch};
 use talus_spec::sampling::{
     decide_sparse_row, make_dist_sparse, sample_from_logits, Mt19937_64, SampCfg, SpecRowDecision,
 };
@@ -33,6 +34,7 @@ use crate::grammar::{self, GrammarCtx};
 use crate::inkling2::engine::{
     Inkling2Engine, Inkling2Options, MAX_BATCH_SLOTS, MAX_VERIFY_TOKENS,
 };
+use crate::inkling2::feag3::FEAG3_MAX_DRAFT_K;
 use crate::inkling2::ffi::TKI_KV_F16;
 use crate::inkling2::vision::Inkling2Vision;
 
@@ -481,6 +483,148 @@ fn verify_spec_rows(
     }
 }
 
+/// Adaptive long-span prompt-copy proposer for Inkling-2 / Neutrino-2:
+/// uses `choose_len` + `adaptive_copy_window_cap` (8 -> 16 -> 32) so verbatim edits scale up to
+/// 32-token verify windows while short/uncertain matches clamp tightly, and chains copy matches
+/// directly after `FEAG3M01` drafts across edit boundaries.
+struct AdaptiveCopy {
+    cp: CopyProposer,
+    row_cost: f64,
+    min_gain: f64,
+    base_rows: usize,
+    mid_rows: usize,
+    wide_q: f64,
+    chain: bool,
+    long_ok: bool,
+    last_accepted_run: usize,
+    reject_streak: u32,
+}
+
+impl AdaptiveCopy {
+    fn new(prompt_ids: &[i32]) -> Self {
+        let flag = |n: &str| copy_env_f64(n).is_none_or(|v| v != 0.0);
+        let mut cp = CopyProposer::new(copy_cfg_from_env());
+        cp.sync(prompt_ids);
+        cp.begin_request();
+        Self {
+            cp,
+            // MoE verify marginal cost is sub-linear across m=8..32 (~3.5 ms/row on ~25 ms base -> 0.14).
+            row_cost: copy_env_f64("ROWCOST").unwrap_or(0.14).max(0.0),
+            min_gain: copy_env_f64("GAIN").unwrap_or(0.03),
+            base_rows: 8,
+            mid_rows: 16,
+            wide_q: copy_env_f64("WIDE_Q").unwrap_or(0.92),
+            chain: flag("CHAIN"),
+            long_ok: false,
+            last_accepted_run: 0,
+            reject_streak: 0,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, tok: i32) {
+        self.cp.push(tok);
+    }
+
+    fn wide_cap(&self, m: &CopyMatch, avail: usize, rows: usize) -> usize {
+        let cap = if rows + avail <= self.base_rows || self.cp.accept_rate(m) >= self.wide_q {
+            avail
+        } else {
+            avail.min(self.base_rows.saturating_sub(rows))
+        };
+        let cap = if !self.long_ok && rows + cap > self.mid_rows {
+            cap.min(self.mid_rows.saturating_sub(rows))
+        } else {
+            cap
+        };
+        let adapt_cap = adaptive_copy_window_cap(
+            m.len,
+            m.resumed,
+            self.base_rows,
+            self.mid_rows,
+            MAX_VERIFY_TOKENS,
+            self.last_accepted_run,
+            self.reject_streak,
+            self.long_ok,
+            rows,
+        );
+        cap.min(adapt_cap)
+    }
+
+    /// Propose standalone copy drafts (skipping neural drafter when a strong copy match hits).
+    fn propose_standalone<F: Fn(i32) -> bool>(
+        &self,
+        cap: usize,
+        is_sampled: bool,
+        is_eos: F,
+        out: &mut Vec<i32>,
+    ) -> Option<CopyMatch> {
+        if cap < 2 {
+            return None;
+        }
+        let m = self.cp.propose(&[], cap, is_sampled, false, is_eos, out)?;
+        let k = self.cp.choose_len(
+            &m,
+            self.wide_cap(&m, out.len(), 1),
+            self.row_cost,
+            self.min_gain,
+        );
+        if k >= 2 {
+            out.truncate(k);
+            Some(m)
+        } else {
+            out.clear();
+            None
+        }
+    }
+
+    /// Chain copy tokens immediately after `tail` (neural drafts) inside the same verify window.
+    fn chain_after<F: Fn(i32) -> bool>(
+        &self,
+        tail: &[i32],
+        cap: usize,
+        is_eos: F,
+        out: &mut Vec<i32>,
+    ) -> Option<CopyMatch> {
+        if !self.chain || cap < 2 || tail.is_empty() {
+            return None;
+        }
+        let rows = 1 + tail.len();
+        let m = self.cp.propose(tail, cap, false, false, is_eos, out)?;
+        let k = self.cp.choose_len(
+            &m,
+            self.wide_cap(&m, out.len(), rows),
+            self.row_cost,
+            self.min_gain,
+        );
+        if k >= 2 {
+            out.truncate(k);
+            Some(m)
+        } else {
+            out.clear();
+            None
+        }
+    }
+
+    fn observe(&mut self, m: &CopyMatch, proposed: usize, accepted: usize, chain: bool) {
+        self.cp.observe(m, proposed, accepted, chain);
+        if proposed == 0 {
+            return;
+        }
+        if accepted >= proposed {
+            self.reject_streak = 0;
+            self.last_accepted_run = self.last_accepted_run.max(accepted + 1);
+            if accepted + 1 >= self.mid_rows {
+                self.long_ok = true;
+            }
+        } else {
+            self.reject_streak = self.reject_streak.saturating_add(1);
+            self.last_accepted_run = accepted + 1;
+            self.long_ok = false;
+        }
+    }
+}
+
 struct ActiveSlot {
     is_batch: bool,
     is_prefill_only: bool,
@@ -498,7 +642,7 @@ struct ActiveSlot {
     eos_ids: Vec<i32>,
     matcher: Option<Matcher>,
     prefill_ms: f64,
-    copy_proposer: Option<CopyProposer>,
+    copy_proposer: Option<AdaptiveCopy>,
     spec_accepted: i64,
     spec_offered: i64,
 }
@@ -680,10 +824,7 @@ impl Inkling2Backend {
         };
 
         let copy_proposer = if copy_enabled() {
-            let mut cp = CopyProposer::new(copy_cfg_from_env());
-            cp.sync(&parsed.prompt_ids);
-            cp.begin_request();
-            Some(cp)
+            Some(AdaptiveCopy::new(&parsed.prompt_ids))
         } else {
             None
         };
@@ -1288,28 +1429,27 @@ impl BatchedEngineBackend for Inkling2Backend {
 
         let dec_t0 = Instant::now();
         // Solo lossless hybrid speculative verify (greedy, sampled temp > 0, and grammar-constrained):
-        // CopyProposer first (prompt/edit matches), then DSpark / FEAG3M01 drafter when loaded.
+        // Adaptive CopyProposer first (prompt/edit matches up to 32 tokens), then DSpark / FEAG3M01
+        // (up to 11 online-gated tokens), plus FEAG3 -> CopyProposer chaining across edit boundaries!
         if dec_slots.len() == 1 {
             let s = dec_slots[0];
             let anchor = dec_toks[0];
             let pos0 = self.eng.sessions[s].n_seen;
             let mut drafts = Vec::new();
-            let (max_d, is_sampled, maybe_copy) = {
+            let (max_copy_d, max_feag_d, is_sampled, maybe_copy) = {
                 let a = self.slots[s].as_ref().unwrap();
                 let room = a
                     .max_new
                     .saturating_sub(a.generated.len())
                     .saturating_sub(1);
                 let ctx_room = self.eng.opts.max_ctx.saturating_sub(pos0 + 1);
-                let max_d = room.min(ctx_room).min(MAX_VERIFY_TOKENS - 1);
+                let max_copy_d = room.min(ctx_room).min(MAX_VERIFY_TOKENS - 1);
                 let is_sampled = !a.samp.is_greedy();
-                let cm = if max_d >= 2 {
+                let cm = if max_copy_d >= 2 {
                     a.copy_proposer.as_ref().and_then(|cp| {
-                        cp.propose(
-                            &[],
-                            max_d,
+                        cp.propose_standalone(
+                            max_copy_d,
                             is_sampled,
-                            false,
                             |t| !a.ignore_eos && a.eos_ids.contains(&t),
                             &mut drafts,
                         )
@@ -1317,11 +1457,18 @@ impl BatchedEngineBackend for Inkling2Backend {
                 } else {
                     None
                 };
-                (max_d.min(MAX_BATCH_SLOTS - 1), is_sampled, cm)
+                (
+                    max_copy_d,
+                    max_copy_d.min(FEAG3_MAX_DRAFT_K),
+                    is_sampled,
+                    cm,
+                )
             };
             let used_copy = maybe_copy.is_some() && drafts.len() >= 2;
+            let mut feag_k = 0usize;
+            let mut chain_copy: Option<(CopyMatch, usize)> = None;
             let mut q_draft_rows: Option<Vec<Vec<(i32, f64)>>> = None;
-            if !used_copy && max_d >= 1 && self.eng.dspark.is_some() {
+            if !used_copy && max_feag_d >= 1 && self.eng.dspark.is_some() {
                 let mut used_sampled_feag = false;
                 if is_sampled {
                     let a = self.slots[s].as_mut().unwrap();
@@ -1329,7 +1476,7 @@ impl BatchedEngineBackend for Inkling2Backend {
                         s,
                         anchor,
                         pos0,
-                        max_d,
+                        max_feag_d,
                         &a.samp,
                         &mut a.rng,
                         a.matcher.as_ref(),
@@ -1337,6 +1484,7 @@ impl BatchedEngineBackend for Inkling2Backend {
                         &a.eos_ids,
                     ) {
                         drafts = batch.ids;
+                        feag_k = drafts.len();
                         q_draft_rows = Some(batch.q_rows);
                         used_sampled_feag = true;
                     }
@@ -1352,13 +1500,13 @@ impl BatchedEngineBackend for Inkling2Backend {
                         s,
                         anchor,
                         pos0,
-                        max_d,
+                        max_feag_d,
                         conf_thr,
                         if conf_thr > 0.0 { 0.50 } else { 0.0 },
                         ign_eos,
                         &eos_ref,
                     ) {
-                        let k = ds_ids.len().min(max_d);
+                        let k = ds_ids.len().min(max_feag_d);
                         let keep = cp_rule.keep(&confs, k, is_sampled);
                         // On MoE targets, m=2 verify costs ~1.45x plain m=1 decode; skip verify if
                         // the drafter itself reports <50% confidence on token 0 (and decay EMA).
@@ -1372,7 +1520,29 @@ impl BatchedEngineBackend for Inkling2Backend {
                             }
                         } else {
                             drafts.extend(ds_ids.into_iter().take(keep));
+                            feag_k = drafts.len();
                         }
+                    }
+                }
+                // Greedy FEAG3 -> CopyProposer chaining: if neural drafts cross an edit boundary
+                // back into verbatim prompt text, immediately extend the SAME verify window!
+                if !is_sampled && feag_k >= 1 && feag_k + 2 <= max_copy_d {
+                    let mut chain_buf = Vec::new();
+                    let cm = {
+                        let a = self.slots[s].as_ref().unwrap();
+                        a.copy_proposer.as_ref().and_then(|cp| {
+                            cp.chain_after(
+                                &drafts,
+                                max_copy_d - feag_k,
+                                |t| !a.ignore_eos && a.eos_ids.contains(&t),
+                                &mut chain_buf,
+                            )
+                        })
+                    };
+                    if let Some(m) = cm {
+                        let ck = chain_buf.len();
+                        drafts.extend_from_slice(&chain_buf);
+                        chain_copy = Some((m, ck));
                     }
                 }
             }
@@ -1418,8 +1588,17 @@ impl BatchedEngineBackend for Inkling2Backend {
                         if let (Some(cp), Some(cm)) = (a.copy_proposer.as_mut(), maybe_copy) {
                             cp.observe(&cm, drafts.len(), accepted, false);
                         }
-                    } else if let Some(ref dr) = self.eng.dspark {
-                        dr.record_outcome(s, accepted, drafts.len());
+                    } else {
+                        if let Some(ref dr) = self.eng.dspark {
+                            if feag_k > 0 {
+                                dr.record_outcome(s, accepted.min(feag_k), feag_k);
+                            }
+                        }
+                        if let (Some(cp), Some((cm, ck))) = (a.copy_proposer.as_mut(), chain_copy) {
+                            if accepted >= feag_k {
+                                cp.observe(&cm, ck, accepted - feag_k, true);
+                            }
+                        }
                     }
                     // O(1) on-GPU ShortConv-4 trace rollback + DSpark/FEAG3 tap commit (zero re-prefill!).
                     let _ = self.eng.commit_verify(s, pos0, accepted + 1, window.len());
@@ -1702,7 +1881,7 @@ pub fn run(argv: &[String], parse_ids: fn(&str) -> std::result::Result<Vec<i32>,
         let max_d = room
             .saturating_sub(1)
             .min(eng.opts.max_ctx.saturating_sub(pos0 + 1))
-            .min(MAX_BATCH_SLOTS - 1);
+            .min(FEAG3_MAX_DRAFT_K);
         if eng.dspark.is_some() && max_d >= 1 {
             let td0 = Instant::now();
             let mut q_draft_rows: Option<Vec<Vec<(i32, f64)>>> = None;
