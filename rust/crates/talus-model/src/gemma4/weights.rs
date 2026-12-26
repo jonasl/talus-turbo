@@ -429,9 +429,28 @@ impl Gemma4Model {
         self.zero_copy.is_some()
     }
 
-    /// Loads and uploads the catalog. All large weights keep their GGUF
-    /// quantization; norms, router fold and scalars become host FP32.
+    /// Loads and uploads the catalog eagerly (no expert cache).
     pub fn load(path: &Path, device: i32) -> Result<Self> {
+        let off = talus_mem::ExpertCacheConfig {
+            mode: talus_mem::ExpertCacheMode::Off,
+            ..talus_mem::ExpertCacheConfig::default()
+        };
+        let (m, _, _) = Self::load_with_expert_cache(path, device, &off)?;
+        Ok(m)
+    }
+
+    /// Loads dense weights and (when `expert_cfg.mode != Off`, HIP VMM is available, and the
+    /// expert tensors are non-BF16 quantized slabs) backs `exp_gate_up` / `exp_down` with
+    /// [`talus_mem::SparseVmmExpertCache`] + [`talus_mem::FileExpertSource`].
+    pub fn load_with_expert_cache(
+        path: &Path,
+        device: i32,
+        expert_cfg: &talus_mem::ExpertCacheConfig,
+    ) -> Result<(
+        Self,
+        Option<talus_mem::SparseVmmExpertCache>,
+        Option<talus_mem::FileExpertSource>,
+    )> {
         let file = GgufFile::open(path)?;
         let mut meta = Gemma4Meta::from_gguf(&file)?;
         // On an APU "device memory" *is* GTT-mapped system memory, so a
@@ -537,6 +556,59 @@ impl Gemma4Model {
         };
 
         let n_e = meta.n_experts;
+        let mut sparse_specs: Vec<(usize, usize)> = Vec::new();
+        let mut sparse_layout: Vec<(u64, usize, usize)> = Vec::new();
+        let want_sparse = expert_cfg.mode != talus_mem::ExpertCacheMode::Off
+            && talus_hip::vmm::available()
+            && file.path().is_some();
+        let mut sparse_layer_ids: Vec<(usize, usize, usize)> = Vec::new();
+        let describe_sparse_exp = |name: &str,
+                                   scale_name: Option<&str>|
+         -> Result<Option<(DevTensor, u64, usize, usize)>> {
+            let t = tensor(name)?;
+            if t.qtype == QuantType::BF16 {
+                return Ok(None);
+            }
+            let shape = t.shape();
+            if shape.len() != 3 {
+                return Ok(None);
+            }
+            let (n_experts, n_out, n_in) =
+                (shape[2] as usize, shape[1] as usize, shape[0] as usize);
+            if n_experts <= 1 {
+                return Ok(None);
+            }
+            let row_bytes = block_bytes(t.qtype, n_in)?;
+            let exp_bytes = n_out * row_bytes;
+            let total_bytes = n_experts * exp_bytes;
+            let (expert_scale, expert_scale_dev) = if let Some(sn) = scale_name {
+                if let Some(st) = by_name.get(sn).copied() {
+                    let raw = file.tensor_data(st)?;
+                    let mut v = vec![1f32; n_experts];
+                    dequant_row(st.qtype, raw, &mut v)?;
+                    let dev = DevBuf::alloc(v.len() * 4)?;
+                    hip_write(dev.as_mut_ptr(), by_bytes(&v))?;
+                    (Some(v.into_boxed_slice()), Some(dev))
+                } else {
+                    (None, None)
+                }
+            } else {
+                (None, None)
+            };
+            let abs_off = file.data_start() + t.offset;
+            let dt = DevTensor {
+                dev: std::ptr::null_mut(),
+                qtype: t.qtype,
+                n_experts,
+                n_in,
+                n_out,
+                nbytes: total_bytes,
+                row_bytes,
+                expert_scale,
+                expert_scale_dev,
+            };
+            Ok(Some((dt, abs_off, n_experts, exp_bytes)))
+        };
         let mut layers = Vec::with_capacity(meta.n_layer);
         for il in 0..meta.n_layer {
             let b = |s: &str| format!("blk.{il}.{s}");
@@ -577,14 +649,40 @@ impl Gemma4Model {
                 }
                 None => vec![1f32; n_e],
             };
-            let gate_up = upload(&b("ffn_gate_up_exps.weight"), None)?;
+            let (gate_up, exp_down) = if want_sparse {
+                if let (Some((gu, go, gn, gb)), Some((dn, doff, dn_n, db))) = (
+                    describe_sparse_exp(&b("ffn_gate_up_exps.weight"), None)?,
+                    describe_sparse_exp(
+                        &b("ffn_down_exps.weight"),
+                        Some(&b("ffn_down_exps.scale")),
+                    )?,
+                ) {
+                    let gu_s = sparse_specs.len();
+                    sparse_specs.push((gn, gb));
+                    sparse_layout.push((go, gn, gb));
+                    let dn_s = sparse_specs.len();
+                    sparse_specs.push((dn_n, db));
+                    sparse_layout.push((doff, dn_n, db));
+                    sparse_layer_ids.push((il, gu_s, dn_s));
+                    (gu, dn)
+                } else {
+                    (
+                        upload(&b("ffn_gate_up_exps.weight"), None)?,
+                        upload(&b("ffn_down_exps.weight"), Some(&b("ffn_down_exps.scale")))?,
+                    )
+                }
+            } else {
+                (
+                    upload(&b("ffn_gate_up_exps.weight"), None)?,
+                    upload(&b("ffn_down_exps.weight"), Some(&b("ffn_down_exps.scale")))?,
+                )
+            };
             if gate_up.n_experts != n_e {
                 return Err(invalid(format!(
                     "gemma4: blk.{il} expert slab count {} != {n_e}",
                     gate_up.n_experts
                 )));
             }
-            let exp_down = upload(&b("ffn_down_exps.weight"), Some(&b("ffn_down_exps.scale")))?;
 
             if std::env::var_os("TALUS_GEMMA4_QTYPES").is_some() && (il == 0 || il == 5) {
                 let qt = |n: &str| by_name.get(n).map_or(0, |t| t.qtype as u8);
@@ -802,14 +900,41 @@ impl Gemma4Model {
         };
         let _ = n_vocab;
 
-        Ok(Gemma4Model {
-            meta,
-            layers,
-            token_embd,
-            output_norm: upload_gains(&host_f32("output_norm.weight")?)?,
-            file,
-            zero_copy,
-        })
+        let (expert_cache, expert_source) = if want_sparse && !sparse_specs.is_empty() {
+            let sc = talus_mem::SparseVmmExpertCache::open(expert_cfg.clone(), &sparse_specs)
+                .map_err(invalid)?;
+            let es = talus_mem::FileExpertSource::open(
+                file.path().unwrap(),
+                sparse_layout,
+                expert_cfg.io,
+            )
+            .map_err(invalid)?;
+            for (il, gu_s, dn_s) in sparse_layer_ids {
+                layers[il].exp_gate_up.dev = sc.layer_base(gu_s) as *mut c_void;
+                layers[il].exp_down.dev = sc.layer_base(dn_s) as *mut c_void;
+            }
+            eprintln!(
+                "gemma4: sparse VMM expert cache active ({} expert tensors, io={})",
+                sparse_specs.len(),
+                expert_cfg.io.as_str()
+            );
+            (Some(sc), Some(es))
+        } else {
+            (None, None)
+        };
+
+        Ok((
+            Gemma4Model {
+                meta,
+                layers,
+                token_embd,
+                output_norm: upload_gains(&host_f32("output_norm.weight")?)?,
+                file,
+                zero_copy,
+            },
+            expert_cache,
+            expert_source,
+        ))
     }
 }
 

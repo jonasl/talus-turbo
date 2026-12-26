@@ -869,7 +869,8 @@ pub struct Gemma4Engine {
     /// single-session serve path).  All pool/position access goes through it.
     sessions: Vec<SessionKV>,
     pub kv_ledger: KvPoolLedger,
-    pub expert_cache: Option<talus_mem::SparseVmmExpertCache>,
+    pub expert_cache: std::sync::Mutex<Option<talus_mem::SparseVmmExpertCache>>,
+    pub expert_source: std::sync::Mutex<Option<talus_mem::FileExpertSource>>,
     pub expert_cache_cfg: talus_mem::ExpertCacheConfig,
     cur: usize,
     sc: Scratch,
@@ -1074,7 +1075,12 @@ impl Gemma4Engine {
         let tk = kb.lib().clone();
         let ctx = kb.raw_ctx();
         let stream = kb.stream().raw as tk_stream;
-        let model = Gemma4Model::load(&opts.model_path, opts.device)?;
+        let expert_cache_cfg = opts
+            .expert_cache_config
+            .clone()
+            .unwrap_or_else(talus_mem::ExpertCacheConfig::from_env);
+        let (model, expert_cache, expert_source) =
+            Gemma4Model::load_with_expert_cache(&opts.model_path, opts.device, &expert_cache_cfg)?;
         // Grouped MoE prefill (P2) has two bodies: the MMQ pair (needs a tile
         // fit on both routed products; the library's own fit test) and the
         // vendored f16 WMMA routed GEMM (P6).  QAT smart-Q4_0 experts miss
@@ -1139,7 +1145,7 @@ impl Gemma4Engine {
         // (the f16 WMMA body reads the raw slabs); a Q4_0 pair never fits MMQ.
         let mut dn_pad: Vec<DevBuf> = Vec::new();
         let mut dn_kpad = 0usize;
-        if mmq_fits {
+        if mmq_fits && expert_cache.is_none() {
             let (f, h, ne) = (
                 model.meta.n_ffn_expert,
                 model.meta.n_embd,
@@ -1297,7 +1303,7 @@ impl Gemma4Engine {
             std::sync::Arc::new(encode_gemma4_parked_payload),
             std::sync::Arc::new(decode_gemma4_parked_payload),
         );
-        let expert_cache_cfg = opts.expert_cache_config.clone().unwrap_or_default();
+        let has_sparse_experts = expert_cache.is_some();
         let mut eng = Self {
             attn_layer_t: 0.0,
             mlp_layer_t: 0.0,
@@ -1327,7 +1333,8 @@ impl Gemma4Engine {
                 pinned: false,
             }],
             kv_ledger,
-            expert_cache: None,
+            expert_cache: std::sync::Mutex::new(expert_cache),
+            expert_source: std::sync::Mutex::new(expert_source),
             expert_cache_cfg,
             cur: 0,
             sc,
@@ -1363,7 +1370,7 @@ impl Gemma4Engine {
                 .is_some_and(|v| v == "0"),
             dn_pad,
             dn_kpad,
-            mmq_ok: mmq_fits,
+            mmq_ok: mmq_fits && !has_sparse_experts,
             mtp: None,
             mem_dirty: false,
             conv_cache,
@@ -1920,14 +1927,18 @@ impl Gemma4Engine {
     /// Live MoE expert-cache statistics (honest `reclaimable_bytes = 0` when eager/non-VMM).
     pub fn expert_cache_stats(&self) -> talus_mem::ExpertCacheStats {
         self.expert_cache
-            .as_ref()
-            .map(talus_mem::SparseVmmExpertCache::stats)
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(talus_mem::SparseVmmExpertCache::stats))
             .unwrap_or_default()
     }
 
     /// Reclaims up to `target_bytes` of cold unpinned VMM expert chunks (`ShedClass::ExpertCache`).
     pub fn shrink_expert_cache(&mut self, target_bytes: u64) -> u64 {
-        let Some(ref mut ec) = self.expert_cache else {
+        let Ok(mut guard) = self.expert_cache.lock() else {
+            return 0;
+        };
+        let Some(ref mut ec) = *guard else {
             return 0;
         };
         let rep = ec.evict_coldest(target_bytes);
@@ -6617,7 +6628,38 @@ impl Gemma4Engine {
         if !dev_combine {
             unsafe { hip_sys::hipMemset(self.sc.eo.as_mut_ptr(), 0, (t * K_TOP_K * h * 4) as _) };
         }
-        if self.moe_grouped && t >= group_min_tok() {
+        let mut sparse_pinned = false;
+        {
+            let mut ec_g = self.expert_cache.lock().unwrap();
+            let mut es_g = self.expert_source.lock().unwrap();
+            if let (Some(ec), Some(es)) = (ec_g.as_mut(), es_g.as_mut()) {
+                let n_ids = t * K_TOP_K;
+                let mut h_ids = vec![0i32; n_ids];
+                unsafe {
+                    let _ = hip_sys::hipMemcpyAsync(
+                        h_ids.as_mut_ptr() as *mut c_void,
+                        self.sc.ids.as_ptr(),
+                        n_ids * 4,
+                        hip_sys::hipMemcpyDeviceToHost,
+                        self.stream as _,
+                    );
+                    let _ = hip_sys::hipStreamSynchronize(self.stream as _);
+                }
+                h_ids.sort_unstable();
+                h_ids.dedup();
+                ec.pin_layer(2 * il);
+                ec.pin_layer(2 * il + 1);
+                sparse_pinned = true;
+                let r_gu = ec.ensure_experts(2 * il, &h_ids, es);
+                let r_dn = r_gu.and_then(|_| ec.ensure_experts(2 * il + 1, &h_ids, es));
+                if let Err(err) = r_dn {
+                    ec.unpin_layer(2 * il);
+                    ec.unpin_layer(2 * il + 1);
+                    return Err(invalid(err));
+                }
+            }
+        }
+        let exp_res = if self.moe_grouped && t >= group_min_tok() {
             // P2: expert-sorted rows through two grouped MMQ products — one
             // launch per projection instead of 2t `tk_mmvq_ids` calls.
             self.experts_grouped(
@@ -6630,10 +6672,22 @@ impl Gemma4Engine {
                 } else {
                     self.sc.xh.as_mut_ptr()
                 },
-            )?;
+            )
         } else {
-            self.experts_pertoken(il, t)?;
+            self.experts_pertoken(il, t)
+        };
+        if sparse_pinned {
+            unsafe {
+                let _ = hip_sys::hipStreamSynchronize(self.stream as _);
+            }
+            if let Ok(mut ec_g) = self.expert_cache.lock() {
+                if let Some(ec) = ec_g.as_mut() {
+                    ec.unpin_layer(2 * il);
+                    ec.unpin_layer(2 * il + 1);
+                }
+            }
         }
+        exp_res?;
         if ph_probe {
             unsafe { hip_sys::hipDeviceSynchronize() };
             eprintln!(
