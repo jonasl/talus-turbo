@@ -1358,11 +1358,11 @@ pub fn validate_expert_and_arena_options(o: &Q4CliOptions) -> Result<(), (i32, S
 
 /// Step 3f: validate `--kv`, `--ple-io`, and `--pcie-mode` values.
 pub fn validate_kv_and_ple_options(o: &Q4CliOptions) -> Result<(), (i32, String)> {
-    if !matches!(o.kv.as_str(), "fp16" | "int8" | "q4_0" | "k8v4") {
+    if talus_core_api::KvFormat::parse(&o.kv).is_err() {
         return Err((
             2,
             format!(
-                "talus generate: unknown --kv value '{}' (expected fp16, int8, q4_0, or k8v4)",
+                "talus generate: unknown --kv value '{}' (expected fp16, int8, q4_0, k8v4, rht_k4v4, rht_k4v2, or rht_k2v2)",
                 o.kv
             ),
         ));
@@ -1906,7 +1906,10 @@ mod tests {
 
         o.kv = "badkv".to_string();
         assert!(validate_kv_and_ple_options(&o).is_err());
-        o.kv = "k8v4".to_string();
+        for valid in ["rht_k4v4", "rht_k4v2", "rht_k2v2", "k8v4"] {
+            o.kv = valid.to_string();
+            assert!(validate_kv_and_ple_options(&o).is_ok());
+        }
         o.ple_io = "badio".to_string();
         assert!(validate_kv_and_ple_options(&o).is_err());
         o.ple_io = "ram".to_string();
