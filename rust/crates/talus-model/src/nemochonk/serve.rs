@@ -50,6 +50,7 @@ struct NemochonkCli {
     max_chunk: usize,
     batch: usize,
     kv_config: talus_mem::KvConfig,
+    conv_cache_config: talus_state::ConvCacheCliConfig,
     kv_format: u32,
     mtp_gguf: Option<PathBuf>,
     mtp_depth: usize,
@@ -83,6 +84,7 @@ fn parse_args(argv: &[String]) -> Result<NemochonkCli, String> {
     let mut max_chunk: usize = 2048;
     let mut batch: usize = 1;
     let mut kv_config = talus_mem::KvConfig::default();
+    let mut conv_cache_config = talus_state::ConvCacheCliConfig::from_env();
     let mut mtp_gguf: Option<PathBuf> = None;
     let mut mtp_depth: Option<usize> = None;
     let mut mtp_draft_vocab: usize = 49152;
@@ -161,6 +163,12 @@ fn parse_args(argv: &[String]) -> Result<NemochonkCli, String> {
                     .clamp(1, MAX_BATCH_SLOTS);
             }
             _ if talus_mem::parse_kv_arg("talus-nemochonk", argv, &mut i, &mut kv_config)? => {}
+            _ if talus_state::parse_conv_cache_arg(
+                "talus-nemochonk",
+                argv,
+                &mut i,
+                &mut conv_cache_config,
+            )? => {}
             "--mtp-gguf" => {
                 mtp_gguf = Some(PathBuf::from(next(&mut i, a)?));
             }
@@ -379,6 +387,7 @@ fn parse_args(argv: &[String]) -> Result<NemochonkCli, String> {
         max_chunk,
         batch,
         kv_config,
+        conv_cache_config,
         kv_format,
         mtp_gguf,
         mtp_depth,
@@ -3652,6 +3661,7 @@ pub fn run(argv: &[String], parse_ids: fn(&str) -> Result<Vec<i32>, String>) -> 
         kv_format: cfg.kv_format,
         kv_idle_evict_s: cfg.kv_config.idle_evict_s,
         kv_config: Some(cfg.kv_config.clone()),
+        conv_cache_config: Some(cfg.conv_cache_config.clone()),
         mtp_gguf: cfg.mtp_gguf.clone(),
         mtp_draft_vocab: cfg.mtp_draft_vocab,
         mtp_draft_vocab_en: cfg.mtp_draft_vocab_en,

@@ -144,6 +144,8 @@ pub struct NemochonkOptions {
     pub kv_idle_evict_s: u64,
     /// Optional unified KV config (`talus_mem::kv::KvConfig`); drives growth policy & pooling.
     pub kv_config: Option<talus_mem::KvConfig>,
+    /// Optional unified RAM+disk+async conversation cache config.
+    pub conv_cache_config: Option<talus_state::ConvCacheCliConfig>,
     /// Optional path to NemoChonk MTP GGUF (`--mtp-gguf PATH`).
     pub mtp_gguf: Option<PathBuf>,
     /// Draft vocabulary size used for MTP LM head (`0` = full `n_vocab`, default `49152`).
@@ -189,6 +191,7 @@ impl Default for NemochonkOptions {
             kv_format: 0,
             kv_idle_evict_s: 0,
             kv_config: None,
+            conv_cache_config: None,
             mtp_gguf: None,
             mtp_draft_vocab: 49152,
             mtp_draft_vocab_en: true,
@@ -598,12 +601,73 @@ struct GdpSnapshot {
 
 /// Complete parked conversation payload (GDP states + MQA K/V/idx + optional MTP K/V/idx + pending_h)
 /// managed by [`talus_state::ConversationCache`] for LRU resume or atomic `SAVE`/`RESTORE`.
+#[derive(Clone)]
 struct ParkedPayload {
     gdp_payload: Vec<u8>,
     mqa_kv: Vec<u8>,
     mtp_kv: Option<Vec<u8>>,
     mtp_kv_start: usize,
     pending_h: Option<Vec<u8>>,
+}
+
+fn encode_nemo_parked_payload(p: &ParkedPayload) -> std::result::Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(p.payload_bytes() + 40);
+    let push_u64 = |buf: &mut Vec<u8>, v: u64| buf.extend_from_slice(&v.to_le_bytes());
+    push_u64(&mut out, p.mtp_kv_start as u64);
+    push_u64(&mut out, p.gdp_payload.len() as u64);
+    out.extend_from_slice(&p.gdp_payload);
+    push_u64(&mut out, p.mqa_kv.len() as u64);
+    out.extend_from_slice(&p.mqa_kv);
+    let mtp_b = p.mtp_kv.as_deref().unwrap_or(&[]);
+    push_u64(&mut out, mtp_b.len() as u64);
+    out.extend_from_slice(mtp_b);
+    let ph_b = p.pending_h.as_deref().unwrap_or(&[]);
+    push_u64(&mut out, ph_b.len() as u64);
+    out.extend_from_slice(ph_b);
+    Ok(out)
+}
+
+fn decode_nemo_parked_payload(raw: &[u8]) -> std::result::Result<ParkedPayload, String> {
+    let mut cur = 0usize;
+    let take = |cur: &mut usize, n: usize| -> std::result::Result<&[u8], String> {
+        if *cur + n > raw.len() {
+            return Err("truncated nemochonk parked payload".into());
+        }
+        let s = &raw[*cur..*cur + n];
+        *cur += n;
+        Ok(s)
+    };
+    let take_u64 = |cur: &mut usize| -> std::result::Result<u64, String> {
+        let b = take(cur, 8)?;
+        Ok(u64::from_le_bytes(b.try_into().unwrap()))
+    };
+    let mtp_kv_start = take_u64(&mut cur)? as usize;
+    let gdp_len = take_u64(&mut cur)? as usize;
+    let gdp_payload = take(&mut cur, gdp_len)?.to_vec();
+    let mqa_len = take_u64(&mut cur)? as usize;
+    let mqa_kv = take(&mut cur, mqa_len)?.to_vec();
+    let mtp_len = take_u64(&mut cur)? as usize;
+    let mtp_kv = if mtp_len > 0 {
+        Some(take(&mut cur, mtp_len)?.to_vec())
+    } else {
+        None
+    };
+    let ph_len = take_u64(&mut cur)? as usize;
+    let pending_h = if ph_len > 0 {
+        Some(take(&mut cur, ph_len)?.to_vec())
+    } else {
+        None
+    };
+    if cur != raw.len() {
+        return Err("trailing bytes in nemochonk parked payload".into());
+    }
+    Ok(ParkedPayload {
+        gdp_payload,
+        mqa_kv,
+        mtp_kv,
+        mtp_kv_start,
+        pending_h,
+    })
 }
 
 impl ParkedPayload {
@@ -1069,7 +1133,7 @@ pub struct NemochonkEngine {
     tree_path_d: DevBuf,
 
     // Shared parked LRU conversation cache in host RAM (talus-state)
-    conv_cache: talus_state::ConversationCache<ParkedPayload>,
+    conv_cache: talus_state::TieredConvCache<ParkedPayload>,
 
     // Optional zero-overhead-when-off HIP-event prefill stage profiler (`TALUS_NEMOCHONK_PF_PROF=1`)
     pf_prof: Option<std::cell::RefCell<PfEvProf>>,
@@ -2008,23 +2072,28 @@ impl NemochonkEngine {
             tree_parent_d,
             tree_mask_d,
             tree_path_d,
-            conv_cache: talus_state::ConversationCache::new(talus_state::ConvCacheConfig {
-                max_bytes: std::env::var("TALUS_CONV_CACHE_MIB")
-                    .ok()
-                    .and_then(|v| v.parse::<usize>().ok())
-                    .unwrap_or(1024)
-                    .saturating_mul(1024 * 1024),
-                max_slots: std::env::var("TALUS_CONV_CACHE_SLOTS")
-                    .ok()
-                    .and_then(|v| v.parse::<usize>().ok())
-                    .unwrap_or(8),
-                min_tokens: 256,
-                min_free_bytes: std::env::var("TALUS_CONV_CACHE_MIN_FREE_MIB")
-                    .ok()
-                    .and_then(|v| v.parse::<u64>().ok())
-                    .unwrap_or(2560)
-                    .saturating_mul(1024 * 1024),
-            }),
+            conv_cache: {
+                let cc_cfg = opt
+                    .conv_cache_config
+                    .clone()
+                    .unwrap_or_else(talus_state::ConvCacheCliConfig::from_env);
+                let ident = talus_state::disk::DiskIdentity {
+                    hash: talus_state::fnv64(
+                        format!(
+                            "nemochonk:{}:{}:{}:{}:{}",
+                            hp.n_layer, hp.n_embd, hp.n_head, hp.head_dim, opt.kv_format
+                        )
+                        .as_bytes(),
+                    ),
+                    desc: format!("nemochonk-L{}-kv{}", hp.n_layer, opt.kv_format),
+                };
+                talus_state::TieredConvCache::from_cli_config(
+                    &cc_cfg,
+                    ident,
+                    std::sync::Arc::new(encode_nemo_parked_payload),
+                    std::sync::Arc::new(decode_nemo_parked_payload),
+                )
+            },
             pf_prof: (std::env::var("TALUS_NEMOCHONK_PF_PROF").as_deref() == Ok("1"))
                 .then(|| std::cell::RefCell::new(PfEvProf::new())),
             check_finite_layers: std::env::var("TALUS_NEMOCHONK_CHECK_FINITE_LAYERS").as_deref()
@@ -2634,7 +2703,7 @@ impl NemochonkEngine {
     /// Evicts oldest unpinned parked conversations until at least `target_bytes` are freed
     /// (`0` = all unpinned). Returns exact bytes freed.
     pub fn shrink_conv_cache(&mut self, target_bytes: usize) -> usize {
-        let freed = self.conv_cache.evict_unpinned_bytes(target_bytes);
+        let freed = self.conv_cache.evict_unpinned_bytes(target_bytes, true);
         if freed > 0 {
             self.mem_dirty = true;
         }
@@ -3445,33 +3514,30 @@ impl NemochonkEngine {
             }
         }
 
-        // 3. Parked host-RAM LRU conversation cache search (if no live session matched better).
-        let best_parked = self
-            .conv_cache
-            .find_best_prefix(prompt, Some(img_keys), |n| !splits_img_span(prompt, n))
-            .filter(|m| {
-                let entry = &self.conv_cache.entries()[m.index];
-                !(m.matched_tokens == prompt.len() && entry.payload.pending_h.is_none())
-            });
+        // 3. Tiered host-RAM + DiskCache conversation cache search (if no live session matched better).
         let best_live_len = best.map_or(0, |(_, _, n)| n);
-        if let Some(m) = best_parked {
-            if m.matched_tokens > best_live_len {
-                let p_len = m.matched_tokens;
-                // Park outgoing live session first if worthwhile so we don't lose its conversation.
+        if let Some((tokens, keys, payload, _from_disk)) =
+            self.conv_cache
+                .find_and_restore_tiered(prompt, Some(img_keys), |n| {
+                    n > best_live_len && !splits_img_span(prompt, n)
+                })
+        {
+            let p_len = tokens.len();
+            if !(p_len == prompt.len() && payload.pending_h.is_none()) {
                 let _ = self.park_session_if_worthwhile(session);
-                // Re-find after potential eviction triggered by parking the outgoing session.
-                if let Some(re) = self
-                    .conv_cache
-                    .find_best_prefix(prompt, Some(img_keys), |n| !splits_img_span(prompt, n))
-                    .filter(|cand| cand.matched_tokens == p_len)
-                {
-                    if let Some(entry) = self.conv_cache.take(re.index) {
-                        self.restore_parked_into_session(session, &entry, img_keys)?;
-                        let _ = self.conv_cache.insert_with_admission(entry, None, true);
-                        self.mem_dirty = true;
-                        return Ok(p_len);
-                    }
-                }
+                let payload_bytes = payload.payload_bytes();
+                let entry = talus_state::ParkedEntry {
+                    tokens,
+                    img_keys: keys,
+                    payload,
+                    payload_bytes,
+                    pinned: false,
+                    last_used: 0,
+                };
+                self.restore_parked_into_session(session, &entry, img_keys)?;
+                let _ = self.conv_cache.insert_with_admission(entry, None, true);
+                self.mem_dirty = true;
+                return Ok(p_len);
             }
         }
 
