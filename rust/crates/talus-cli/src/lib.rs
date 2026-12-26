@@ -187,6 +187,8 @@ pub struct CliConfig {
     pub kv_explicit: bool,
     /// Parsed canonical KV format when `--kv` was explicitly passed (`None` = engine default / fp32).
     pub kv_format: Option<talus_core_api::KvFormat>,
+    /// Unified KV configuration parsed via `talus_mem::parse_kv_arg`.
+    pub kv_config: talus_mem::KvConfig,
     /// Laguna: teacher-forced decode tokens at end of prompt (`--force-decode <F>`, default `0`).
     pub force_decode: i32,
     /// Laguna: dump only forced-decode rows to `--dump-logits` (`--dump-decode-only`).
@@ -302,6 +304,7 @@ impl Default for CliConfig {
             kv_q8: true,
             kv_explicit: false,
             kv_format: None,
+            kv_config: talus_mem::KvConfig::default(),
             force_decode: 0,
             dump_decode_only: false,
             verify_test: 0,
@@ -446,6 +449,18 @@ where
     };
 
     while i < argv.len() {
+        if talus_mem::parse_kv_arg("talus-cli", &argv, &mut i, &mut cfg.kv_config)? {
+            cfg.kv_pool_tokens = cfg.kv_config.pool_tokens as i32;
+            cfg.kv_idle_evict_s = cfg.kv_config.idle_evict_s as i32;
+            cfg.kv_grow = cfg.kv_config.elastic_grow();
+            if cfg.kv_config.format_explicit {
+                cfg.kv_explicit = true;
+                cfg.kv_format = cfg.kv_config.format;
+                cfg.kv_q8 = cfg.kv_config.format == Some(talus_core_api::KvFormat::Int8);
+            }
+            i += 1;
+            continue;
+        }
         let a = argv[i].as_str();
         match a {
             "-h" | "--help" => {
@@ -474,14 +489,6 @@ where
                     cfg.max_context = parse_i32_arg(a, &v)?;
                     cfg.ctx_explicit = true;
                 }
-            }
-            "--kv-pool-tokens" => {
-                let v = next_val(&mut i, a)?;
-                cfg.kv_pool_tokens = parse_i32_arg(a, &v)?;
-            }
-            "--kv-idle-evict" => {
-                let v = next_val(&mut i, a)?;
-                cfg.kv_idle_evict_s = parse_i32_arg(a, &v)?;
             }
             "--chunk" | "--prefill" => {
                 let v = next_val(&mut i, a)?;
@@ -717,12 +724,6 @@ where
             "--batch-mtp" => {
                 cfg.batch_mtp = true;
             }
-            "--kv-grow" => {
-                cfg.kv_grow = true;
-            }
-            "--no-kv-grow" => {
-                cfg.kv_grow = false;
-            }
             "--ubatch" => {
                 let v = next_val(&mut i, a)?;
                 cfg.ubatch = parse_i32_arg(a, &v)?;
@@ -730,18 +731,6 @@ where
             "--generate" => {
                 let v = next_val(&mut i, a)?;
                 cfg.generate = parse_i32_arg(a, &v)?;
-            }
-            "--kv" => {
-                let v = next_val(&mut i, a)?;
-                if matches!(v.trim().to_ascii_lowercase().as_str(), "fp32" | "f32") {
-                    cfg.kv_q8 = false;
-                    cfg.kv_format = None;
-                } else {
-                    let parsed = talus_core_api::KvFormat::parse(&v)?;
-                    cfg.kv_q8 = parsed == talus_core_api::KvFormat::Int8;
-                    cfg.kv_format = Some(parsed);
-                }
-                cfg.kv_explicit = true;
             }
             "--force-decode" => {
                 let v = next_val(&mut i, a)?;
@@ -2358,33 +2347,51 @@ pub fn run_gemma4_cli(cfg: &CliConfig, model_path: &Path) -> i32 {
         opts.max_ctx = cfg.max_context.max(256) as usize;
     }
     if cfg.kv_pool_tokens > 0 {
-        // Gemma 4's KV pools are isolated per session.  Split the budget across
-        // session count (n_slots + solo) as each session's *global-layer* row
-        // growth ceiling; fixed SWA rings (TALUS_GEMMA4_RING / _SLOT_RING) and
-        // F16 mirrors sit outside this row cap.  Sessions exceeding their cap
-        // are rejected with `KV pool full` instead of wrapping.
         let n = cfg.kv_pool_tokens as usize;
         let sessions = if cfg.batch_explicit && cfg.batch >= 2 {
             (cfg.batch as usize) + 1
         } else {
             1
         };
-        if let Some(w) =
-            talus_mem::kv_pool::kv_pool_cap_warning("talus-gemma4", opts.max_ctx, n, sessions)
-        {
-            if cfg.ctx_explicit || (n / sessions) < talus_mem::kv_pool::MIN_SESSION_KV_FLOOR {
-                eprintln!("{w}");
+        let elastic = cfg.kv_grow;
+        if elastic {
+            // Dynamic shared KV pool: any single session may grow up to min(max_ctx, pool_tokens)
+            // while Gemma4Engine enforces sum(resident_caps) <= pool_tokens with LRU eviction.
+            opts.kv_growth_cap = opts.max_ctx.min(n);
+        } else {
+            if let Some(w) =
+                talus_mem::kv_pool::kv_pool_cap_warning("talus-gemma4", opts.max_ctx, n, sessions)
+            {
+                if cfg.ctx_explicit || (n / sessions) < talus_mem::kv_pool::MIN_SESSION_KV_FLOOR {
+                    eprintln!("{w}");
+                }
             }
+            opts.kv_growth_cap = talus_mem::kv_pool::per_session_kv_cap(opts.max_ctx, n, sessions);
         }
-        opts.kv_growth_cap = talus_mem::kv_pool::per_session_kv_cap(opts.max_ctx, n, sessions);
     }
     if cfg.kv_explicit {
         opts.kv_format = cfg.kv_format;
     }
-    opts.kv_grow = cfg.kv_grow;
+    opts.kv_grow = cfg.kv_pool_tokens > 0 && cfg.kv_grow;
     if cfg.kv_idle_evict_s > 0 {
         opts.kv_idle_evict_s = cfg.kv_idle_evict_s as u64;
     }
+    if !opts.kv_grow {
+        opts.kv_pool_rows = if opts.kv_growth_cap > 0 {
+            opts.kv_growth_cap
+        } else {
+            opts.max_ctx
+        };
+    }
+    opts.kv_config = Some(talus_mem::KvConfig {
+        format: cfg.kv_format,
+        format_explicit: cfg.kv_explicit,
+        pool_tokens: cfg.kv_pool_tokens.max(0) as usize,
+        grow: Some(opts.kv_grow),
+        growth: cfg.kv_config.growth,
+        idle_evict_s: cfg.kv_idle_evict_s.max(0) as u64,
+        resident_tokens: cfg.kv_config.resident_tokens,
+    });
     if cfg.chunk > 0 {
         opts.chunk = cfg.chunk as usize;
     }

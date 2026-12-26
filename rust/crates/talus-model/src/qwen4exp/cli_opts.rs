@@ -77,6 +77,8 @@ pub struct Q4CliOptions {
     pub kv_grow: bool,
     pub kv_pool_tokens: i64,
     pub kv_idle_evict_s: i64,
+    /// Unified KV configuration parsed via `talus_mem::parse_kv_arg`.
+    pub kv_config: talus_mem::KvConfig,
     pub dump_residual: String,
     pub dump_mixed: String,
     pub dump_layers: String,
@@ -269,6 +271,7 @@ impl Default for Q4CliOptions {
             kv_grow: false,
             kv_pool_tokens: 0,
             kv_idle_evict_s: 0,
+            kv_config: talus_mem::KvConfig::default(),
             dump_residual: String::new(),
             dump_mixed: String::new(),
             dump_layers: String::new(),
@@ -452,7 +455,23 @@ impl Q4CliOptions {
             Ok(argv[*idx].as_ref().to_string())
         };
 
+        let argv_owned: Vec<String> = argv.iter().map(|s| s.as_ref().to_string()).collect();
         while i < argv.len() {
+            if talus_mem::parse_kv_arg("talus generate", &argv_owned, &mut i, &mut o.kv_config)
+                .map_err(|e| (2, e))?
+            {
+                if let Some(fmt) = o.kv_config.format {
+                    o.kv = fmt.as_str().to_string();
+                } else if o.kv_config.format_explicit {
+                    o.kv = "fp32".to_string();
+                }
+                o.kv_resident = o.kv_config.resident_tokens;
+                o.kv_grow = o.kv_config.elastic_grow();
+                o.kv_pool_tokens = o.kv_config.pool_tokens as i64;
+                o.kv_idle_evict_s = o.kv_config.idle_evict_s as i64;
+                i += 1;
+                continue;
+            }
             let a = argv[i].as_ref();
             match a {
                 "--help" | "-h" => return Ok(CliOutcome::Help),
@@ -543,14 +562,6 @@ impl Q4CliOptions {
                 }
                 "--ple-delay-us" => o.ple_delay_us = c_atof(&next(&mut i, "--ple-delay-us")?),
                 "--ple-sync-submit" => o.ple_sync_submit = true,
-                "--kv" => o.kv = next(&mut i, "--kv")?,
-                "--kv-resident" => o.kv_resident = c_atoll(&next(&mut i, "--kv-resident")?),
-                "--kv-grow" => o.kv_grow = true,
-                "--no-kv-grow" => o.kv_grow = false,
-                "--kv-pool-tokens" => {
-                    o.kv_pool_tokens = c_atoll(&next(&mut i, "--kv-pool-tokens")?)
-                }
-                "--kv-idle-evict" => o.kv_idle_evict_s = c_atoll(&next(&mut i, "--kv-idle-evict")?),
                 "--stream-token" => o.stream_token = true,
                 "--check-logits" => o.check_logits = true,
                 "--cpu-oracle-q8-0" => o.cpu_oracle_q8_0 = true,

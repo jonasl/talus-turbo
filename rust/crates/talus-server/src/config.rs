@@ -650,8 +650,7 @@ impl ServerConfig {
                     Some(kv.idle_evict_s.to_string()),
                 );
             }
-            // --kv <format>: qwen4exp and nemochonk accept fp16|int8|q4_0|k8v4; gemma4's parser
-            // (serve_main) has no --kv flag, so skip it there.
+            // --kv <format>: all four engines parse via `talus_mem::parse_kv_arg`.
             if kv.format != "auto" && kind_supports_kv_format(self.engine_kind) {
                 push_engine_flag(&mut self.engine_args, "--kv", Some(kv.format.clone()));
             }
@@ -820,7 +819,7 @@ impl ServerConfig {
 fn kind_supports_kv_format(kind: EngineKind) -> bool {
     matches!(
         kind,
-        EngineKind::Qwen4Exp | EngineKind::NemoChonk | EngineKind::Inkling2
+        EngineKind::Qwen4Exp | EngineKind::NemoChonk | EngineKind::Gemma4 | EngineKind::Inkling2
     )
 }
 
@@ -1825,6 +1824,10 @@ impl ServerConfig {
                 | "--kv-Auto"
                 | "--kv-resident"
                 | "--kv-pool-tokens"
+                | "--kv-grow-policy"
+                | "--kv-grow-step"
+                | "--kv-grow-initial"
+                | "--kv-retain-rows"
                 | "--kv-idle-evict"
                 | "--batch"
                 | "--slots"

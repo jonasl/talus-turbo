@@ -388,8 +388,8 @@ fn gemma4_sections_emit_canonical_args() {
     assert!(has_pair(a, "--kv-pool-tokens", "8192"));
     assert!(has_flag(a, "--kv-grow"));
     assert!(has_pair(a, "--kv-idle-evict", "5"));
-    // gemma4's parser has no --kv format switch: the value stays in the config, out of the args
-    assert!(!has_flag(a, "--kv"));
+    // gemma4 now parses --kv via the shared talus_mem::parse_kv_arg parser
+    assert!(has_pair(a, "--kv", "k8v4"));
     // no expert-cache flags on gemma4 either
     assert!(!has_flag(a, "--expert-cache") && !has_flag(a, "--mmap-experts"));
     // drafter "none" -> --no-mtp (gemma4 parses it); depth and weights in their gemma4 spellings

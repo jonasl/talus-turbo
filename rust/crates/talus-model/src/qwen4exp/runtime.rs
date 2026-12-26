@@ -6515,7 +6515,21 @@ impl StandaloneServeAdapter {
         need_cells: i64,
     ) -> Result<Vec<usize>, String> {
         let mut evicted = Vec::new();
-        if rt.objects.kv_pool.reserve_lane(target_lane, need_cells)? {
+        let held = rt.objects.kv_pool.lane_held_cells(target_lane) as usize;
+        let max_cap = rt.objects.kv_pool.pool_stats(0).0 as usize;
+        let align = rt.objects.kv_pool.chunk_cells().max(1) as usize;
+        let planned_cells = talus_mem::plan_kv_growth(
+            rt.plan.opts.kv_config.growth,
+            held,
+            need_cells.max(0) as usize,
+            max_cap.max(need_cells.max(0) as usize),
+            align,
+        ) as i64;
+        if rt
+            .objects
+            .kv_pool
+            .reserve_lane(target_lane, planned_cells)?
+        {
             return Ok(evicted);
         }
         // Gather idle, unpinned, non-target lanes holding KV cells, oldest `last_active` first.
@@ -6550,7 +6564,11 @@ impl StandaloneServeAdapter {
                     let _ = rt.reset_slot(idx);
                     evicted.push(idx);
                 }
-                if rt.objects.kv_pool.reserve_lane(target_lane, need_cells)? {
+                if rt
+                    .objects
+                    .kv_pool
+                    .reserve_lane(target_lane, planned_cells)?
+                {
                     reserved = true;
                     break;
                 }

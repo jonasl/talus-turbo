@@ -515,7 +515,7 @@ impl Q4EnginePlan {
             kv_shared_vram: self.opts.kv_pool_tokens > 0 && self.opts.kv_resident <= 0,
             kv_elastic: self.opts.kv_grow && self.opts.kv_pool_tokens <= 0,
             kv_resident: self.opts.kv_resident,
-            kv_int8_rotate: self.opts.kv == "int8_rot",
+            kv_int8_rotate: false,
             borrow_rope: false,
             page_size: self.model_cfg.idx_block.max(1),
         }
@@ -625,6 +625,9 @@ impl Q4EnginePlan {
                 self.opts.kv_pool_tokens,
                 self.opts.kv_grow,
             )?;
+            if self.opts.kv_config.growth.retain_rows > 0 {
+                kv_pool.set_retain_rows(self.opts.kv_config.growth.retain_rows);
+            }
         }
         let mut objects = Q4EngineObjects {
             weights,
