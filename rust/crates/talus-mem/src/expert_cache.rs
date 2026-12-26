@@ -745,6 +745,95 @@ impl ExpertCacheArena {
         }
     }
 
+    /// Number of currently resident `(layer, expert)` entries.
+    pub fn resident_count(&self) -> usize {
+        self.residency
+            .iter()
+            .filter(|&&s| s != NOT_RESIDENT)
+            .count()
+    }
+
+    /// Physical VMM bytes safely reclaimable right now (excludes pinned layers and `min_slots`).
+    /// Returns `0` honestly on monolithic non-VMM arenas.
+    pub fn reclaimable_bytes(&self, min_slots: usize) -> u64 {
+        if !self.evict_enabled || !self.is_vmm() {
+            return 0;
+        }
+        let resident = self.resident_count();
+        if resident <= min_slots {
+            return 0;
+        }
+        let ne = self.n_expert.max(1) as usize;
+        let g = self.chunk_gran as u64;
+        if g == 0 {
+            return 0;
+        }
+        // Track how many pinned resident slots overlap each VMM chunk.
+        let mut pinned_refs = vec![0i32; self.chunk_refs.len()];
+        for (at, &slot) in self.residency.iter().enumerate() {
+            if slot == NOT_RESIDENT {
+                continue;
+            }
+            let layer = at / ne;
+            if layer < self.pins.len() && self.pins[layer] > 0 {
+                if let Some((b0, b1)) = self.slot_byte_span(slot) {
+                    let vc0 = (b0 / g) as usize;
+                    let vc1 = (b1.div_ceil(g) as usize).min(pinned_refs.len());
+                    for r in &mut pinned_refs[vc0..vc1] {
+                        *r += 1;
+                    }
+                }
+            }
+        }
+        let evictable_chunks = self
+            .chunk_refs
+            .iter()
+            .zip(pinned_refs.iter())
+            .filter(|&(&refs, &prefs)| refs > 0 && prefs == 0)
+            .count() as u64;
+        evictable_chunks.saturating_mul(g)
+    }
+
+    /// Selects and evicts the single coldest unpinned resident expert not present in
+    /// `(protected_layer, protected_experts)`, returning its freed slot index (if any).
+    ///
+    /// Shares the exact same LRU `stamps`, `pins`, `release_slot_mapping()`, and `free_list`
+    /// invariants as [`Self::evict_coldest`] so full-cache misses cannot corrupt VMM accounting.
+    pub fn evict_one_for_miss(
+        &mut self,
+        protected_layer: i64,
+        protected_experts: &[i32],
+    ) -> Option<i32> {
+        let ne = self.n_expert.max(1) as usize;
+        let victim_at = (0..self.residency.len())
+            .filter_map(|at| {
+                let slot = self.residency[at];
+                if slot == NOT_RESIDENT {
+                    return None;
+                }
+                let layer = (at / ne) as i64;
+                let expert = (at % ne) as i32;
+                if (layer as usize) < self.pins.len() && self.pins[layer as usize] > 0 {
+                    return None;
+                }
+                if layer == protected_layer && protected_experts.contains(&expert) {
+                    return None;
+                }
+                let stamp = self.stamps.get(at).copied().unwrap_or(0);
+                Some((stamp, slot, at))
+            })
+            .min_by_key(|&(stamp, slot, _)| (stamp, slot))
+            .map(|(_, _, at)| at)?;
+
+        let slot = self.residency[victim_at];
+        self.residency[victim_at] = NOT_RESIDENT;
+        if victim_at < self.stamps.len() {
+            self.stamps[victim_at] = 0;
+        }
+        let _ = self.release_slot_mapping(slot);
+        Some(slot)
+    }
+
     /// Evicts coldest unpinned resident experts until at least `target_bytes` of **real physical
     /// VMM memory** have been unmapped and returned to the OS (`target_bytes == 0` = no-op).
     ///
@@ -830,6 +919,24 @@ mod tests {
         // Non-VMM monolithic arena cannot release physical pages -> must honestly report 0 bytes!
         assert_eq!(c.evict_coldest(1024), EvictReport::default());
         assert_ne!(c.slot_of(0, 0), NOT_RESIDENT);
+    }
+
+    #[test]
+    fn evict_one_for_miss_uses_lru_and_honors_pins_and_protected() {
+        let mut c = fake(2, 4, 4);
+        let s0 = c.admit(0, 0); // oldest, will be pinned
+        let s1 = c.admit(0, 1); // protected in current call
+        let s2 = c.admit(1, 0); // oldest evictable!
+        let _s3 = c.admit(1, 1);
+        c.touch(1, 1); // fresher than (1, 0)
+        c.pin_layer(0);
+
+        let victim = c.evict_one_for_miss(0, &[1]).expect("should evict (1, 0)");
+        assert_eq!(victim, s2);
+        assert_eq!(c.slot_of(1, 0), NOT_RESIDENT);
+        assert_eq!(c.slot_of(0, 0), s0);
+        assert_eq!(c.slot_of(0, 1), s1);
+        c.unpin_layer(0);
     }
 
     #[test]

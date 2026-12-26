@@ -13,6 +13,7 @@ pub mod kv_vmm;
 pub mod placement;
 pub mod pressure;
 pub mod probe;
+pub mod sparse_expert_cache;
 
 pub use arena::{
     align_up, ArenaMark, KvLayerRegions, KvPoolPlan, PlannedRegion, RecurrentSnapshotPoolPlan,
@@ -42,6 +43,11 @@ pub use probe::{
     conversation_mem_available, conversation_memory_admit, meminfo_kb_bytes, parse_meminfo,
     probe_mem_figures, sample_host_memory, HostMemProbe, HostMemoryReading, LinuxProcMemProbe,
     MeminfoStats, MemoryProbePaths, MemorySource, MockMemProbe, ProcMemFigures,
+};
+pub use sparse_expert_cache::{
+    fadvise_dontneed, parse_expert_cache_arg, ExpertCacheConfig, ExpertCacheMode, ExpertCacheStats,
+    ExpertIoMode, ExpertSource, FileExpertSource, SparseVmmExpertCache,
+    DEFAULT_EXPERT_MIN_FREE_MIB,
 };
 
 /// Crate identifier.
