@@ -276,9 +276,21 @@ pub struct DevMatrix {
     pub n_out: usize,
     pub n_experts: usize,
     pub expert_bytes: usize,
+    /// Direct sparse-VA pointer when backed by `SparseVmmExpertCache` (`0` = use `buf.as_ptr()`).
+    pub sparse_ptr: usize,
 }
 
 impl DevMatrix {
+    /// Device base pointer (sparse VMM base if active, else `buf.as_ptr()`).
+    #[inline]
+    pub fn ptr(&self) -> *const std::ffi::c_void {
+        if self.sparse_ptr != 0 {
+            self.sparse_ptr as *const std::ffi::c_void
+        } else {
+            self.buf.as_ptr()
+        }
+    }
+
     /// Extra device bytes owned by the optional packed decode copy.  The source
     /// matrix remains in `buf` and is counted separately in `total_bytes`.
     pub fn packed_bytes(&self) -> usize {
@@ -481,7 +493,40 @@ fn upload_matrix(
         n_out,
         n_experts,
         expert_bytes,
+        sparse_ptr: 0,
     })
+}
+
+fn describe_sparse_matrix(
+    gm: &GgufModel,
+    name: &str,
+) -> Result<(DevMatrix, usize, u64, usize, usize)> {
+    let (ti, loc) = gm
+        .find_tensor(name)
+        .ok_or_else(|| invalid(format!("inkling2 GGUF missing tensor {name}")))?;
+    let shard = &gm.shards()[loc.shard_idx];
+    let dims = &ti.dims[..ti.n_dims as usize];
+    let n_in = *dims.first().unwrap_or(&0) as usize;
+    let n_out = *dims.get(1).unwrap_or(&1) as usize;
+    let n_experts = *dims.get(2).unwrap_or(&1) as usize;
+    let total_bytes = ti.byte_size as usize;
+    let expert_bytes = if n_experts > 1 {
+        total_bytes / n_experts
+    } else {
+        total_bytes
+    };
+    let abs_off = shard.data_start() + loc.offset;
+    let dm = DevMatrix {
+        buf: DevBuf::empty(),
+        packed: None,
+        qtype: ti.qtype,
+        n_in,
+        n_out,
+        n_experts,
+        expert_bytes,
+        sparse_ptr: 0,
+    };
+    Ok((dm, loc.shard_idx, abs_off, n_experts, expert_bytes))
 }
 
 fn read_f32_host(gm: &GgufModel, name: &str) -> Result<Vec<f32>> {
@@ -558,12 +603,41 @@ fn upload_bf16(gm: &GgufModel, name: &str) -> Result<DevBuf> {
 
 impl Inkling2Weights {
     pub fn load(path: &Path, backend: &FfiKernelBackend) -> Result<Self> {
+        let off = talus_mem::ExpertCacheConfig {
+            mode: talus_mem::ExpertCacheMode::Off,
+            ..talus_mem::ExpertCacheConfig::default()
+        };
+        let (w, _, _) = Self::load_with_expert_cache(path, backend, &off)?;
+        Ok(w)
+    }
+
+    pub fn load_with_expert_cache(
+        path: &Path,
+        backend: &FfiKernelBackend,
+        expert_cfg: &talus_mem::ExpertCacheConfig,
+    ) -> Result<(
+        Self,
+        Option<talus_mem::SparseVmmExpertCache>,
+        Option<talus_mem::AnyExpertSource>,
+    )> {
         if crate::inkling2::fv51::is_fv51_weights(path) {
-            return crate::inkling2::fv51::load_fv51_weights(path);
+            let (w, ec, es) =
+                crate::inkling2::fv51::load_fv51_weights_with_expert_cache(path, expert_cfg)?;
+            return Ok((w, ec, es.map(talus_mem::AnyExpertSource::Single)));
         }
         let gm = GgufModel::open(path)?;
         let meta = Inkling2Meta::from_gguf(gm.meta_shard())?;
         let pack_b = q8_packed_enabled().then_some(backend);
+        let shard_paths: Vec<std::path::PathBuf> = gm
+            .shards()
+            .iter()
+            .filter_map(|s| s.path().map(|p| p.to_path_buf()))
+            .collect();
+        let use_sparse = expert_cfg.mode != talus_mem::ExpertCacheMode::Off
+            && talus_hip::vmm::available()
+            && shard_paths.len() == gm.shards().len();
+        let mut sparse_specs: Vec<(usize, usize)> = Vec::new();
+        let mut shard_layout: Vec<(usize, u64, usize, usize)> = Vec::new();
 
         let mut total_bytes = 0usize;
         let token_embd = upload_matrix(&gm, "token_embd.weight", None)?;
@@ -682,8 +756,22 @@ impl Inkling2Weights {
 
             let (router_w, _) = upload_f32(&gm, &format!("{b}ffn_gate_inp.weight"))?;
             let (router_b, _) = upload_f32(&gm, &format!("{b}exp_probs_b.bias"))?;
-            let exp_gu = upload_matrix(&gm, &format!("{b}ffn_gate_up_exps.weight"), None)?;
-            let exp_dn = upload_matrix(&gm, &format!("{b}ffn_down_exps.weight"), None)?;
+            let (exp_gu, exp_dn) = if use_sparse {
+                let (gu, gs, go, gn, gb) =
+                    describe_sparse_matrix(&gm, &format!("{b}ffn_gate_up_exps.weight"))?;
+                let (dn, ds, doff, dn_n, db) =
+                    describe_sparse_matrix(&gm, &format!("{b}ffn_down_exps.weight"))?;
+                sparse_specs.push((gn, gb));
+                shard_layout.push((gs, go, gn, gb));
+                sparse_specs.push((dn_n, db));
+                shard_layout.push((ds, doff, dn_n, db));
+                (gu, dn)
+            } else {
+                (
+                    upload_matrix(&gm, &format!("{b}ffn_gate_up_exps.weight"), None)?,
+                    upload_matrix(&gm, &format!("{b}ffn_down_exps.weight"), None)?,
+                )
+            };
             let (exp_gu_scale, exp_gu_scale_host) = if gm
                 .find_tensor(&format!("{b}ffn_gate_up_exps.scale"))
                 .is_some()
@@ -751,17 +839,43 @@ impl Inkling2Weights {
             });
         }
 
+        let (expert_cache, expert_source) = if use_sparse && !sparse_specs.is_empty() {
+            let sc = talus_mem::SparseVmmExpertCache::open(expert_cfg.clone(), &sparse_specs)
+                .map_err(invalid)?;
+            let es =
+                talus_mem::ShardedExpertSource::open(&shard_paths, shard_layout, expert_cfg.io)
+                    .map_err(invalid)?;
+            for (il, layer) in layers.iter_mut().enumerate() {
+                if let Inkling2LayerProj::Gguf(ref mut gp) = layer.proj {
+                    gp.exp_gu.sparse_ptr = sc.layer_base(2 * il) as usize;
+                    gp.exp_dn.sparse_ptr = sc.layer_base(2 * il + 1) as usize;
+                }
+            }
+            eprintln!(
+                "inkling2: sparse VMM expert cache active (dense={:.1} MiB, {} expert layers, io={})",
+                total_bytes as f64 / (1024.0 * 1024.0),
+                sparse_specs.len(),
+                expert_cfg.io.as_str()
+            );
+            (Some(sc), Some(talus_mem::AnyExpertSource::Sharded(es)))
+        } else {
+            (None, None)
+        };
         unsafe {
             let _ = hip_sys::hipDeviceSynchronize();
         }
-        Ok(Self {
-            meta,
-            vocab: Inkling2VocabWeights::Gguf { token_embd, output },
-            token_embd_norm,
-            output_norm,
-            output_res_query,
-            layers,
-            total_bytes,
-        })
+        Ok((
+            Self {
+                meta,
+                vocab: Inkling2VocabWeights::Gguf { token_embd, output },
+                token_embd_norm,
+                output_norm,
+                output_res_query,
+                layers,
+                total_bytes,
+            },
+            expert_cache,
+            expert_source,
+        ))
     }
 }

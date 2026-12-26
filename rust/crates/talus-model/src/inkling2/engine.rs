@@ -1112,7 +1112,7 @@ pub struct Inkling2Engine {
     pub sessions: Vec<Inkling2Session>,
     pub kv_ledger: KvPoolLedger,
     pub expert_cache: Option<talus_mem::SparseVmmExpertCache>,
-    pub expert_source: Option<talus_mem::FileExpertSource>,
+    pub expert_source: Option<talus_mem::AnyExpertSource>,
     pub expert_cache_cfg: talus_mem::ExpertCacheConfig,
     pub conv_cache: TieredConvCache<Inkling2ParkedState>,
     pub dspark: Option<Inkling2Drafter>,
@@ -1174,18 +1174,7 @@ impl Inkling2Engine {
             .clone()
             .unwrap_or_else(talus_mem::ExpertCacheConfig::from_env);
         let (weights, expert_cache, expert_source) =
-            if crate::inkling2::fv51::is_fv51_weights(&opts.model_path) {
-                crate::inkling2::fv51::load_fv51_weights_with_expert_cache(
-                    &opts.model_path,
-                    &expert_cache_cfg,
-                )?
-            } else {
-                (
-                    Inkling2Weights::load(&opts.model_path, &backend)?,
-                    None,
-                    None,
-                )
-            };
+            Inkling2Weights::load_with_expert_cache(&opts.model_path, &backend, &expert_cache_cfg)?;
         let max_t = opts.max_chunk.max(MAX_VERIFY_TOKENS);
         let sc = Inkling2Scratch::alloc(&weights.meta, max_t, weights.is_fv51())?;
         let n_slots = opts.batch_slots.clamp(1, MAX_BATCH_SLOTS);
@@ -5479,6 +5468,37 @@ impl Inkling2Engine {
                     }
                 }
                 Inkling2LayerProj::Gguf(gp) => {
+                    let mut sparse_pinned_g = false;
+                    if let (Some(ec), Some(es)) =
+                        (eng.expert_cache.as_mut(), eng.expert_source.as_mut())
+                    {
+                        let mut h_ids = vec![0i32; n_ids];
+                        unsafe {
+                            hip_ok(
+                                hipMemcpyAsync(
+                                    h_ids.as_mut_ptr() as *mut c_void,
+                                    eng.sc.route_ids.as_ptr(),
+                                    n_ids * 4,
+                                    hipMemcpyDeviceToHost,
+                                    s,
+                                ),
+                                "gguf sparse route_ids D2H",
+                            )?;
+                            hip_ok(hipStreamSynchronize(s), "gguf sparse route_ids sync")?;
+                        }
+                        h_ids.sort_unstable();
+                        h_ids.dedup();
+                        ec.pin_layer(2 * ip);
+                        ec.pin_layer(2 * ip + 1);
+                        sparse_pinned_g = true;
+                        let r_gu = ec.ensure_experts(2 * ip, &h_ids, es);
+                        let r_dn = r_gu.and_then(|_| ec.ensure_experts(2 * ip + 1, &h_ids, es));
+                        if let Err(err) = r_dn {
+                            ec.unpin_layer(2 * ip);
+                            ec.unpin_layer(2 * ip + 1);
+                            return Err(invalid(err));
+                        }
+                    }
                     let use_grouped_gpu = n_tok >= 2
                         && (gp.exp_gu.qtype == QuantType::NVFP4
                             || (gp.exp_gu.qtype == QuantType::Q8_0
@@ -5513,7 +5533,7 @@ impl Inkling2Engine {
                             if is_nvfp4 {
                                 check_tki(
                                     (eng.tki.tki_nvfp4_grouped_mm)(
-                                        gp.exp_gu.buf.as_ptr(),
+                                        gp.exp_gu.ptr(),
                                         gp.exp_gu.expert_bytes,
                                         gu_scale_ptr,
                                         eng.sc.pf_moe_offsets.as_ptr() as *const i32,
@@ -5532,7 +5552,7 @@ impl Inkling2Engine {
                             } else {
                                 check_tki(
                                     (eng.tki.tki_q8_0_grouped_mm)(
-                                        gp.exp_gu.buf.as_ptr(),
+                                        gp.exp_gu.ptr(),
                                         gp.exp_gu.expert_bytes,
                                         eng.sc.pf_moe_offsets.as_ptr() as *const i32,
                                         eng.sc.pf_moe_idx.as_ptr() as *const i32,
@@ -5567,7 +5587,7 @@ impl Inkling2Engine {
                             if is_nvfp4 {
                                 check_tki(
                                     (eng.tki.tki_nvfp4_grouped_mm)(
-                                        gp.exp_dn.buf.as_ptr(),
+                                        gp.exp_dn.ptr(),
                                         gp.exp_dn.expert_bytes,
                                         dn_scale_ptr,
                                         eng.sc.pf_moe_offsets.as_ptr() as *const i32,
@@ -5586,7 +5606,7 @@ impl Inkling2Engine {
                             } else {
                                 check_tki(
                                     (eng.tki.tki_q8_0_grouped_mm)(
-                                        gp.exp_dn.buf.as_ptr(),
+                                        gp.exp_dn.ptr(),
                                         gp.exp_dn.expert_bytes,
                                         eng.sc.pf_moe_offsets.as_ptr() as *const i32,
                                         eng.sc.pf_moe_idx.as_ptr() as *const i32,
@@ -5617,7 +5637,7 @@ impl Inkling2Engine {
                             unsafe {
                                 check_tki(
                                     (eng.tki.tki_nvfp4_mmvq_ids)(
-                                        gp.exp_gu.buf.as_ptr(),
+                                        gp.exp_gu.ptr(),
                                         gp.exp_gu.expert_bytes,
                                         gu_scale_ptr,
                                         eng.sc.route_ids.as_ptr() as *const i32,
@@ -5651,7 +5671,7 @@ impl Inkling2Engine {
                                     let rc = (tk.tk_mmvq_ids)(
                                         ctx,
                                         qt,
-                                        gp.exp_gu.buf.as_ptr(),
+                                        gp.exp_gu.ptr(),
                                         gp.exp_gu.expert_bytes,
                                         (eng.sc.route_ids.as_ptr() as *const i32)
                                             .add(t * meta.top_k),
@@ -5695,7 +5715,7 @@ impl Inkling2Engine {
                             unsafe {
                                 check_tki(
                                     (eng.tki.tki_nvfp4_mmvq_ids)(
-                                        gp.exp_dn.buf.as_ptr(),
+                                        gp.exp_dn.ptr(),
                                         gp.exp_dn.expert_bytes,
                                         dn_scale_ptr,
                                         eng.sc.route_ids.as_ptr() as *const i32,
@@ -5725,7 +5745,7 @@ impl Inkling2Engine {
                                 let rc = (tk.tk_mmvq_ids)(
                                     ctx,
                                     qt,
-                                    gp.exp_dn.buf.as_ptr(),
+                                    gp.exp_dn.ptr(),
                                     gp.exp_dn.expert_bytes,
                                     eng.sc.route_ids.as_ptr() as *const i32,
                                     n_ids as i32,
@@ -5764,6 +5784,15 @@ impl Inkling2Engine {
                             if rc != TK_OK {
                                 return Err(invalid(format!("tk_moe_combine_multi failed: {rc}")));
                             }
+                        }
+                    }
+                    if sparse_pinned_g {
+                        unsafe {
+                            let _ = hipStreamSynchronize(s);
+                        }
+                        if let Some(ec) = eng.expert_cache.as_mut() {
+                            ec.unpin_layer(2 * ip);
+                            ec.unpin_layer(2 * ip + 1);
                         }
                     }
 
