@@ -9070,133 +9070,133 @@ impl talus_sched::EngineCore for Qwen4Core<'_> {
         classes: &str,
         busy: &[bool],
     ) -> (u64, u64, Vec<usize>, Option<String>) {
-        use talus_mem::pressure::{resolve_shrink_classes, trim_host_heap, ShedClass};
-        use talus_mem::HostMemProbe;
-
-        let want_classes = resolve_shrink_classes(classes);
-        let mut freed = 0u64;
-        let mut evicted_slots = Vec::new();
-        let mut vrow = None;
-        let remaining = |freed: u64| -> u64 {
-            if target_bytes == 0 {
-                0
-            } else {
-                target_bytes.saturating_sub(freed)
-            }
+        use talus_mem::pressure::{
+            shrink_by_classes, trim_host_heap, ShedClass, ShrinkReport, ShrinkTarget,
         };
 
-        for cls in want_classes {
-            if target_bytes > 0 && freed >= target_bytes {
-                break;
-            }
-            let rem = remaining(freed);
-            match cls {
-                ShedClass::DecodeGraphs => {
-                    if let Some(va) = self.rt.objects.verifier_arena.as_mut() {
-                        va.graphs.clear();
+        struct Target<'a, 'e> {
+            core: &'a mut Qwen4Core<'e>,
+            busy: &'a [bool],
+        }
+        impl ShrinkTarget for Target<'_, '_> {
+            fn shrink_class(&mut self, cls: ShedClass, rem: u64, out: &mut ShrinkReport) {
+                match cls {
+                    ShedClass::DecodeGraphs => {
+                        if let Some(va) = self.core.rt.objects.verifier_arena.as_mut() {
+                            va.graphs.clear();
+                        }
+                        if let Some(ma) = self.core.rt.objects.mtp_arena.as_mut() {
+                            ma.graphs.clear();
+                        }
                     }
-                    if let Some(ma) = self.rt.objects.mtp_arena.as_mut() {
-                        ma.graphs.clear();
+                    ShedClass::TransientArenas => {
+                        out.freed_bytes = out.freed_bytes.saturating_add(trim_host_heap());
                     }
-                }
-                ShedClass::TransientArenas => {
-                    freed = freed.saturating_add(trim_host_heap());
-                }
-                ShedClass::VisionCache => {
-                    let rel = self.rt.vision_cache.reclaim_bytes(rem as usize) as u64;
-                    if rel > 0 {
-                        freed = freed.saturating_add(rel);
-                        vrow = Some(self.rt.vision_cache.vrow_line());
+                    ShedClass::VisionCache => {
+                        let rel = self.core.rt.vision_cache.reclaim_bytes(rem as usize) as u64;
+                        if rel > 0 {
+                            out.freed_bytes = out.freed_bytes.saturating_add(rel);
+                            out.vrow_line = Some(self.core.rt.vision_cache.vrow_line());
+                        }
                     }
-                }
-                ShedClass::PromptCacheRam => {
-                    let rel = self.rt.conv_cache.evict_unpinned_bytes(rem as usize, true) as u64;
-                    if rel > 0 {
-                        freed = freed.saturating_add(rel);
+                    ShedClass::PromptCacheRam => {
+                        let rel = self
+                            .core
+                            .rt
+                            .conv_cache
+                            .evict_unpinned_bytes(rem as usize, true) as u64;
+                        if rel > 0 {
+                            out.freed_bytes = out.freed_bytes.saturating_add(rel);
+                        }
                     }
-                }
-                ShedClass::PromptSnapshots => {
-                    let mut idle: Vec<(std::time::Instant, Option<usize>)> = Vec::new();
-                    if !self.main_active
-                        && !self.rt.main_lane.pinned
-                        && !self.rt.main_lane.checkpoints.is_empty()
-                    {
-                        idle.push((self.rt.main_lane.last_active, None));
-                    }
-                    for idx in 0..self.rt.batch_lanes.len() {
-                        let active = busy.get(idx).copied().unwrap_or(false);
-                        if !active
-                            && !self.rt.batch_lanes[idx].pinned
-                            && !self.rt.batch_lanes[idx].checkpoints.is_empty()
+                    ShedClass::PromptSnapshots => {
+                        let mut idle: Vec<(std::time::Instant, Option<usize>)> = Vec::new();
+                        if !self.core.main_active
+                            && !self.core.rt.main_lane.pinned
+                            && !self.core.rt.main_lane.checkpoints.is_empty()
                         {
-                            idle.push((self.rt.batch_lanes[idx].last_active, Some(idx)));
+                            idle.push((self.core.rt.main_lane.last_active, None));
+                        }
+                        for idx in 0..self.core.rt.batch_lanes.len() {
+                            let active = self.busy.get(idx).copied().unwrap_or(false);
+                            if !active
+                                && !self.core.rt.batch_lanes[idx].pinned
+                                && !self.core.rt.batch_lanes[idx].checkpoints.is_empty()
+                            {
+                                idle.push((self.core.rt.batch_lanes[idx].last_active, Some(idx)));
+                            }
+                        }
+                        idle.sort_by_key(|&(t, _)| t);
+                        let mut snap_freed = 0u64;
+                        for (_, lane_opt) in idle {
+                            if rem > 0 && snap_freed >= rem {
+                                break;
+                            }
+                            let ckpts = match lane_opt {
+                                None => &mut self.core.rt.main_lane.checkpoints,
+                                Some(idx) => &mut self.core.rt.batch_lanes[idx].checkpoints,
+                            };
+                            let bytes: u64 = ckpts.iter().map(|c| c.bytes() as u64).sum();
+                            ckpts.clear();
+                            if bytes > 0 {
+                                snap_freed = snap_freed.saturating_add(bytes);
+                                out.freed_bytes = out.freed_bytes.saturating_add(bytes);
+                            }
                         }
                     }
-                    idle.sort_by_key(|&(t, _)| t);
-                    for (_, lane_opt) in idle {
-                        if target_bytes > 0 && freed >= target_bytes {
-                            break;
+                    ShedClass::KvPoolIdle => {
+                        if self.core.rt.objects.kv_pool.active() {
+                            let mut busy_lanes = vec![false; 1 + self.core.rt.batch_lanes.len()];
+                            busy_lanes[0] = self.core.main_active;
+                            for (idx, &b) in self.busy.iter().enumerate() {
+                                if idx + 1 < busy_lanes.len() {
+                                    busy_lanes[idx + 1] = b;
+                                }
+                            }
+                            let (evicted, kv_freed) = self.core.rt.kv_ledger.shrink(
+                                &mut self.core.rt.objects.kv_pool,
+                                rem,
+                                &busy_lanes,
+                                |_, _| {},
+                            );
+                            for lane_idx in evicted {
+                                if lane_idx == 0 {
+                                    let _ = self.core.rt.reset_main_session();
+                                } else {
+                                    let idx = lane_idx - 1;
+                                    let _ = self.core.rt.reset_slot(idx);
+                                    out.evicted_slots.push(idx);
+                                }
+                            }
+                            if kv_freed > 0 {
+                                out.freed_bytes = out.freed_bytes.saturating_add(kv_freed);
+                            }
                         }
-                        let ckpts = match lane_opt {
-                            None => &mut self.rt.main_lane.checkpoints,
-                            Some(idx) => &mut self.rt.batch_lanes[idx].checkpoints,
+                    }
+                    ShedClass::ExpertCache => {
+                        let rep = if let Some(cache) = self.core.rt.objects.expert_cache.as_mut() {
+                            let want = if rem == 0 { u64::MAX } else { rem };
+                            cache.evict_coldest(want)
+                        } else {
+                            Default::default()
                         };
-                        let bytes: u64 = ckpts.iter().map(|c| c.bytes() as u64).sum();
-                        ckpts.clear();
-                        if bytes > 0 {
-                            freed = freed.saturating_add(bytes);
+                        if rep.slots > 0 {
+                            let _ = self.core.rt.sync_expert_residency();
                         }
-                    }
-                }
-                ShedClass::KvPoolIdle => {
-                    if self.rt.objects.kv_pool.active() {
-                        let mut busy_lanes = vec![false; 1 + self.rt.batch_lanes.len()];
-                        busy_lanes[0] = self.main_active;
-                        for (idx, &b) in busy.iter().enumerate() {
-                            if idx + 1 < busy_lanes.len() {
-                                busy_lanes[idx + 1] = b;
-                            }
+                        if rep.bytes > 0 {
+                            out.freed_bytes = out.freed_bytes.saturating_add(rep.bytes);
                         }
-                        let (evicted, kv_freed) = self.rt.kv_ledger.shrink(
-                            &mut self.rt.objects.kv_pool,
-                            rem,
-                            &busy_lanes,
-                            |_, _| {},
-                        );
-                        for lane_idx in evicted {
-                            if lane_idx == 0 {
-                                let _ = self.rt.reset_main_session();
-                            } else {
-                                let idx = lane_idx - 1;
-                                let _ = self.rt.reset_slot(idx);
-                                evicted_slots.push(idx);
-                            }
-                        }
-                        if kv_freed > 0 {
-                            freed = freed.saturating_add(kv_freed);
-                        }
-                    }
-                }
-                ShedClass::ExpertCache => {
-                    let rep = if let Some(cache) = self.rt.objects.expert_cache.as_mut() {
-                        let want = if rem == 0 { u64::MAX } else { rem };
-                        cache.evict_coldest(want)
-                    } else {
-                        Default::default()
-                    };
-                    if rep.slots > 0 {
-                        let _ = self.rt.sync_expert_residency();
-                    }
-                    if rep.bytes > 0 {
-                        freed = freed.saturating_add(rep.bytes);
                     }
                 }
             }
         }
-        let avail = talus_mem::probe::LinuxProcMemProbe::new()
-            .mem_available_bytes()
-            .unwrap_or(0) as u64;
-        (freed, avail, evicted_slots, vrow)
+        let rep = shrink_by_classes(target_bytes, classes, &mut Target { core: self, busy });
+        (
+            rep.freed_bytes,
+            rep.avail_bytes,
+            rep.evicted_slots,
+            rep.vrow_line,
+        )
     }
 
     fn clear_all(&mut self) -> talus_sched::ClearOutcome {

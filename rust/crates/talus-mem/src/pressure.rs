@@ -161,6 +161,50 @@ pub fn resolve_shrink_classes(classes_csv: &str) -> Vec<ShedClass> {
         .collect()
 }
 
+/// Summary of one cooperative [`shrink_by_classes`] pass (`SHRINK <bytes> [class,...]`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ShrinkReport {
+    pub freed_bytes: u64,
+    pub avail_bytes: u64,
+    pub evicted_slots: Vec<usize>,
+    pub vrow_line: Option<String>,
+}
+
+/// Callback invoked once per requested [`ShedClass`] in [`SHED_ORDER`] by [`shrink_by_classes`].
+///
+/// Centralizes the `resolve_shrink_classes` loop, `remaining` byte accounting, early-stop check,
+/// and `LinuxProcMemProbe` `MemAvailable` read across all Tier-1 engines.
+pub trait ShrinkTarget {
+    /// Reclaims up to `remaining_bytes` (`0` = reclaim everything possible) from `class`,
+    /// accumulating freed bytes, evicted slots, and any updated `VROW` telemetry line into `out`.
+    fn shrink_class(&mut self, class: ShedClass, remaining_bytes: u64, out: &mut ShrinkReport);
+}
+
+/// Runs a uniform class-filtered shrink pass in [`SHED_ORDER`], stopping once `target_bytes`
+/// has been reclaimed (when `target_bytes > 0`), and samples live host `MemAvailable` afterward.
+pub fn shrink_by_classes(
+    target_bytes: u64,
+    classes_csv: &str,
+    target: &mut impl ShrinkTarget,
+) -> ShrinkReport {
+    let mut out = ShrinkReport::default();
+    for cls in resolve_shrink_classes(classes_csv) {
+        if target_bytes > 0 && out.freed_bytes >= target_bytes {
+            break;
+        }
+        let rem = if target_bytes == 0 {
+            0
+        } else {
+            target_bytes.saturating_sub(out.freed_bytes)
+        };
+        target.shrink_class(cls, rem, &mut out);
+    }
+    out.avail_bytes = LinuxProcMemProbe::new()
+        .mem_available_bytes()
+        .unwrap_or(0) as u64;
+    out
+}
+
 /// An owner of rebuildable memory (an engine, a serve backend).
 pub trait Shed {
     /// Release everything this owner holds of `class`. Returns the bytes released by its own accounting (0 = none
@@ -928,6 +972,44 @@ mod tests {
         o.avail_kb = 1000 * 1024;
         o.write();
         assert_eq!(p.below_hard_exit(), None);
+    }
+
+    #[test]
+    fn shrink_by_classes_orders_stops_and_filters() {
+        struct MockTarget {
+            seen: Vec<(ShedClass, u64)>,
+        }
+        impl ShrinkTarget for MockTarget {
+            fn shrink_class(
+                &mut self,
+                class: ShedClass,
+                remaining_bytes: u64,
+                out: &mut ShrinkReport,
+            ) {
+                self.seen.push((class, remaining_bytes));
+                match class {
+                    ShedClass::VisionCache => {
+                        out.freed_bytes += 64;
+                        out.vrow_line = Some("VROW 0 0 0 0 0 0".into());
+                    }
+                    ShedClass::PromptCacheRam => out.freed_bytes += 128,
+                    ShedClass::ExpertCache => out.freed_bytes += 256,
+                    _ => {}
+                }
+            }
+        }
+        let mut t = MockTarget { seen: Vec::new() };
+        let rep = shrink_by_classes(100, "expert_cache,vision_cache,conv_cache", &mut t);
+        // Runs in SHED_ORDER and stops once freed >= 100 (ExpertCache skipped).
+        assert_eq!(
+            t.seen,
+            vec![
+                (ShedClass::VisionCache, 100),
+                (ShedClass::PromptCacheRam, 36),
+            ]
+        );
+        assert_eq!(rep.freed_bytes, 192);
+        assert_eq!(rep.vrow_line.as_deref(), Some("VROW 0 0 0 0 0 0"));
     }
 
     #[test]

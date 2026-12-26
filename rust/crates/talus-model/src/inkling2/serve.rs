@@ -12,7 +12,7 @@ use std::time::Instant;
 use hip_sys::{hipStreamCreate, hipStreamDestroy, hipStream_t};
 use talus_core_api::KvFormat;
 use talus_mem::kv::{parse_kv_arg, KvConfig};
-use talus_mem::probe::{parse_meminfo, probe_mem_figures};
+use talus_mem::probe::probe_mem_figures;
 use talus_sched::write_mem_line;
 use talus_sched::{
     apply_yield_decode_events,
@@ -2043,61 +2043,56 @@ impl EngineCore for Inkling2Core {
         classes: &str,
         busy: &[bool],
     ) -> (u64, u64, Vec<usize>, Option<String>) {
-        use talus_mem::pressure::{resolve_shrink_classes, trim_host_heap, ShedClass};
+        use talus_mem::pressure::{shrink_by_classes, trim_host_heap, ShedClass, ShrinkReport, ShrinkTarget};
 
-        let want_classes = resolve_shrink_classes(classes);
-        let mut freed = 0usize;
-        let mut evicted = Vec::new();
-        let mut vrow = None;
-        for cls in want_classes {
-            if target_bytes > 0 && freed as u64 >= target_bytes {
-                break;
-            }
-            let rem = if target_bytes == 0 {
-                0
-            } else {
-                (target_bytes as usize).saturating_sub(freed)
-            };
-            match cls {
-                ShedClass::TransientArenas => {
-                    freed = freed.saturating_add(trim_host_heap() as usize);
-                }
-                ShedClass::DecodeGraphs => {
-                    self.eng.drop_graphs();
-                }
-                ShedClass::VisionCache => {
-                    if !busy.iter().any(|&b| b) {
-                        if let Some(vw) = self.vision_worker.as_ref() {
-                            let (vf, line) = vw.trim_sync(rem);
-                            freed = freed.saturating_add(vf);
-                            if vf > 0 {
-                                vrow = Some(line);
+        struct Target<'a> {
+            core: &'a mut Inkling2Core,
+            busy: &'a [bool],
+        }
+        impl ShrinkTarget for Target<'_> {
+            fn shrink_class(&mut self, cls: ShedClass, rem: u64, out: &mut ShrinkReport) {
+                match cls {
+                    ShedClass::TransientArenas => {
+                        out.freed_bytes = out.freed_bytes.saturating_add(trim_host_heap());
+                    }
+                    ShedClass::DecodeGraphs => {
+                        self.core.eng.drop_graphs();
+                    }
+                    ShedClass::VisionCache => {
+                        if !self.busy.iter().any(|&b| b) {
+                            if let Some(vw) = self.core.vision_worker.as_ref() {
+                                let (vf, line) = vw.trim_sync(rem as usize);
+                                out.freed_bytes = out.freed_bytes.saturating_add(vf as u64);
+                                if vf > 0 {
+                                    out.vrow_line = Some(line);
+                                }
                             }
                         }
                     }
+                    ShedClass::PromptCacheRam => {
+                        let rel = self
+                            .core
+                            .eng
+                            .conv_cache
+                            .evict_unpinned_bytes(rem as usize, true) as u64;
+                        out.freed_bytes = out.freed_bytes.saturating_add(rel);
+                    }
+                    ShedClass::KvPoolIdle => {
+                        let (ev, kv_freed) = self.core.eng.shrink_idle(rem as usize, self.busy);
+                        out.freed_bytes = out.freed_bytes.saturating_add(kv_freed as u64);
+                        out.evicted_slots.extend(ev);
+                    }
+                    ShedClass::ExpertCache => {
+                        let rel = self.core.eng.shrink_expert_cache(rem);
+                        out.freed_bytes = out.freed_bytes.saturating_add(rel);
+                    }
+                    ShedClass::PromptSnapshots => {}
                 }
-                ShedClass::PromptCacheRam => {
-                    freed =
-                        freed.saturating_add(self.eng.conv_cache.evict_unpinned_bytes(rem, true));
-                }
-                ShedClass::KvPoolIdle => {
-                    let (ev, kv_freed) = self.eng.shrink_idle(rem, busy);
-                    freed = freed.saturating_add(kv_freed);
-                    evicted.extend(ev);
-                }
-                ShedClass::ExpertCache => {
-                    let rel = self.eng.shrink_expert_cache(rem as u64) as usize;
-                    freed = freed.saturating_add(rel);
-                }
-                ShedClass::PromptSnapshots => {}
             }
         }
-        let avail = std::fs::read_to_string("/proc/meminfo")
-            .ok()
-            .and_then(|s| parse_meminfo(&s))
-            .map_or(0, |m| m.mem_available_bytes as u64);
+        let rep = shrink_by_classes(target_bytes, classes, &mut Target { core: self, busy });
         self.mem_dirty = true;
-        (freed as u64, avail, evicted, vrow)
+        (rep.freed_bytes, rep.avail_bytes, rep.evicted_slots, rep.vrow_line)
     }
 
     fn clear_all(&mut self) -> ClearOutcome {

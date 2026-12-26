@@ -553,6 +553,26 @@ pub fn rpc_call(socket: &Path, request: &str, timeout: Duration) -> io::Result<S
 // Coordinator + ShrinkHook + Headroom Probe
 // ============================================================================
 
+/// Reclaimable bytes reported per major cache/pool class in `peer_stats`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReclaimableByClass {
+    pub kv_idle: u64,
+    pub conv_cache: u64,
+    pub expert_cache: u64,
+    pub vision_cache: u64,
+    pub snapshots: u64,
+}
+
+impl ReclaimableByClass {
+    pub fn total(self) -> u64 {
+        self.kv_idle
+            .saturating_add(self.conv_cache)
+            .saturating_add(self.expert_cache)
+            .saturating_add(self.vision_cache)
+            .saturating_add(self.snapshots)
+    }
+}
+
 /// Shrinks this server's engine when a peer asks for budget. Returns exact freed bytes.
 pub trait ShrinkHook: Send + Sync {
     fn shrink(&self, target_bytes: u64) -> u64;
@@ -563,9 +583,12 @@ pub trait ShrinkHook: Send + Sync {
         self.shrink(target_bytes)
     }
 
-    /// Live reclaimable bytes per major class: `(kv_idle, conv_cache, expert_cache)`.
-    fn reclaimable_by_class(&self) -> (u64, u64, u64) {
-        (0, 0, self.shrinkable_bytes_hint())
+    /// Live reclaimable bytes per major class.
+    fn reclaimable_by_class(&self) -> ReclaimableByClass {
+        ReclaimableByClass {
+            expert_cache: self.shrinkable_bytes_hint(),
+            ..ReclaimableByClass::default()
+        }
     }
 
     /// Best-effort estimate of reclaimable cache/pool bytes (0 when unknown or unloaded).
@@ -586,11 +609,11 @@ impl ShrinkHook for EngineShrinkHook {
         self.0.shrink_cache(target_bytes, classes).unwrap_or(0)
     }
 
-    fn reclaimable_by_class(&self) -> (u64, u64, u64) {
+    fn reclaimable_by_class(&self) -> ReclaimableByClass {
         if !self.0.is_loaded() {
-            return (0, 0, 0);
+            return ReclaimableByClass::default();
         }
-        let kv_bytes = self
+        let kv_idle = self
             .0
             .kv_pool()
             .and_then(|p| p.resident_mib)
@@ -602,19 +625,30 @@ impl ShrinkHook for EngineShrinkHook {
             .unwrap_or(0)
             .saturating_mul(1024 * 1024);
         let mem = self.0.mem_report();
-        let conv_cache_bytes = mem.as_ref().map(|r| r.get("conv_cache")).unwrap_or(0);
+        let conv_cache = mem.as_ref().map(|r| r.get("conv_cache")).unwrap_or(0);
         // Only count physically reclaimable VMM bytes (`expert_reclaimable`), never monolithic
         // non-VMM arenas from startup `INFO expert_cache_mib`.
-        let expert_reclaimable = mem
+        let expert_cache = mem
             .as_ref()
             .map(|r| r.get("expert_reclaimable"))
             .unwrap_or(0);
-        (kv_bytes, conv_cache_bytes, expert_reclaimable)
+        let vision_cache = self
+            .0
+            .vision_rowcache()
+            .map(|v| v.row_bytes)
+            .unwrap_or(0);
+        let snapshots = mem.as_ref().map(|r| r.get("snapshots")).unwrap_or(0);
+        ReclaimableByClass {
+            kv_idle,
+            conv_cache,
+            expert_cache,
+            vision_cache,
+            snapshots,
+        }
     }
 
     fn shrinkable_bytes_hint(&self) -> u64 {
-        let (kv, conv, exp) = self.reclaimable_by_class();
-        kv.saturating_add(conv).saturating_add(exp)
+        self.reclaimable_by_class().total()
     }
 }
 
@@ -814,7 +848,7 @@ impl Coordinator {
             let parsed = JsonValue::parse(req_line).ok();
             match parsed.as_ref().and_then(|v| v.get_str("kind")) {
                 Some("peer_stats") => {
-                    let (kv_r, conv_r, exp_r) = l_inner.hook.reclaimable_by_class();
+                    let rc = l_inner.hook.reclaimable_by_class();
                     let total_r = l_inner.hook.shrinkable_bytes_hint();
                     JsonValue::obj(vec![
                         ("kind", JsonValue::from("peer_stats")),
@@ -825,9 +859,11 @@ impl Coordinator {
                         (
                             "reclaimable_classes",
                             JsonValue::obj(vec![
-                                ("kv_idle", JsonValue::from(kv_r)),
-                                ("conv_cache", JsonValue::from(conv_r)),
-                                ("expert_cache", JsonValue::from(exp_r)),
+                                ("kv_idle", JsonValue::from(rc.kv_idle)),
+                                ("conv_cache", JsonValue::from(rc.conv_cache)),
+                                ("expert_cache", JsonValue::from(rc.expert_cache)),
+                                ("vision_cache", JsonValue::from(rc.vision_cache)),
+                                ("snapshots", JsonValue::from(rc.snapshots)),
                             ]),
                         ),
                     ])
