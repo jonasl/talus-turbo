@@ -441,6 +441,11 @@ void tk_qwen4exp_p2_kv_append_q4(uint8_t* k_q4, uint8_t* v_q4, const int32_t* pa
     sk::kv_append_q4(k_q4, v_q4, page_table, pos0, t, k, v, shapes_of(s), stream, host ? &h : nullptr,
                      stage ? &st : nullptr);
 }
+void tk_qwen4exp_p2_kv_append_rht(uint8_t* k_buf, uint8_t* v_buf, uint16_t* k_scale, uint16_t* v_scale,
+                                  const int32_t* page_table, int64_t pos0, int64_t t, const float* k, const float* v,
+                                  const tk_qwen4exp_p2_qsa_shapes_t* s, int32_t kv_fmt, void* stream) {
+    sk::kv_append_rht(k_buf, v_buf, k_scale, v_scale, page_table, pos0, t, k, v, shapes_of(s), kv_fmt, stream);
+}
 int tk_qwen4exp_p2_indexer_append_batch(const float* raw, int64_t n, int64_t p0, const float* gamma, float eps,
                                         const tk_qwen4exp_p2_idx_bufs_t* b, const tk_qwen4exp_p2_qsa_shapes_t* s,
                                         int64_t max_cells, void* stream, char* err, size_t err_cap) {

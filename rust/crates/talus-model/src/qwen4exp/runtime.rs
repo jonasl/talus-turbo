@@ -1101,7 +1101,7 @@ impl StandaloneRuntime {
                     n_pages: st.n_pages,
                     page_size,
                     kv_int8: i32::from(st.kv_int8),
-                    kv_q4: i32::from(st.kv_q4),
+                    kv_q4: st.kv_q4_code(),
                     kv_hybrid: i32::from(st.kv_hybrid),
                     kv_rot: i32::from(st.kv_rot),
                     pad0: 0,
@@ -2022,7 +2022,7 @@ impl StandaloneRuntime {
                             n_pages: st.n_pages,
                             page_size,
                             kv_int8: i32::from(st.kv_int8),
-                            kv_q4: i32::from(st.kv_q4),
+                            kv_q4: st.kv_q4_code(),
                             kv_hybrid: i32::from(st.kv_hybrid),
                             kv_rot: i32::from(st.kv_rot),
                             pad0: 0,
@@ -2663,7 +2663,7 @@ impl StandaloneRuntime {
             max_cells: st.max_cells,
             kv_rot: i32::from(st.kv_rot),
             kv_hybrid: i32::from(st.kv_hybrid),
-            kv_q4: i32::from(st.kv_q4),
+            kv_q4: st.kv_q4_code(),
             kv_int8: i32::from(st.kv_int8),
         })
     }
@@ -2822,7 +2822,9 @@ impl StandaloneRuntime {
         for j in 0..owned {
             let st = &ss.qsa_states[ss.qsa_ord0.max(0) as usize + j];
             let mut q = P5Qsa::default();
-            let kv_fmt = if st.kv_hybrid {
+            let kv_fmt = if st.kv_rht_fmt != 0 {
+                st.kv_rht_fmt
+            } else if st.kv_hybrid {
                 3
             } else if st.kv_q4 {
                 2
@@ -2831,7 +2833,22 @@ impl StandaloneRuntime {
             } else {
                 0
             };
-            if st.kv_hybrid {
+            if st.kv_rht_fmt == 4 {
+                q.pools[0] = st.k_q4.cast();
+                q.pools[1] = st.v_q4.cast();
+                q.pools[2] = st.k_scale.cast();
+                q.pools[3] = st.v_scale.cast();
+            } else if st.kv_rht_fmt == 5 {
+                q.pools[0] = st.k_q4.cast();
+                q.pools[1] = st.v_q.cast();
+                q.pools[2] = st.k_scale.cast();
+                q.pools[3] = st.v_scale.cast();
+            } else if st.kv_rht_fmt == 6 {
+                q.pools[0] = st.k_q.cast();
+                q.pools[1] = st.v_q.cast();
+                q.pools[2] = st.k_scale.cast();
+                q.pools[3] = st.v_scale.cast();
+            } else if st.kv_hybrid {
                 q.pools[0] = st.k_q.cast();
                 q.pools[1] = st.v_q4.cast();
                 q.pools[2] = st.k_scale.cast();
@@ -2859,14 +2876,19 @@ impl StandaloneRuntime {
             q.kv_mode = st.kv_mode;
             q.kv_format = kv_fmt;
             q.kv_int8 = i32::from(st.kv_int8);
-            q.kv_q4 = i32::from(st.kv_q4);
+            q.kv_q4 = st.kv_q4_code();
             q.kv_hybrid = i32::from(st.kv_hybrid);
             q.kv_rot = i32::from(st.kv_rot);
             q.host_present = 0;
             q.map_ok = 0;
             q.ring_ok = i32::from(
                 !st.page_table.is_null()
-                    && if st.kv_q4 {
+                    && if st.kv_rht_fmt != 0 {
+                        !st.k_scale.is_null()
+                            && !st.v_scale.is_null()
+                            && !q.pools[0].is_null()
+                            && !q.pools[1].is_null()
+                    } else if st.kv_q4 {
                         !st.k_q4.is_null() && !st.v_q4.is_null()
                     } else if st.kv_int8 {
                         !st.k_q.is_null()
@@ -3447,7 +3469,30 @@ impl StandaloneRuntime {
                                 };
                                 rc == hip_sys::hipSuccess
                             };
-                            if ss_dst.kv_hybrid {
+                            if ss_dst.kv_rht_fmt != 0 {
+                                let (dk, sk, k_b) = if ss_dst.kv_rht_fmt == 6 {
+                                    (ss_dst.k_q.cast(), ss_src.k_q.cast(), hd / 4)
+                                } else {
+                                    (ss_dst.k_q4, ss_src.k_q4, hd / 2)
+                                };
+                                let (dv, sv, v_b) = if ss_dst.kv_rht_fmt == 4 {
+                                    (ss_dst.v_q4, ss_src.v_q4, hd / 2)
+                                } else {
+                                    (ss_dst.v_q.cast(), ss_src.v_q.cast(), hd / 4)
+                                };
+                                kv_ok &= cp(dk, sk, k_b);
+                                kv_ok &= cp(dv, sv, v_b);
+                                kv_ok &= cp(
+                                    ss_dst.k_scale.cast(),
+                                    ss_src.k_scale.cast(),
+                                    kv_q8_groups * 2,
+                                );
+                                kv_ok &= cp(
+                                    ss_dst.v_scale.cast(),
+                                    ss_src.v_scale.cast(),
+                                    kv_q8_groups * 2,
+                                );
+                            } else if ss_dst.kv_hybrid {
                                 kv_ok &= cp(ss_dst.k_q.cast(), ss_src.k_q.cast(), hd);
                                 kv_ok &= cp(
                                     ss_dst.k_scale.cast(),
@@ -4921,7 +4966,7 @@ impl StandaloneRuntime {
             max_cells: st.max_cells,
             kv_rot: i32::from(st.kv_rot),
             kv_hybrid: i32::from(st.kv_hybrid),
-            kv_q4: i32::from(st.kv_q4),
+            kv_q4: st.kv_q4_code(),
             kv_int8: i32::from(st.kv_int8),
         })
     }
@@ -5191,7 +5236,7 @@ impl StandaloneRuntime {
                 n_pages: st.n_pages,
                 page_size,
                 kv_int8: i32::from(st.kv_int8),
-                kv_q4: i32::from(st.kv_q4),
+                kv_q4: st.kv_q4_code(),
                 kv_hybrid: i32::from(st.kv_hybrid),
                 kv_rot: i32::from(st.kv_rot),
                 pad0: 0,

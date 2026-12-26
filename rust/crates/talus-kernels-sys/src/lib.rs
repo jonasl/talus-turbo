@@ -1759,6 +1759,58 @@ extern "C" {
         mask: *const f32,
         stream: tk_stream,
     ) -> tk_status;
+    pub fn tk_gemma4_kv_store_fmt(
+        ctx: *mut tk_ctx,
+        k: *const f32,
+        v: *const f32,
+        k_pool: *mut c_void,
+        v_pool: *mut c_void,
+        n_tok: i32,
+        n_kv: i32,
+        head_dim: i32,
+        p0: i32,
+        pool_rows: i32,
+        kv_fmt: i32,
+        stream: tk_stream,
+    ) -> tk_status;
+    pub fn tk_gemma4_attn_decode_fmt(
+        ctx: *mut tk_ctx,
+        q: *const f32,
+        k_pool: *const c_void,
+        v_pool: *const c_void,
+        out: *mut f32,
+        scratch: *mut f32,
+        n_tok: i32,
+        n_head: i32,
+        n_kv: i32,
+        head_dim: i32,
+        pool_rows: i32,
+        window: i32,
+        filled: i32,
+        scale: f32,
+        pos_dev: *const i32,
+        kv_fmt: i32,
+        stream: tk_stream,
+    ) -> tk_status;
+    pub fn tk_gemma4_attn_prefill_fmt(
+        ctx: *mut tk_ctx,
+        q: *const f32,
+        k_pool: *const c_void,
+        v_pool: *const c_void,
+        out: *mut f32,
+        n_tok: i32,
+        n_head: i32,
+        n_kv: i32,
+        head_dim: i32,
+        p0: i32,
+        window: i32,
+        filled: i32,
+        pool_rows: i32,
+        scale: f32,
+        mask: *const f32,
+        kv_fmt: i32,
+        stream: tk_stream,
+    ) -> tk_status;
     pub fn tk_gemma4_head_norm_rope(
         ctx: *mut tk_ctx,
         x: *mut f32,
@@ -4319,6 +4371,67 @@ pub struct LibTalusKernels {
         ) -> tk_status,
     >,
     #[allow(clippy::type_complexity)]
+    pub tk_gemma4_kv_store_fmt: Option<
+        unsafe extern "C" fn(
+            *mut tk_ctx,
+            *const f32,
+            *const f32,
+            *mut c_void,
+            *mut c_void,
+            i32,
+            i32,
+            i32,
+            i32,
+            i32,
+            i32,
+            tk_stream,
+        ) -> tk_status,
+    >,
+    #[allow(clippy::type_complexity)]
+    pub tk_gemma4_attn_decode_fmt: Option<
+        unsafe extern "C" fn(
+            *mut tk_ctx,
+            *const f32,
+            *const c_void,
+            *const c_void,
+            *mut f32,
+            *mut f32,
+            i32,
+            i32,
+            i32,
+            i32,
+            i32,
+            i32,
+            i32,
+            f32,
+            *const i32,
+            i32,
+            tk_stream,
+        ) -> tk_status,
+    >,
+    #[allow(clippy::type_complexity)]
+    pub tk_gemma4_attn_prefill_fmt: Option<
+        unsafe extern "C" fn(
+            *mut tk_ctx,
+            *const f32,
+            *const c_void,
+            *const c_void,
+            *mut f32,
+            i32,
+            i32,
+            i32,
+            i32,
+            i32,
+            i32,
+            i32,
+            i32,
+            f32,
+            *const f32,
+            i32,
+            tk_stream,
+        ) -> tk_status,
+    >,
+    #[allow(clippy::type_complexity)]
     pub tk_gemma4_head_norm_rope: Option<
         unsafe extern "C" fn(
             *mut tk_ctx,
@@ -6279,6 +6392,9 @@ impl LibTalusKernels {
                     tk_mmq_q8_buf_registered: pool.sym("tk_mmq_q8_buf_registered").ok(),
                     tk_gemma4_attn_decode: pool.sym("tk_gemma4_attn_decode").ok(),
                     tk_gemma4_attn_prefill: pool.sym("tk_gemma4_attn_prefill").ok(),
+                    tk_gemma4_kv_store_fmt: pool.sym("tk_gemma4_kv_store_fmt").ok(),
+                    tk_gemma4_attn_decode_fmt: pool.sym("tk_gemma4_attn_decode_fmt").ok(),
+                    tk_gemma4_attn_prefill_fmt: pool.sym("tk_gemma4_attn_prefill_fmt").ok(),
                     tk_gemma4_head_norm_rope: pool.sym("tk_gemma4_head_norm_rope").ok(),
                     tk_gemma4_head_norm_rope_post: pool.sym("tk_gemma4_head_norm_rope_post").ok(),
                     tk_gemma4_softcap_rows: pool.sym("tk_gemma4_softcap_rows").ok(),
@@ -6657,6 +6773,9 @@ impl LibTalusKernels {
             tk_mmq_q8_buf_registered: Some(tk_mmq_q8_buf_registered),
             tk_gemma4_attn_decode: Some(tk_gemma4_attn_decode),
             tk_gemma4_attn_prefill: Some(tk_gemma4_attn_prefill),
+            tk_gemma4_kv_store_fmt: Some(tk_gemma4_kv_store_fmt),
+            tk_gemma4_attn_decode_fmt: Some(tk_gemma4_attn_decode_fmt),
+            tk_gemma4_attn_prefill_fmt: Some(tk_gemma4_attn_prefill_fmt),
             tk_gemma4_head_norm_rope: Some(tk_gemma4_head_norm_rope),
             tk_gemma4_head_norm_rope_post: Some(tk_gemma4_head_norm_rope_post),
             tk_gemma4_softcap_rows: Some(tk_gemma4_softcap_rows),
@@ -7273,6 +7392,9 @@ tk_status tk_prefill_moe_mmq_gu_q8_l(tk_ctx* ctx, const tk_moe_mmq_product* gate
 int32_t tk_mmq_q8_buf_registered(const void* xq) { (void)xq; return 0; }
 tk_status tk_gemma4_attn_decode(tk_ctx* ctx, const float* q, const void* k_pool, const void* v_pool, float* out, float* scratch, int32_t n_tok, int32_t n_head, int32_t n_kv, int32_t head_dim, int32_t kv_stride, int32_t window, int32_t filled, float scale, const int32_t* pos_dev, tk_stream stream) { (void)ctx; (void)q; (void)k_pool; (void)v_pool; (void)out; (void)scratch; (void)n_tok; (void)n_head; (void)n_kv; (void)head_dim; (void)kv_stride; (void)window; (void)filled; (void)scale; (void)pos_dev; (void)stream; return TK_OK; }
 tk_status tk_gemma4_attn_prefill(tk_ctx* ctx, const float* q, const void* k_pool, const void* v_pool, float* out, int32_t n_tok, int32_t n_head, int32_t n_kv, int32_t head_dim, int32_t p0, int32_t window, int32_t filled, int32_t pool_rows, float scale, const float* mask, tk_stream stream) { (void)ctx; (void)q; (void)k_pool; (void)v_pool; (void)out; (void)n_tok; (void)n_head; (void)n_kv; (void)head_dim; (void)p0; (void)window; (void)filled; (void)pool_rows; (void)scale; (void)mask; (void)stream; return TK_OK; }
+tk_status tk_gemma4_kv_store_fmt(tk_ctx* ctx, const float* k, const float* v, void* k_pool, void* v_pool, int32_t n_tok, int32_t n_kv, int32_t head_dim, int32_t p0, int32_t pool_rows, int32_t kv_fmt, tk_stream stream) { (void)ctx; (void)k; (void)v; (void)k_pool; (void)v_pool; (void)n_tok; (void)n_kv; (void)head_dim; (void)p0; (void)pool_rows; (void)kv_fmt; (void)stream; return TK_OK; }
+tk_status tk_gemma4_attn_decode_fmt(tk_ctx* ctx, const float* q, const void* k_pool, const void* v_pool, float* out, float* scratch, int32_t n_tok, int32_t n_head, int32_t n_kv, int32_t head_dim, int32_t pool_rows, int32_t window, int32_t filled, float scale, const int32_t* pos_dev, int32_t kv_fmt, tk_stream stream) { (void)ctx; (void)q; (void)k_pool; (void)v_pool; (void)out; (void)scratch; (void)n_tok; (void)n_head; (void)n_kv; (void)head_dim; (void)pool_rows; (void)window; (void)filled; (void)scale; (void)pos_dev; (void)kv_fmt; (void)stream; return TK_OK; }
+tk_status tk_gemma4_attn_prefill_fmt(tk_ctx* ctx, const float* q, const void* k_pool, const void* v_pool, float* out, int32_t n_tok, int32_t n_head, int32_t n_kv, int32_t head_dim, int32_t p0, int32_t window, int32_t filled, int32_t pool_rows, float scale, const float* mask, int32_t kv_fmt, tk_stream stream) { (void)ctx; (void)q; (void)k_pool; (void)v_pool; (void)out; (void)n_tok; (void)n_head; (void)n_kv; (void)head_dim; (void)p0; (void)window; (void)filled; (void)pool_rows; (void)scale; (void)mask; (void)kv_fmt; (void)stream; return TK_OK; }
 tk_status tk_gufo_wmma_attn(tk_ctx* ctx, const float* q, const void* k_cache, const void* v_cache, float* out, int32_t rows, int32_t heads, int32_t kv_heads, int32_t head_dim, int32_t first_position, int32_t window, int32_t ring, tk_stream stream) { (void)ctx; (void)q; (void)k_cache; (void)v_cache; (void)out; (void)rows; (void)heads; (void)kv_heads; (void)head_dim; (void)first_position; (void)window; (void)ring; (void)stream; return TK_OK; }
 tk_status tk_gufo_narrow(tk_ctx* ctx, const float* x, void* out_half, int64_t count, tk_stream stream) { (void)ctx; (void)x; (void)out_half; (void)count; (void)stream; return TK_OK; }
 tk_status tk_gufo_route_compact(tk_ctx* ctx, const int32_t* ids_dev, const uint32_t* counts_dev, int32_t* pad_bounds, int32_t* cursors, int32_t* rows_token, int32_t* rows_slot, int32_t n_tokens, int32_t k_per_token, int32_t n_experts, tk_stream stream) { (void)ctx; (void)ids_dev; (void)counts_dev; (void)pad_bounds; (void)cursors; (void)rows_token; (void)rows_slot; (void)n_tokens; (void)k_per_token; (void)n_experts; (void)stream; return TK_OK; }

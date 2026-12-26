@@ -317,8 +317,9 @@ pub fn serve(engine: &mut Gemma4Engine, eos_ids: &[i32]) -> Result<()> {
     let mut out = out.lock();
     emit!(
         out,
-        "INFO engine=talus model=gemma4 vocab={v_len} chunk={chunk} kv={} kv_pool_mib={} grammar=json_schema load_s=0.0",
+        "INFO engine=talus model=gemma4 vocab={v_len} chunk={chunk} kv={} kv_fmt={} kv_pool_mib={} grammar=json_schema load_s=0.0",
         engine.kv_bytes(),
+        engine.kv_format_name(),
         engine.kv_bytes() as u64 / 1048576
     );
     emit!(out, "READY {ctx} stop");
@@ -3024,8 +3025,9 @@ pub fn serve_batched(
     }
 
     let info_line = format!(
-        "INFO engine=talus model=gemma4 vocab={v_len} chunk={chunk} kv={} kv_pool_mib={} batch_slots={n_slots} slot_cache=1 slot_prefill=1 slot_ctx={slot_ctx} slot_ring={slot_ring} grammar=json_schema load_s=0.0",
+        "INFO engine=talus model=gemma4 vocab={v_len} chunk={chunk} kv={} kv_fmt={} kv_pool_mib={} batch_slots={n_slots} slot_cache=1 slot_prefill=1 slot_ctx={slot_ctx} slot_ring={slot_ring} grammar=json_schema load_s=0.0",
         engine.kv_bytes(),
+        engine.kv_format_name(),
         engine.kv_bytes() as u64 / 1048576
     );
     let vrow_line = engine.vision().map(|v| v.vrow_line());
@@ -3096,6 +3098,17 @@ pub fn serve_main(mut args: impl Iterator<Item = String>) -> Result<i32> {
             }
             "--ctx" => opts.max_ctx = args.next().unwrap_or_default().parse().unwrap_or_default(),
             "--chunk" => opts.chunk = args.next().unwrap_or_default().parse().unwrap_or_default(),
+            "--kv" => {
+                let v = args.next().unwrap_or_default();
+                if matches!(v.trim().to_ascii_lowercase().as_str(), "fp32" | "f32") {
+                    opts.kv_format = None;
+                } else {
+                    opts.kv_format =
+                        Some(talus_core_api::KvFormat::parse(&v).map_err(|reason| {
+                            talus_core_api::CoreError::InvalidArgument { reason }
+                        })?);
+                }
+            }
             _ => {}
         }
     }

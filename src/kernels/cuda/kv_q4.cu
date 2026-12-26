@@ -3,6 +3,7 @@
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/kv_stream.hpp"
+#include "talus_kv_codec.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -264,6 +265,132 @@ void kv_gather_q4_step(const uint8_t* k_q4, const uint8_t* v_q4, const int32_t* 
         k_q4, v_q4, page_table, ids, step, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size, k_scratch,
         v_scratch);
     check("kv_gather_q4 launch");
+}
+
+namespace {
+
+template <int BITS>
+__device__ __forceinline__ void rht_store_group64(const float* __restrict__ src_row,
+                                                  uint8_t* __restrict__ dst_buf,
+                                                  uint16_t* __restrict__ dst_scale,
+                                                  long long row, int g, int lane) {
+    const float v0 = src_row[g * 64 + lane * 2 + 0];
+    const float v1 = src_row[g * 64 + lane * 2 + 1];
+    const float ss = talus::kv::wave32_sum_f(v0 * v0 + v1 * v1);
+    const float rms = sqrtf(ss * (1.0f / 64.0f));
+    const uint16_t sb = f16_from_f32(rms);
+    const float sf = f32_from_f16(sb);
+    const float inv = (sf > 1e-8f) ? (1.0f / sf) : 0.0f;
+    if (lane == 0) dst_scale[row * 4 + g] = sb;
+    if constexpr (BITS == 2) {
+        const uint32_t nib = static_cast<uint32_t>(talus::kv::lm2_quant(v0 * inv)) |
+                             (static_cast<uint32_t>(talus::kv::lm2_quant(v1 * inv)) << 2);
+        const uint32_t partner = __shfl_xor(nib, 1, 32);
+        if ((lane & 1) == 0) {
+            dst_buf[row * 64 + g * 16 + (lane >> 1)] = static_cast<uint8_t>(nib | (partner << 4));
+        }
+    } else {
+        const uint8_t q0 = talus::kv::lm4_quant(v0 * inv);
+        const uint8_t q1 = talus::kv::lm4_quant(v1 * inv);
+        dst_buf[row * 128 + g * 32 + lane] = static_cast<uint8_t>((q0 & 0x0Fu) | (q1 << 4));
+    }
+}
+
+template <int K_BITS, int V_BITS>
+__global__ void kv_append_rht_steps_kernel(uint8_t* __restrict__ k_buf, uint8_t* __restrict__ v_buf,
+                                           uint16_t* __restrict__ k_scale, uint16_t* __restrict__ v_scale,
+                                           const int32_t* __restrict__ table, const int32_t* __restrict__ step,
+                                           int step_stride, const float* __restrict__ kcur,
+                                           const float* __restrict__ vcur, int cur_stride,
+                                           int kv_heads, int page_size) {
+    const int step_idx = static_cast<int>(blockIdx.z >> 1);
+    const bool is_v = (blockIdx.z & 1u) != 0u;
+    const long long pos = static_cast<long long>(__ldg(step + static_cast<long long>(step_idx) * step_stride + kStepPos));
+    const int h = blockIdx.x;
+    const int g = blockIdx.y;  // 0..3 (64-element scale group)
+    const int lane = threadIdx.x;
+    const long long page = static_cast<long long>(table[pos / page_size]);
+    if (page < 0) return;
+    const long long row = (page * kv_heads + h) * page_size + (pos % page_size);
+    const float* src = (is_v ? vcur : kcur) + static_cast<long long>(step_idx) * cur_stride + h * 256;
+    if (!is_v) {
+        rht_store_group64<K_BITS>(src, k_buf, k_scale, row, g, lane);
+    } else {
+        rht_store_group64<V_BITS>(src, v_buf, v_scale, row, g, lane);
+    }
+}
+
+template <int K_BITS, int V_BITS>
+__global__ void kv_append_rht_batch_kernel(uint8_t* __restrict__ k_buf, uint8_t* __restrict__ v_buf,
+                                           uint16_t* __restrict__ k_scale, uint16_t* __restrict__ v_scale,
+                                           const int32_t* __restrict__ table, int64_t pos0,
+                                           const float* __restrict__ K, const float* __restrict__ V,
+                                           int kv_heads, int page_size, int is_v_grid) {
+    const long long t = blockIdx.x;
+    const long long pos = pos0 + t;
+    const int h = blockIdx.y;
+    const int g = blockIdx.z;  // 0..3
+    const int lane = threadIdx.x;
+    const long long page = static_cast<long long>(table[pos / page_size]);
+    if (page < 0) return;
+    const long long row = (page * kv_heads + h) * page_size + (pos % page_size);
+    const float* src = (is_v_grid ? V : K) + (t * kv_heads + h) * 256;
+    if (!is_v_grid) {
+        rht_store_group64<K_BITS>(src, k_buf, k_scale, row, g, lane);
+    } else {
+        rht_store_group64<V_BITS>(src, v_buf, v_scale, row, g, lane);
+    }
+}
+
+}  // namespace
+
+void kv_append_rht_steps(uint8_t* k_buf, uint8_t* v_buf, uint16_t* k_scale, uint16_t* v_scale,
+                         const int32_t* page_table, const int32_t* step, int step_stride, int n_steps,
+                         const float* kcur, const float* vcur, int cur_stride, const QsaShapes& s,
+                         int kv_fmt, void* stream) {
+    if (n_steps <= 0) return;
+    need_256(s, "kv_append_rht_steps");
+    const dim3 grid(static_cast<unsigned>(s.n_head_kv), 4u, static_cast<unsigned>(n_steps * 2));
+    cudaStream_t cs = static_cast<cudaStream_t>(stream);
+    if (kv_fmt == 6) {
+        kv_append_rht_steps_kernel<2, 2><<<grid, 32, 0, cs>>>(
+            k_buf, v_buf, k_scale, v_scale, page_table, step, step_stride, kcur, vcur, cur_stride,
+            static_cast<int>(s.n_head_kv), static_cast<int>(s.page_size));
+    } else if (kv_fmt == 5) {
+        kv_append_rht_steps_kernel<4, 2><<<grid, 32, 0, cs>>>(
+            k_buf, v_buf, k_scale, v_scale, page_table, step, step_stride, kcur, vcur, cur_stride,
+            static_cast<int>(s.n_head_kv), static_cast<int>(s.page_size));
+    } else {
+        kv_append_rht_steps_kernel<4, 4><<<grid, 32, 0, cs>>>(
+            k_buf, v_buf, k_scale, v_scale, page_table, step, step_stride, kcur, vcur, cur_stride,
+            static_cast<int>(s.n_head_kv), static_cast<int>(s.page_size));
+    }
+    check("kv_append_rht_steps launch");
+}
+
+void kv_append_rht(uint8_t* k_buf, uint8_t* v_buf, uint16_t* k_scale, uint16_t* v_scale,
+                   const int32_t* page_table, int64_t pos0, int64_t T, const float* K, const float* V,
+                   const QsaShapes& s, int kv_fmt, void* stream) {
+    if (T <= 0) return;
+    need_256(s, "kv_append_rht");
+    const dim3 grid(static_cast<unsigned>(T), static_cast<unsigned>(s.n_head_kv), 4u);
+    cudaStream_t cs = static_cast<cudaStream_t>(stream);
+    for (int is_v = 0; is_v < 2; ++is_v) {
+        if (kv_fmt == 6) {
+            kv_append_rht_batch_kernel<2, 2><<<grid, 32, 0, cs>>>(
+                k_buf, v_buf, k_scale, v_scale, page_table, pos0, K, V,
+                static_cast<int>(s.n_head_kv), static_cast<int>(s.page_size), is_v);
+        } else if (kv_fmt == 5) {
+            kv_append_rht_batch_kernel<4, 2><<<grid, 32, 0, cs>>>(
+                k_buf, v_buf, k_scale, v_scale, page_table, pos0, K, V,
+                static_cast<int>(s.n_head_kv), static_cast<int>(s.page_size), is_v);
+        } else {
+            kv_append_rht_batch_kernel<4, 4><<<grid, 32, 0, cs>>>(
+                k_buf, v_buf, k_scale, v_scale, page_table, pos0, K, V,
+                static_cast<int>(s.n_head_kv), static_cast<int>(s.page_size), is_v);
+        }
+    }
+    check("kv_append_rht batch launch");
 }
 
 }  // namespace strata::kernels

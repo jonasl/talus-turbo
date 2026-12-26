@@ -115,9 +115,28 @@ impl LayerPool {
                 out[6] = base + self.off[0] as usize; // k_q4
                 out[7] = base + self.off[1] as usize; // v_q4
             }
-            KvFormat::Int8 | KvFormat::RhtK4V4 | KvFormat::RhtK4V2 | KvFormat::RhtK2V2 => {
+            KvFormat::Int8 => {
                 out[2] = base + self.off[0] as usize; // k_q
                 out[3] = base + self.off[1] as usize; // v_q
+                out[4] = base + self.off[2] as usize; // k_scale
+                out[5] = base + self.off[3] as usize; // v_scale
+            }
+            KvFormat::RhtK4V4 => {
+                out[6] = base + self.off[0] as usize; // k_q4 (4-bit LM4)
+                out[7] = base + self.off[1] as usize; // v_q4 (4-bit LM4)
+                out[4] = base + self.off[2] as usize; // k_scale (fp16 RMS/64)
+                out[5] = base + self.off[3] as usize; // v_scale (fp16 RMS/64)
+            }
+            KvFormat::RhtK4V2 => {
+                out[6] = base + self.off[0] as usize; // k_q4 (4-bit LM4)
+                out[3] = base + self.off[1] as usize; // v_q  (2-bit LM2)
+                out[4] = base + self.off[2] as usize; // k_scale
+                out[5] = base + self.off[3] as usize; // v_scale
+            }
+            KvFormat::RhtK2V2 => {
+                out[2] = base + self.off[0] as usize; // k_q  (2-bit LM2)
+                out[6] = base + self.off[0] as usize; // k_q4 sentinel alias
+                out[3] = base + self.off[1] as usize; // v_q  (2-bit LM2)
                 out[4] = base + self.off[2] as usize; // k_scale
                 out[5] = base + self.off[3] as usize; // v_scale
             }

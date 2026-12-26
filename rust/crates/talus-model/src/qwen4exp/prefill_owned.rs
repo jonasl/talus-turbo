@@ -176,6 +176,22 @@ struct OwnedP2Fns {
         *const TkP2KvPools,
         *const TkP2KvPools,
     ),
+    kv_append_rht: Option<
+        unsafe extern "C" fn(
+            *mut u8,
+            *mut u8,
+            *mut u16,
+            *mut u16,
+            *const i32,
+            i64,
+            i64,
+            *const f32,
+            *const f32,
+            *const TkP2QsaShapes,
+            i32,
+            Vp,
+        ),
+    >,
     indexer_append_batch: unsafe extern "C" fn(
         *const f32,
         i64,
@@ -439,6 +455,7 @@ impl OwnedP2Fns {
             fwht256: load_p2_sym("tk_qwen4exp_p2_fwht256")?,
             kv_append: load_p2_sym("tk_qwen4exp_p2_kv_append")?,
             kv_append_q4: load_p2_sym("tk_qwen4exp_p2_kv_append_q4")?,
+            kv_append_rht: load_p2_sym("tk_qwen4exp_p2_kv_append_rht").ok(),
             indexer_append_batch: load_p2_sym("tk_qwen4exp_p2_indexer_append_batch")?,
             block_scores_tc: load_p2_sym("tk_qwen4exp_p2_block_scores_tc")?,
             block_scores: load_p2_sym("tk_qwen4exp_p2_block_scores")?,
@@ -1854,7 +1871,35 @@ impl OwnedPrefill {
                         (f.fwht256)(self.k_buf.as_mut_ptr(), t64 * nkv, cs);
                         (f.fwht256)(self.v_buf.as_mut_ptr(), t64 * nkv, cs);
                     }
-                    if st.kv_q4 {
+                    if st.kv_rht_fmt != 0 {
+                        let kb = if st.kv_rht_fmt == 6 {
+                            st.k_q as *mut u8
+                        } else {
+                            st.k_q4
+                        };
+                        let vb = if st.kv_rht_fmt == 4 {
+                            st.v_q4
+                        } else {
+                            st.v_q as *mut u8
+                        };
+                        let append_rht = f.kv_append_rht.ok_or_else(|| {
+                            "owned prefill: tk_qwen4exp_p2_kv_append_rht missing (rebuild libtalus_kernels_qwen4)".to_string()
+                        })?;
+                        append_rht(
+                            kb,
+                            vb,
+                            st.k_scale,
+                            st.v_scale,
+                            st.page_table,
+                            i64::from(pos0),
+                            t64,
+                            self.k_buf.as_ptr(),
+                            self.v_buf.as_ptr(),
+                            &qsa_shapes,
+                            st.kv_rht_fmt,
+                            cs,
+                        );
+                    } else if st.kv_q4 {
                         (f.kv_append_q4)(
                             st.k_q4,
                             st.v_q4,
@@ -1954,44 +1999,74 @@ impl OwnedPrefill {
                     if st.kv_rot {
                         (f.fwht256)(self.q_buf.as_mut_ptr(), t64 * nh, cs);
                     }
-                    let pools = TkP2AttnPools {
-                        k_pool: if !st.kv_int8 && !st.kv_q4 && !st.kv_hybrid {
-                            st.k_pool
-                        } else {
-                            ptr::null()
-                        },
-                        v_pool: if !st.kv_int8 && !st.kv_q4 && !st.kv_hybrid {
-                            st.v_pool
-                        } else {
-                            ptr::null()
-                        },
-                        k_q: if st.kv_int8 || st.kv_hybrid {
-                            st.k_q
-                        } else {
-                            ptr::null()
-                        },
-                        v_q: if st.kv_int8 && !st.kv_hybrid {
-                            st.v_q
-                        } else {
-                            ptr::null()
-                        },
-                        k_scale: if st.kv_int8 || st.kv_hybrid {
-                            st.k_scale
-                        } else {
-                            ptr::null()
-                        },
-                        v_scale: if st.kv_int8 && !st.kv_hybrid {
-                            st.v_scale
-                        } else {
-                            ptr::null()
-                        },
-                        k_q4: if st.kv_q4 { st.k_q4 } else { ptr::null() },
-                        v_q4: if st.kv_q4 || st.kv_hybrid {
-                            st.v_q4
-                        } else {
-                            ptr::null()
-                        },
-                        page_table: st.page_table,
+                    let pools = if st.kv_rht_fmt != 0 {
+                        TkP2AttnPools {
+                            k_pool: ptr::null(),
+                            v_pool: ptr::null(),
+                            k_q: if st.kv_rht_fmt == 6 {
+                                st.k_q
+                            } else {
+                                ptr::null()
+                            },
+                            v_q: if st.kv_rht_fmt == 5 || st.kv_rht_fmt == 6 {
+                                st.v_q
+                            } else {
+                                ptr::null()
+                            },
+                            k_scale: st.k_scale,
+                            v_scale: st.v_scale,
+                            k_q4: if st.kv_rht_fmt == 6 {
+                                st.k_q as *const u8
+                            } else {
+                                st.k_q4
+                            },
+                            v_q4: if st.kv_rht_fmt == 4 {
+                                st.v_q4
+                            } else {
+                                ptr::null()
+                            },
+                            page_table: st.page_table,
+                        }
+                    } else {
+                        TkP2AttnPools {
+                            k_pool: if !st.kv_int8 && !st.kv_q4 && !st.kv_hybrid {
+                                st.k_pool
+                            } else {
+                                ptr::null()
+                            },
+                            v_pool: if !st.kv_int8 && !st.kv_q4 && !st.kv_hybrid {
+                                st.v_pool
+                            } else {
+                                ptr::null()
+                            },
+                            k_q: if st.kv_int8 || st.kv_hybrid {
+                                st.k_q
+                            } else {
+                                ptr::null()
+                            },
+                            v_q: if st.kv_int8 && !st.kv_hybrid {
+                                st.v_q
+                            } else {
+                                ptr::null()
+                            },
+                            k_scale: if st.kv_int8 || st.kv_hybrid {
+                                st.k_scale
+                            } else {
+                                ptr::null()
+                            },
+                            v_scale: if st.kv_int8 && !st.kv_hybrid {
+                                st.v_scale
+                            } else {
+                                ptr::null()
+                            },
+                            k_q4: if st.kv_q4 { st.k_q4 } else { ptr::null() },
+                            v_q4: if st.kv_q4 || st.kv_hybrid {
+                                st.v_q4
+                            } else {
+                                ptr::null()
+                            },
+                            page_table: st.page_table,
+                        }
                     };
                     let ld_a = nh * hd + 64;
                     let gated_ok = !st.kv_rot

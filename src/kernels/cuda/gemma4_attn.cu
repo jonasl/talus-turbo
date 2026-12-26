@@ -5,6 +5,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "strata/kernels/gemma4_attn.hpp"
+#include "talus_kv_codec.cuh"
 
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
@@ -1034,6 +1035,823 @@ void gemma4_softcap_rows(float* x, long long n, float cap, float inv_embd, void*
     const float inv_cap = cap > 0.0f ? 1.0f / cap : 0.0f;
     gemma4_softcap_rows_kernel<<<blocks, kThreads, 0, static_cast<cudaStream_t>(stream)>>>(x, n, cap, inv_cap,
                                                                                             inv_embd);
+}
+
+// ============================================================================
+// Unified inline-scale quantized KV kernels (shared include/talus_kv_codec.cuh)
+// Supports kv_fmt in 0..6: fp16, int8, q4_0, k8v4, rht_k4v4, rht_k4v2, rht_k2v2
+// for head_dim in {256 (NH=1), 512 (NH=2)}.
+// ============================================================================
+namespace {
+
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+    defined(__gfx1150__) || defined(__gfx1151__)
+#define G4_ATTN_GFX11 1
+#else
+#define G4_ATTN_GFX11 0
+#endif
+
+using g4_f16x16 = _Float16 __attribute__((ext_vector_type(16)));
+using g4_f32x8  = float    __attribute__((ext_vector_type(8)));
+
+template <int FMT>
+__global__ void __launch_bounds__(64) gemma4_kv_store_fmt_kernel(
+    const float* __restrict__ k, const float* __restrict__ v,
+    uint8_t* __restrict__ k_pool, uint8_t* __restrict__ v_pool,
+    int n_tok, int n_kv, int head_dim, int p0, int pool_rows) {
+    constexpr int K_RK = talus::kv::inline_row_kind(FMT, false);
+    constexpr int V_RK = talus::kv::inline_row_kind(FMT, true);
+    constexpr int K_BLK_B = talus::kv::inline_row_bytes_256(FMT, false);
+    constexpr int V_BLK_B = talus::kv::inline_row_bytes_256(FMT, true);
+
+    const int nh = head_dim >> 8;  // 1 or 2
+    const int tok = blockIdx.x;
+    const int kh_ih = blockIdx.y;
+    const int kvh = kh_ih / nh;
+    const int ih = kh_ih - kvh * nh;
+    if (tok >= n_tok || kvh >= n_kv) return;
+
+    const int wv = threadIdx.x >> 5;  // 0 = K, 1 = V
+    const int lane = threadIdx.x & 31;
+    const int phys = (p0 + tok) % pool_rows;
+    const size_t src_off = (static_cast<size_t>(tok) * n_kv + kvh) * head_dim + static_cast<size_t>(ih) * 256u;
+
+    if (wv == 0) {
+        const size_t dst_off =
+            ((static_cast<size_t>(phys) * n_kv + kvh) * nh + ih) * static_cast<size_t>(K_BLK_B);
+        talus::kv::store_row256_kind<K_RK>(k + src_off, k_pool + dst_off, lane, talus::kv::kRhtSeedQK);
+    } else if (v != nullptr && v_pool != nullptr) {
+        const size_t dst_off =
+            ((static_cast<size_t>(phys) * n_kv + kvh) * nh + ih) * static_cast<size_t>(V_BLK_B);
+        talus::kv::store_row256_kind<V_RK>(v + src_off, v_pool + dst_off, lane, talus::kv::kRhtSeedVO);
+    }
+}
+
+template <int FMT, int G, int NH>
+__global__ void gemma4_decode_fmt_kernel(
+    const float* __restrict__ q, const uint8_t* __restrict__ k_pool, const uint8_t* __restrict__ v_pool,
+    float* __restrict__ out, const int32_t* __restrict__ pos_dev,
+    int n_head, int n_kv, int head_dim, int rows, int window, int filled, float scale) {
+    constexpr int K_RK = talus::kv::inline_row_kind(FMT, false);
+    constexpr int V_RK = talus::kv::inline_row_kind(FMT, true);
+    constexpr size_t K_BLK_B = static_cast<size_t>(talus::kv::inline_row_bytes_256(FMT, false));
+    constexpr size_t V_BLK_B = static_cast<size_t>(talus::kv::inline_row_bytes_256(FMT, true));
+
+    const int lane = threadIdx.x & 31;
+    const int b = blockIdx.x, kvh = blockIdx.y;
+    const int h = kvh * G + static_cast<int>(blockIdx.z) * (static_cast<int>(blockDim.x) >> 5) +
+                  static_cast<int>(threadIdx.x >> 5);
+    if (h >= (kvh + 1) * G) return;
+
+    const bool full_alias = (v_pool == nullptr);
+    const uint8_t* const vp = full_alias ? k_pool : v_pool;
+    const int hi = (full_alias || window <= 0) ? (rows - 1) : (window - 1);
+
+    float qv[NH][8];
+    const float* qrow = q + (static_cast<size_t>(b) * n_head + h) * head_dim;
+#pragma unroll
+    for (int ih = 0; ih < NH; ++ih) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int d0 = ih * 256 + 64 * i + 2 * lane;
+            qv[ih][2 * i + 0] = qrow[d0 + 0] * scale;
+            qv[ih][2 * i + 1] = qrow[d0 + 1] * scale;
+        }
+        if constexpr (K_RK == talus::kv::kRkQ4) {
+            talus::kv::fwht256_attn(qv[ih], lane);
+        } else if constexpr (K_RK == talus::kv::kRkLm4 || K_RK == talus::kv::kRkLm2) {
+            talus::kv::rht256_attn_fwd(qv[ih], lane, talus::kv::kRhtSeedQK);
+        }
+    }
+
+    const int pos = pos_dev[b];
+    const int D = filled - 1 - pos;
+    const int hiX = min(min(D + hi, filled - 1), rows - 1);
+    const int cnt = hiX >= D ? (hiX - D + 1) : 0;
+    const int rA = cnt > 0 ? ((filled - 1 - hiX) % rows) : 0;
+    const int end1 = cnt > 0 ? min(rows, rA + cnt) : 0;
+    const int end2 = (rA + cnt > rows) ? (rA + cnt - rows) : 0;
+
+    float m = -FLT_MAX, l = 0.f;
+    float acc[NH][8];
+#pragma unroll
+    for (int ih = 0; ih < NH; ++ih)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) acc[ih][i] = 0.f;
+
+    auto scan_seg = [&](int pa, int pb) {
+        for (int r = pa; r < pb; ++r) {
+            const int X = (filled - 1 - r + rows) % rows;
+            if (X < D || X - D > hi) continue;
+            float dot = 0.f;
+            const size_t k_base = (static_cast<size_t>(r) * n_kv + kvh) * NH * K_BLK_B;
+#pragma unroll
+            for (int ih = 0; ih < NH; ++ih) {
+                const uint8_t* kr = k_pool + k_base + ih * K_BLK_B;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    float k0, k1;
+                    talus::kv::load_row256_pair<K_RK>(kr, i, lane, k0, k1);
+                    dot = fmaf(qv[ih][2 * i + 0], k0, fmaf(qv[ih][2 * i + 1], k1, dot));
+                }
+            }
+            dot = warp_sum(dot);
+            const float mx = fmaxf(m, dot);
+            const float eo = (m == -FLT_MAX) ? 0.f : __expf(m - mx);
+            const float p = __expf(dot - mx);
+            l = l * eo + p;
+            m = mx;
+
+            const size_t v_base = (static_cast<size_t>(r) * n_kv + kvh) * NH * V_BLK_B;
+#pragma unroll
+            for (int ih = 0; ih < NH; ++ih) {
+                const uint8_t* vr = vp + v_base + ih * V_BLK_B;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    float v0, v1;
+                    talus::kv::load_row256_pair<V_RK>(vr, i, lane, v0, v1);
+                    acc[ih][2 * i + 0] = fmaf(p, v0, acc[ih][2 * i + 0] * eo);
+                    acc[ih][2 * i + 1] = fmaf(p, v1, acc[ih][2 * i + 1] * eo);
+                }
+            }
+        }
+    };
+    if (end2 > 0) {
+        scan_seg(0, end2);
+        scan_seg(rA, end1);
+    } else {
+        scan_seg(rA, end1);
+    }
+
+    float* orow = out + (static_cast<size_t>(b) * n_head + h) * head_dim;
+    const float inv = (l > 0.f) ? (1.f / l) : 0.f;
+#pragma unroll
+    for (int ih = 0; ih < NH; ++ih) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) acc[ih][i] *= inv;
+        if constexpr (V_RK == talus::kv::kRkQ4) {
+            talus::kv::fwht256_attn(acc[ih], lane);
+        } else if constexpr (V_RK == talus::kv::kRkLm4 || V_RK == talus::kv::kRkLm2) {
+            talus::kv::rht256_attn_inv(acc[ih], lane, talus::kv::kRhtSeedVO);
+        }
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int d0 = ih * 256 + 64 * i + 2 * lane;
+            orow[d0 + 0] = acc[ih][2 * i + 0];
+            orow[d0 + 1] = acc[ih][2 * i + 1];
+        }
+    }
+}
+
+template <int FMT, int G, int NH>
+__global__ void gemma4_decode_split_fmt_kernel(
+    const float* __restrict__ q, const uint8_t* __restrict__ k_pool, const uint8_t* __restrict__ v_pool,
+    float* __restrict__ partial, const int32_t* __restrict__ pos_dev,
+    int n_head, int n_kv, int head_dim, int rows, int window, int filled,
+    int lim, int chunk, int n_sub, int n_split, float scale) {
+    constexpr int K_RK = talus::kv::inline_row_kind(FMT, false);
+    constexpr int V_RK = talus::kv::inline_row_kind(FMT, true);
+    constexpr size_t K_BLK_B = static_cast<size_t>(talus::kv::inline_row_bytes_256(FMT, false));
+    constexpr size_t V_BLK_B = static_cast<size_t>(talus::kv::inline_row_bytes_256(FMT, true));
+
+    const int lane = threadIdx.x & 31;
+    const int b = blockIdx.x, kvh = blockIdx.y;
+    const int sub = static_cast<int>(blockIdx.z) % n_sub;
+    const int sp = static_cast<int>(blockIdx.z) / n_sub;
+    const int h = kvh * G + sub * (static_cast<int>(blockDim.x) >> 5) + static_cast<int>(threadIdx.x >> 5);
+    if (h >= (kvh + 1) * G) return;
+
+    const bool full_alias = (v_pool == nullptr);
+    const uint8_t* const vp = full_alias ? k_pool : v_pool;
+    const int hi = (full_alias || window <= 0) ? (rows - 1) : (window - 1);
+
+    const int pos = pos_dev[b];
+    const int D = filled - 1 - pos;
+    const int hiX = min(min(D + hi, filled - 1), rows - 1);
+    const int cnt = hiX >= D ? (hiX - D + 1) : 0;
+    const int rA = cnt > 0 ? ((filled - 1 - hiX) % rows) : 0;
+    const int k_beg = sp * chunk;
+    const int k_end = min(min(k_beg + chunk, lim), cnt);
+
+    const int stride = head_dim + 2;
+    float* dst = partial + ((static_cast<size_t>(b) * n_head + h) * n_split + sp) * stride;
+    if (k_beg >= k_end) {
+        if (lane == 0) {
+            dst[0] = -FLT_MAX;
+            dst[1] = 0.f;
+        }
+        return;
+    }
+
+    float qv[NH][8];
+    const float* qrow = q + (static_cast<size_t>(b) * n_head + h) * head_dim;
+#pragma unroll
+    for (int ih = 0; ih < NH; ++ih) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int d0 = ih * 256 + 64 * i + 2 * lane;
+            qv[ih][2 * i + 0] = qrow[d0 + 0] * scale;
+            qv[ih][2 * i + 1] = qrow[d0 + 1] * scale;
+        }
+        if constexpr (K_RK == talus::kv::kRkQ4) {
+            talus::kv::fwht256_attn(qv[ih], lane);
+        } else if constexpr (K_RK == talus::kv::kRkLm4 || K_RK == talus::kv::kRkLm2) {
+            talus::kv::rht256_attn_fwd(qv[ih], lane, talus::kv::kRhtSeedQK);
+        }
+    }
+
+    float m = -FLT_MAX, l = 0.f;
+    float acc[NH][8];
+#pragma unroll
+    for (int ih = 0; ih < NH; ++ih)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) acc[ih][i] = 0.f;
+
+    for (int k = k_beg; k < k_end; ++k) {
+        const int r = (rA + k) % rows;
+        const int X = (filled - 1 - r + rows) % rows;
+        if (X < D || X - D > hi) continue;
+
+        float dot = 0.f;
+        const size_t k_base = (static_cast<size_t>(r) * n_kv + kvh) * NH * K_BLK_B;
+#pragma unroll
+        for (int ih = 0; ih < NH; ++ih) {
+            const uint8_t* kr = k_pool + k_base + ih * K_BLK_B;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                float k0, k1;
+                talus::kv::load_row256_pair<K_RK>(kr, i, lane, k0, k1);
+                dot = fmaf(qv[ih][2 * i + 0], k0, fmaf(qv[ih][2 * i + 1], k1, dot));
+            }
+        }
+        dot = warp_sum(dot);
+        const float mx = fmaxf(m, dot);
+        const float eo = (m == -FLT_MAX) ? 0.f : __expf(m - mx);
+        const float p = __expf(dot - mx);
+        l = l * eo + p;
+        m = mx;
+
+        const size_t v_base = (static_cast<size_t>(r) * n_kv + kvh) * NH * V_BLK_B;
+#pragma unroll
+        for (int ih = 0; ih < NH; ++ih) {
+            const uint8_t* vr = vp + v_base + ih * V_BLK_B;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                float v0, v1;
+                talus::kv::load_row256_pair<V_RK>(vr, i, lane, v0, v1);
+                acc[ih][2 * i + 0] = fmaf(p, v0, acc[ih][2 * i + 0] * eo);
+                acc[ih][2 * i + 1] = fmaf(p, v1, acc[ih][2 * i + 1] * eo);
+            }
+        }
+    }
+
+    if (lane == 0) {
+        dst[0] = m;
+        dst[1] = l;
+    }
+#pragma unroll
+    for (int ih = 0; ih < NH; ++ih) {
+        // Linear combine in gemma4_decode_combine_kernel commutes with orthogonal FWHT/RHT!
+        if constexpr (V_RK == talus::kv::kRkQ4) {
+            talus::kv::fwht256_attn(acc[ih], lane);
+        } else if constexpr (V_RK == talus::kv::kRkLm4 || V_RK == talus::kv::kRkLm2) {
+            talus::kv::rht256_attn_inv(acc[ih], lane, talus::kv::kRhtSeedVO);
+        }
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int d0 = ih * 256 + 64 * i + 2 * lane;
+            dst[2 + d0 + 0] = acc[ih][2 * i + 0];
+            dst[2 + d0 + 1] = acc[ih][2 * i + 1];
+        }
+    }
+}
+
+// Fast gfx11 WMMA 16x16x16 tiled FlashAttention prefill for inline-scale quantized KV.
+// 16 Q rows = (16 / G) tokens x G query heads sharing 1 KV head (G in {2, 8}, NH in {1, 2}).
+template <int FMT, int G, int NH>
+__global__ void __launch_bounds__(128) gemma4_prefill_fmt_wmma_kernel(
+    const float* __restrict__ q, const uint8_t* __restrict__ k_pool, const uint8_t* __restrict__ v_pool,
+    float* __restrict__ out, int n_tok, int n_head, int n_kv, int head_dim,
+    int rows, int window, int filled, int age0, float scale) {
+#if G4_ATTN_GFX11
+    constexpr int T_BLK = 16 / G;  // G=8 -> 2 toks, G=2 -> 8 toks
+    constexpr int BK = 32;
+    constexpr int HS = 264;
+    constexpr int K_RK = talus::kv::inline_row_kind(FMT, false);
+    constexpr int V_RK = talus::kv::inline_row_kind(FMT, true);
+    constexpr bool K_ROT = (K_RK == talus::kv::kRkQ4 || K_RK == talus::kv::kRkLm4 || K_RK == talus::kv::kRkLm2);
+    constexpr bool V_ROT = (V_RK == talus::kv::kRkQ4 || V_RK == talus::kv::kRkLm4 || V_RK == talus::kv::kRkLm2);
+    constexpr size_t K_BLK_B = static_cast<size_t>(talus::kv::inline_row_bytes_256(FMT, false));
+    constexpr size_t V_BLK_B = static_cast<size_t>(talus::kv::inline_row_bytes_256(FMT, true));
+
+    const int tile = blockIdx.x;
+    const int kvh = blockIdx.y;
+    const int t0 = tile * T_BLK;
+    if (t0 >= n_tok || kvh >= n_kv) return;
+
+    __shared__ __attribute__((aligned(16))) _Float16 s_q[NH][16][HS];
+    __shared__ __attribute__((aligned(16))) _Float16 s_kv[BK][HS];
+    __shared__ float s_part[2][16][BK];
+    __shared__ __attribute__((aligned(16))) _Float16 s_p[16][BK];
+    __shared__ int32_t s_pos[BK];
+    __shared__ int32_t s_qpos[16];
+    __shared__ float s_m[16];
+    __shared__ float s_l[16];
+    __shared__ float s_rescale[16];
+
+    const int tid = threadIdx.x;
+    const int wv = tid >> 5;
+    const int lane = tid & 31;
+    const int l16 = lane & 15;
+    const int hi = lane >> 4;
+    const uint8_t* const vp = (v_pool == nullptr) ? k_pool : v_pool;
+
+    if (tid < 16) {
+        const int b = t0 + (tid / G);
+        s_qpos[tid] = (b < n_tok) ? (age0 + b) : -1;
+        s_m[tid] = -FLT_MAX;
+        s_l[tid] = 0.f;
+        s_rescale[tid] = 1.f;
+    }
+
+    // 1. Load 16 Q rows into s_q[NH][16][264] FP16 (rotating per 256-dim half if K is rotated).
+    for (int qr = wv; qr < 16; qr += 4) {
+        const int b = t0 + (qr / G);
+        const int h = kvh * G + (qr % G);
+        const bool valid = (b < n_tok);
+        const float* qrow = valid ? (q + (static_cast<size_t>(b) * n_head + h) * head_dim) : nullptr;
+#pragma unroll
+        for (int ih = 0; ih < NH; ++ih) {
+            float qreg[8];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int d0 = ih * 256 + 64 * i + 2 * lane;
+                qreg[2 * i + 0] = valid ? (qrow[d0 + 0] * scale) : 0.f;
+                qreg[2 * i + 1] = valid ? (qrow[d0 + 1] * scale) : 0.f;
+            }
+            if constexpr (K_ROT) {
+                if constexpr (K_RK == talus::kv::kRkQ4) {
+                    talus::kv::fwht256_attn(qreg, lane);
+                } else {
+                    talus::kv::rht256_attn_fwd(qreg, lane, talus::kv::kRhtSeedQK);
+                }
+            }
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int d0 = 64 * i + 2 * lane;
+                s_q[ih][qr][d0 + 0] = static_cast<_Float16>(talus::kv::sat_f16_range(qreg[2 * i + 0]));
+                s_q[ih][qr][d0 + 1] = static_cast<_Float16>(talus::kv::sat_f16_range(qreg[2 * i + 1]));
+            }
+        }
+    }
+    __syncthreads();
+
+    const int qpos_min = age0 + t0;
+    const int qpos_max = age0 + min(t0 + T_BLK - 1, n_tok - 1);
+    const int oldest_in_pool = max(0, filled - rows);
+    const int k_start = max(oldest_in_pool, (window > 0) ? max(0, qpos_min - window + 1) : 0);
+
+    g4_f32x8 o_acc[NH][4];
+#pragma unroll
+    for (int ih = 0; ih < NH; ++ih)
+#pragma unroll
+        for (int m = 0; m < 4; ++m) o_acc[ih][m] = {0, 0, 0, 0, 0, 0, 0, 0};
+
+    const int k_blk = (wv >> 1) * 16;
+    const int d_half = wv & 1;
+    const int d_beg = d_half * 128;
+    const int d_base = wv * 64;
+
+    for (int kp0 = k_start; kp0 <= qpos_max; kp0 += BK) {
+        if (tid < BK) {
+            const int kp = kp0 + tid;
+            s_pos[tid] = (kp <= qpos_max) ? kp : -1;
+        }
+        __syncthreads();
+
+        // 2. Q[16, 256*NH] @ K[32, 256*NH]^T via FP16 WMMA, one 256-dim half at a time.
+#pragma unroll
+        for (int ih = 0; ih < NH; ++ih) {
+            for (int j = wv; j < BK; j += 4) {
+                const int kp = s_pos[j];
+                if (kp < 0) {
+                    *reinterpret_cast<uint4*>(&s_kv[j][lane * 8]) = make_uint4(0, 0, 0, 0);
+                    continue;
+                }
+                const int phys = kp % rows;
+                const uint8_t* kr =
+                    k_pool + ((static_cast<size_t>(phys) * n_kv + kvh) * NH + ih) * K_BLK_B;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    float k0, k1;
+                    talus::kv::load_row256_pair<K_RK>(kr, i, lane, k0, k1);
+                    s_kv[j][64 * i + 2 * lane + 0] = static_cast<_Float16>(talus::kv::sat_f16_range(k0));
+                    s_kv[j][64 * i + 2 * lane + 1] = static_cast<_Float16>(talus::kv::sat_f16_range(k1));
+                }
+            }
+            __syncthreads();
+
+            g4_f32x8 sc = {0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+            for (int d = 0; d < 128; d += 16) {
+                const g4_f16x16 A = *reinterpret_cast<const g4_f16x16*>(&s_q[ih][l16][d_beg + d]);
+                const g4_f16x16 B = *reinterpret_cast<const g4_f16x16*>(&s_kv[k_blk + l16][d_beg + d]);
+                sc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(A, B, sc);
+            }
+#pragma unroll
+            for (int kk = 0; kk < 8; ++kk) {
+                if (ih == 0) s_part[d_half][2 * kk + hi][k_blk + l16] = sc[kk];
+                else         s_part[d_half][2 * kk + hi][k_blk + l16] += sc[kk];
+            }
+            __syncthreads();
+        }
+
+        // 3. Online softmax over [16 Q rows][32 keys] with causal + SWA mask.
+        const int kp = s_pos[lane];
+#pragma unroll
+        for (int hr = 0; hr < 4; ++hr) {
+            const int qr = wv * 4 + hr;
+            const int qp = s_qpos[qr];
+            const bool valid =
+                (qp >= 0 && kp >= 0 && kp <= qp && (window <= 0 || (qp - kp) < window));
+            const float score = valid ? (s_part[0][qr][lane] + s_part[1][qr][lane]) : -FLT_MAX;
+            const float m_tile = warp_max(score);
+            const float m_old = s_m[qr];
+            const float m_new = fmaxf(m_old, m_tile);
+            const float exp_old = (m_old == -FLT_MAX || m_new == -FLT_MAX) ? 0.f : __expf(m_old - m_new);
+            const float p = (valid && m_new > -FLT_MAX) ? __expf(score - m_new) : 0.f;
+            const float l_tile = warp_sum(p);
+            s_p[qr][lane] = static_cast<_Float16>(p);
+            if (lane == 0) {
+                s_m[qr] = m_new;
+                s_l[qr] = s_l[qr] * exp_old + l_tile;
+                s_rescale[qr] = exp_old;
+            }
+        }
+        __syncthreads();
+
+        float resc[8];
+#pragma unroll
+        for (int kk = 0; kk < 8; ++kk) resc[kk] = s_rescale[2 * kk + hi];
+#pragma unroll
+        for (int ih = 0; ih < NH; ++ih)
+#pragma unroll
+            for (int m = 0; m < 4; ++m)
+#pragma unroll
+                for (int kk = 0; kk < 8; ++kk) o_acc[ih][m][kk] *= resc[kk];
+
+        // 4. O += P[16, 32] @ V[32, 256*NH] via FP16 WMMA, one 256-dim half at a time.
+#pragma unroll
+        for (int ih = 0; ih < NH; ++ih) {
+            for (int j = wv; j < BK; j += 4) {
+                const int kpv = s_pos[j];
+                if (kpv < 0) {
+                    *reinterpret_cast<uint4*>(&s_kv[j][lane * 8]) = make_uint4(0, 0, 0, 0);
+                    continue;
+                }
+                const int phys = kpv % rows;
+                const uint8_t* vr =
+                    vp + ((static_cast<size_t>(phys) * n_kv + kvh) * NH + ih) * V_BLK_B;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    float v0, v1;
+                    talus::kv::load_row256_pair<V_RK>(vr, i, lane, v0, v1);
+                    s_kv[j][64 * i + 2 * lane + 0] = static_cast<_Float16>(talus::kv::sat_f16_range(v0));
+                    s_kv[j][64 * i + 2 * lane + 1] = static_cast<_Float16>(talus::kv::sat_f16_range(v1));
+                }
+            }
+            __syncthreads();
+
+#pragma unroll
+            for (int jb = 0; jb < 2; ++jb) {
+                const g4_f16x16 A = *reinterpret_cast<const g4_f16x16*>(&s_p[l16][jb * 16]);
+#pragma unroll
+                for (int m = 0; m < 4; ++m) {
+                    const int d_col = d_base + m * 16 + l16;
+                    g4_f16x16 B;
+#pragma unroll
+                    for (int jj = 0; jj < 16; ++jj) B[jj] = s_kv[jb * 16 + jj][d_col];
+                    o_acc[ih][m] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(A, B, o_acc[ih][m]);
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    // 5. Normalize + optional FWHT/RHT^-1 (reusing s_kv as float s_o[16][256]) + store!
+    float inv_l[8];
+#pragma unroll
+    for (int kk = 0; kk < 8; ++kk) {
+        const float l = s_l[2 * kk + hi];
+        inv_l[kk] = (l > 0.f) ? (1.f / l) : 0.f;
+    }
+    if constexpr (V_ROT) {
+        float* s_o = reinterpret_cast<float*>(&s_kv[0][0]);
+#pragma unroll
+        for (int ih = 0; ih < NH; ++ih) {
+#pragma unroll
+            for (int m = 0; m < 4; ++m) {
+                const int d_col = d_base + m * 16 + l16;
+#pragma unroll
+                for (int kk = 0; kk < 8; ++kk) {
+                    s_o[(2 * kk + hi) * 256 + d_col] = o_acc[ih][m][kk] * inv_l[kk];
+                }
+            }
+            __syncthreads();
+            for (int qr = wv; qr < 16; qr += 4) {
+                const int b = t0 + (qr / G);
+                if (b >= n_tok) continue;
+                const int h = kvh * G + (qr % G);
+                float oreg[8];
+                const float* src_h = s_o + qr * 256;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const int d0 = 64 * i + 2 * lane;
+                    oreg[2 * i + 0] = src_h[d0 + 0];
+                    oreg[2 * i + 1] = src_h[d0 + 1];
+                }
+                if constexpr (V_RK == talus::kv::kRkQ4) {
+                    talus::kv::fwht256_attn(oreg, lane);
+                } else {
+                    talus::kv::rht256_attn_inv(oreg, lane, talus::kv::kRhtSeedVO);
+                }
+                float* dst_h = out + (static_cast<size_t>(b) * n_head + h) * head_dim + ih * 256;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const int d0 = 64 * i + 2 * lane;
+                    dst_h[d0 + 0] = oreg[2 * i + 0];
+                    dst_h[d0 + 1] = oreg[2 * i + 1];
+                }
+            }
+            __syncthreads();
+        }
+    } else {
+#pragma unroll
+        for (int ih = 0; ih < NH; ++ih) {
+#pragma unroll
+            for (int m = 0; m < 4; ++m) {
+                const int d_col = d_base + m * 16 + l16;
+#pragma unroll
+                for (int kk = 0; kk < 8; ++kk) {
+                    const int qr = 2 * kk + hi;
+                    const int b = t0 + (qr / G);
+                    if (b < n_tok) {
+                        const int h = kvh * G + (qr % G);
+                        out[(static_cast<size_t>(b) * n_head + h) * head_dim + ih * 256 + d_col] =
+                            o_acc[ih][m][kk] * inv_l[kk];
+                    }
+                }
+            }
+        }
+    }
+#else
+    (void)q; (void)k_pool; (void)v_pool; (void)out; (void)n_tok; (void)n_head; (void)n_kv;
+    (void)head_dim; (void)rows; (void)window; (void)filled; (void)age0; (void)scale;
+#endif
+}
+
+template <int FMT, int G, int NH>
+__global__ void gemma4_prefill_fmt_wave_kernel(
+    const float* __restrict__ q, const uint8_t* __restrict__ k_pool, const uint8_t* __restrict__ v_pool,
+    float* __restrict__ out, const float* __restrict__ mask,
+    int n_tok, int n_head, int n_kv, int head_dim, int rows, int window, int filled, int age0, float scale) {
+    constexpr int K_RK = talus::kv::inline_row_kind(FMT, false);
+    constexpr int V_RK = talus::kv::inline_row_kind(FMT, true);
+    constexpr size_t K_BLK_B = static_cast<size_t>(talus::kv::inline_row_bytes_256(FMT, false));
+    constexpr size_t V_BLK_B = static_cast<size_t>(talus::kv::inline_row_bytes_256(FMT, true));
+
+    const int lane = threadIdx.x & 31;
+    const int b = blockIdx.x;
+    const int h = blockIdx.y;
+    if (b >= n_tok || h >= n_head) return;
+    const int kvh = h / G;
+    const uint8_t* const vp = (v_pool == nullptr) ? k_pool : v_pool;
+    const int qpos = age0 + b;
+    const int D = filled - 1 - qpos;
+    const int lim = filled < rows ? filled : rows;
+
+    float qv[NH][8];
+    const float* qrow = q + (static_cast<size_t>(b) * n_head + h) * head_dim;
+#pragma unroll
+    for (int ih = 0; ih < NH; ++ih) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int d0 = ih * 256 + 64 * i + 2 * lane;
+            qv[ih][2 * i + 0] = qrow[d0 + 0] * scale;
+            qv[ih][2 * i + 1] = qrow[d0 + 1] * scale;
+        }
+        if constexpr (K_RK == talus::kv::kRkQ4) {
+            talus::kv::fwht256_attn(qv[ih], lane);
+        } else if constexpr (K_RK == talus::kv::kRkLm4 || K_RK == talus::kv::kRkLm2) {
+            talus::kv::rht256_attn_fwd(qv[ih], lane, talus::kv::kRhtSeedQK);
+        }
+    }
+
+    float m = -FLT_MAX, l = 0.f;
+    float acc[NH][8];
+#pragma unroll
+    for (int ih = 0; ih < NH; ++ih)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) acc[ih][i] = 0.f;
+
+    for (int r = 0; r < lim; ++r) {
+        const int X = (filled - 1 - r + rows) % rows;
+        if (X < D) continue;
+        if (window > 0 && X - D > window - 1) continue;
+        float dot = 0.f;
+        const size_t k_base = (static_cast<size_t>(r) * n_kv + kvh) * NH * K_BLK_B;
+#pragma unroll
+        for (int ih = 0; ih < NH; ++ih) {
+            const uint8_t* kr = k_pool + k_base + ih * K_BLK_B;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                float k0, k1;
+                talus::kv::load_row256_pair<K_RK>(kr, i, lane, k0, k1);
+                dot = fmaf(qv[ih][2 * i + 0], k0, fmaf(qv[ih][2 * i + 1], k1, dot));
+            }
+        }
+        dot = warp_sum(dot);
+        if (mask) dot += mask[static_cast<size_t>(b) * n_tok + r];
+        const float mx = fmaxf(m, dot);
+        const float eo = (m == -FLT_MAX) ? 0.f : __expf(m - mx);
+        const float p = __expf(dot - mx);
+        l = l * eo + p;
+        m = mx;
+        const size_t v_base = (static_cast<size_t>(r) * n_kv + kvh) * NH * V_BLK_B;
+#pragma unroll
+        for (int ih = 0; ih < NH; ++ih) {
+            const uint8_t* vr = vp + v_base + ih * V_BLK_B;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                float v0, v1;
+                talus::kv::load_row256_pair<V_RK>(vr, i, lane, v0, v1);
+                acc[ih][2 * i + 0] = fmaf(p, v0, acc[ih][2 * i + 0] * eo);
+                acc[ih][2 * i + 1] = fmaf(p, v1, acc[ih][2 * i + 1] * eo);
+            }
+        }
+    }
+
+    float* orow = out + (static_cast<size_t>(b) * n_head + h) * head_dim;
+    const float inv = (l > 0.f) ? (1.f / l) : 0.f;
+#pragma unroll
+    for (int ih = 0; ih < NH; ++ih) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) acc[ih][i] *= inv;
+        if constexpr (V_RK == talus::kv::kRkQ4) {
+            talus::kv::fwht256_attn(acc[ih], lane);
+        } else if constexpr (V_RK == talus::kv::kRkLm4 || V_RK == talus::kv::kRkLm2) {
+            talus::kv::rht256_attn_inv(acc[ih], lane, talus::kv::kRhtSeedVO);
+        }
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int d0 = ih * 256 + 64 * i + 2 * lane;
+            orow[d0 + 0] = acc[ih][2 * i + 0];
+            orow[d0 + 1] = acc[ih][2 * i + 1];
+        }
+    }
+}
+
+#define G4_DISPATCH_FMT(FMT_VAR, LAUNCH)                                             \
+    switch (FMT_VAR) {                                                               \
+        case TKV_INLINE_INT8:     LAUNCH(TKV_INLINE_INT8);     break;                \
+        case TKV_INLINE_Q4_0:     LAUNCH(TKV_INLINE_Q4_0);     break;                \
+        case TKV_INLINE_K8V4:     LAUNCH(TKV_INLINE_K8V4);     break;                \
+        case TKV_INLINE_RHT_K4V4: LAUNCH(TKV_INLINE_RHT_K4V4); break;                \
+        case TKV_INLINE_RHT_K4V2: LAUNCH(TKV_INLINE_RHT_K4V2); break;                \
+        case TKV_INLINE_RHT_K2V2: LAUNCH(TKV_INLINE_RHT_K2V2); break;                \
+        default:                  LAUNCH(TKV_INLINE_F16);      break;                \
+    }
+
+template <int FMT>
+void launch_gemma4_decode_fmt(const float* q, const uint8_t* kp, const uint8_t* vp, float* out, float* scratch,
+                              int n_tok, int n_head, int n_kv, int head_dim, int rows, int window, int filled,
+                              float scale, const int32_t* pos_dev, cudaStream_t s) {
+    const int G = n_head / n_kv;
+    const int n_sub = G >= 16 ? 1 : G;
+    const int threads = 32 * ((G + n_sub - 1) / n_sub);
+    static const int split_min = [] {
+        const char* e = std::getenv("TALUS_GEMMA4_ATTN_SPLIT");
+        return e ? std::atoi(e) : 256;
+    }();
+    int lim = filled < rows ? filled : rows;
+    if (window > 0 && lim > window) lim = window;
+    if (split_min > 0 && scratch != nullptr && lim >= split_min) {
+        constexpr int kChunk = 128;
+        const size_t per_split = static_cast<size_t>(n_tok) * n_head * (head_dim + 2) * sizeof(float);
+        const int max_split = static_cast<int>((3u << 20) / (per_split == 0 ? 1 : per_split));
+        int n_split = (lim + kChunk - 1) / kChunk;
+        if (n_split > max_split) n_split = max_split < 2 ? 1 : max_split;
+        if (n_split > 1) {
+            const int chunk = (lim + n_split - 1) / n_split;
+            const dim3 sgrid(static_cast<unsigned>(n_tok), static_cast<unsigned>(n_kv),
+                             static_cast<unsigned>(n_sub * n_split));
+#define G4_SPL(GV, NHV) \
+    gemma4_decode_split_fmt_kernel<FMT, GV, NHV><<<sgrid, threads, 0, s>>>( \
+        q, kp, vp, scratch, pos_dev, n_head, n_kv, head_dim, rows, window, filled, lim, chunk, n_sub, n_split, scale)
+            if (G == 2) {
+                if (head_dim > 256) G4_SPL(2, 2); else G4_SPL(2, 1);
+            } else if (G == 8) {
+                if (head_dim > 256) G4_SPL(8, 2); else G4_SPL(8, 1);
+            } else {
+                if (head_dim > 256) G4_SPL(16, 2); else G4_SPL(16, 1);
+            }
+#undef G4_SPL
+            const dim3 cgrid(static_cast<unsigned>(n_tok * n_head));
+            if (head_dim > 256)
+                gemma4_decode_combine_kernel<2><<<cgrid, 32, 0, s>>>(scratch, out, n_head, head_dim, n_split);
+            else
+                gemma4_decode_combine_kernel<1><<<cgrid, 32, 0, s>>>(scratch, out, n_head, head_dim, n_split);
+            return;
+        }
+    }
+    const dim3 grid(static_cast<unsigned>(n_tok), static_cast<unsigned>(n_kv), static_cast<unsigned>(n_sub));
+#define G4_DEC(GV, NHV) \
+    gemma4_decode_fmt_kernel<FMT, GV, NHV><<<grid, threads, 0, s>>>( \
+        q, kp, vp, out, pos_dev, n_head, n_kv, head_dim, rows, window, filled, scale)
+    if (G == 2) {
+        if (head_dim > 256) G4_DEC(2, 2); else G4_DEC(2, 1);
+    } else if (G == 8) {
+        if (head_dim > 256) G4_DEC(8, 2); else G4_DEC(8, 1);
+    } else {
+        if (head_dim > 256) G4_DEC(16, 2); else G4_DEC(16, 1);
+    }
+#undef G4_DEC
+}
+
+template <int FMT>
+void launch_gemma4_prefill_fmt(const float* q, const uint8_t* kp, const uint8_t* vp, float* out,
+                               int n_tok, int n_head, int n_kv, int head_dim, int rows, int window,
+                               int filled, int age0, float scale, const float* mask, cudaStream_t s) {
+    const int G = n_head / n_kv;
+#if defined(STRATA_WMMA_GFX11) && STRATA_WMMA_GFX11
+    if (mask == nullptr && (G == 2 || G == 8) && (head_dim == 256 || head_dim == 512) && n_tok >= 2) {
+        if (G == 8 && head_dim == 512) {
+            dim3 grid(static_cast<unsigned>((n_tok + 1) / 2), static_cast<unsigned>(n_kv));
+            gemma4_prefill_fmt_wmma_kernel<FMT, 8, 2><<<grid, 128, 0, s>>>(
+                q, kp, vp, out, n_tok, n_head, n_kv, head_dim, rows, window, filled, age0, scale);
+            return;
+        }
+        if (G == 2 && head_dim == 256) {
+            dim3 grid(static_cast<unsigned>((n_tok + 7) / 8), static_cast<unsigned>(n_kv));
+            gemma4_prefill_fmt_wmma_kernel<FMT, 2, 1><<<grid, 128, 0, s>>>(
+                q, kp, vp, out, n_tok, n_head, n_kv, head_dim, rows, window, filled, age0, scale);
+            return;
+        }
+    }
+#endif
+    const dim3 wgrid(static_cast<unsigned>(n_tok), static_cast<unsigned>(n_head));
+#define G4_PFW(GV, NHV) \
+    gemma4_prefill_fmt_wave_kernel<FMT, GV, NHV><<<wgrid, 32, 0, s>>>( \
+        q, kp, vp, out, mask, n_tok, n_head, n_kv, head_dim, rows, window, filled, age0, scale)
+    if (G == 2) {
+        if (head_dim > 256) G4_PFW(2, 2); else G4_PFW(2, 1);
+    } else if (G == 8) {
+        if (head_dim > 256) G4_PFW(8, 2); else G4_PFW(8, 1);
+    } else {
+        if (head_dim > 256) G4_PFW(16, 2); else G4_PFW(16, 1);
+    }
+#undef G4_PFW
+}
+
+}  // namespace
+
+void gemma4_kv_store_fmt(const float* k, const float* v, void* k_pool, void* v_pool, int n_tok, int n_kv,
+                         int head_dim, int p0, int pool_rows, int kv_fmt, void* stream) {
+    if (n_tok <= 0 || n_kv <= 0 || pool_rows <= 0) return;
+    const int nh = head_dim >> 8;
+    const dim3 grid(static_cast<unsigned>(n_tok), static_cast<unsigned>(n_kv * nh));
+    const auto s = static_cast<cudaStream_t>(stream);
+    auto* kp = static_cast<uint8_t*>(k_pool);
+    auto* vp = static_cast<uint8_t*>(v_pool);
+#define G4_ST(F) gemma4_kv_store_fmt_kernel<F><<<grid, 64, 0, s>>>(k, v, kp, vp, n_tok, n_kv, head_dim, p0, pool_rows)
+    G4_DISPATCH_FMT(kv_fmt, G4_ST);
+#undef G4_ST
+}
+
+void gemma4_attn_decode_fmt(const float* q, const void* k_pool, const void* v_pool, float* out, float* scratch,
+                            int n_tok, int n_head, int n_kv, int head_dim, int pool_rows, int window, int filled,
+                            float scale, const int32_t* pos_dev, int kv_fmt, void* stream) {
+    if (n_tok <= 0) return;
+    const auto* kp = static_cast<const uint8_t*>(k_pool);
+    const auto* vp = static_cast<const uint8_t*>(v_pool);
+    const auto s = static_cast<cudaStream_t>(stream);
+#define G4_LD(F) launch_gemma4_decode_fmt<F>(q, kp, vp, out, scratch, n_tok, n_head, n_kv, head_dim, pool_rows, window, filled, scale, pos_dev, s)
+    G4_DISPATCH_FMT(kv_fmt, G4_LD);
+#undef G4_LD
+}
+
+void gemma4_attn_prefill_fmt(const float* q, const void* k_pool, const void* v_pool, float* out, int n_tok,
+                             int n_head, int n_kv, int head_dim, int p0, int window, int filled, int pool_rows,
+                             float scale, const float* mask, int kv_fmt, void* stream) {
+    (void)p0;
+    if (n_tok <= 0) return;
+    const auto* kp = static_cast<const uint8_t*>(k_pool);
+    const auto* vp = static_cast<const uint8_t*>(v_pool);
+    const int age0 = filled - n_tok;
+    const auto s = static_cast<cudaStream_t>(stream);
+#define G4_LP(F) launch_gemma4_prefill_fmt<F>(q, kp, vp, out, n_tok, n_head, n_kv, head_dim, pool_rows, window, filled, age0, scale, mask, s)
+    G4_DISPATCH_FMT(kv_fmt, G4_LP);
+#undef G4_LP
 }
 
 }  // namespace strata::kernels

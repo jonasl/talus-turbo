@@ -279,7 +279,7 @@ int tki_fv51_npu_create(const char* npu_dir, void** out_ctx, char* err_buf, size
                       std::to_string(cfg.k) + "_" + std::to_string(cfg.n);
     cfg.insts = (dir / ("insts_" + std::to_string(cfg.tokens) + "x" +
                         std::to_string(cfg.k) + "x" + std::to_string(cfg.n) + ".bin")).string();
-    cfg.timeout_ms = 2000;
+    cfg.timeout_ms = 4000;
     if (const char* t = std::getenv("TALUS_NPU_TIMEOUT_MS")) {
         cfg.timeout_ms = static_cast<uint32_t>(std::max(1, std::atoi(t)));
     }
@@ -635,8 +635,18 @@ int tki_fv51_npu_moe_stream_launch(
 int tki_fv51_npu_moe_stream_join(void* ctx_v, void* main_stream) {
     auto* ctx = static_cast<TkiFv51NpuCtx*>(ctx_v);
     if (!ctx || !ctx->last_moe_ev) return 0;
-    if (hipStreamWaitEvent(S(main_stream), ctx->last_moe_ev, 0) != hipSuccess) return -1;
+    hipEvent_t ev = ctx->last_moe_ev;
     ctx->last_moe_ev = nullptr;
+    if (hipStreamWaitEvent(S(main_stream), ev, 0) != hipSuccess) return -1;
+    // Wait for NPU stage_stream completion so Healthy() reflects the actual XRT outcome of
+    // this visit BEFORE main_stream consumes moe_gu / moe_out. GPU masked MoE was already
+    // enqueued on main_stream prior to join, so GPU and NPU still overlap 100%.
+    if (hipEventSynchronize(ev) != hipSuccess) return -1;
+    if (!ctx->gemm || !ctx->gemm->Healthy()) {
+        std::fprintf(stderr,
+                     "talus-fv51-npu: NPU unhealthy on MoE visit join; falling back to GPU\n");
+        return -2;
+    }
     return 0;
 }
 

@@ -636,13 +636,62 @@ struct block_q4_0 {
 };
 static_assert(sizeof(block_q4_0) == 18, "q4_0 block size");
 
+constexpr int kRowBytesF16_256  = 512; // 256 fp16 elements
 constexpr int kRowBytesInt8_256 = 264; // 4 fp16 scales (8 B) + 256 int8 codes
 constexpr int kRowBytesQ4_256   = 144; // 8 x block_q4_0 (18 B each)
 constexpr int kRowBytesLm4_256  = 136; // 4 fp16 RMS scales (8 B) + 128 B 4-bit Lloyd-Max codes
 constexpr int kRowBytesLm2_256  =  72; // 4 fp16 RMS scales (8 B) +  64 B 2-bit Lloyd-Max codes
 
+// Canonical inline-scale KV format IDs (matching KvFormat::tkn_abi_id() & TKN_KV_*).
+#define TKV_INLINE_F16      0
+#define TKV_INLINE_INT8     1
+#define TKV_INLINE_Q4_0     2
+#define TKV_INLINE_K8V4     3
+#define TKV_INLINE_RHT_K4V4 4
+#define TKV_INLINE_RHT_K4V2 5
+#define TKV_INLINE_RHT_K2V2 6
+
+enum InlineRowKind : int {
+    kRkF16  = 0,
+    kRkInt8 = 1,
+    kRkQ4   = 2,
+    kRkLm4  = 3,
+    kRkLm2  = 4,
+};
+
+__host__ __device__ constexpr int inline_row_kind(int fmt, bool is_v) {
+    switch (fmt) {
+        case TKV_INLINE_INT8:     return kRkInt8;
+        case TKV_INLINE_Q4_0:     return kRkQ4;
+        case TKV_INLINE_K8V4:     return is_v ? kRkQ4 : kRkInt8;
+        case TKV_INLINE_RHT_K4V4: return kRkLm4;
+        case TKV_INLINE_RHT_K4V2: return is_v ? kRkLm2 : kRkLm4;
+        case TKV_INLINE_RHT_K2V2: return kRkLm2;
+        default:                  return kRkF16;
+    }
+}
+
+__host__ __device__ constexpr int inline_row_bytes_256(int fmt, bool is_v) {
+    switch (inline_row_kind(fmt, is_v)) {
+        case kRkInt8: return kRowBytesInt8_256;
+        case kRkQ4:   return kRowBytesQ4_256;
+        case kRkLm4:  return kRowBytesLm4_256;
+        case kRkLm2:  return kRowBytesLm2_256;
+        default:      return kRowBytesF16_256;
+    }
+}
+
 __device__ __forceinline__ float sat_f16_range(float v) {
     return isnan(v) ? v : fminf(fmaxf(v, -65504.0f), 65504.0f);
+}
+
+__device__ __forceinline__ void store_row256_f16(const float* __restrict__ src,
+                                                 uint8_t* __restrict__ dst_row, int lane) {
+    __half* dst = reinterpret_cast<__half*>(dst_row);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        dst[i * 32 + lane] = __float2half(sat_f16_range(src[i * 32 + lane]));
+    }
 }
 
 __device__ __forceinline__ float wave32_sum_f(float v) {
@@ -854,6 +903,56 @@ __device__ __forceinline__ void load_row256_rht_lm_pair(const uint8_t* __restric
         const uint8_t b = codes[32 * group_i + lane];
         v0 = lm4_dequant(b & 0x0Fu) * sc;
         v1 = lm4_dequant(b >> 4) * sc;
+    }
+}
+
+// Unified pair loader for all 5 inline-scale 256-dim row kinds (attention layout: 64*group_i + 2*lane + {0,1}).
+template <int RK>
+__device__ __forceinline__ void load_row256_pair(const uint8_t* __restrict__ row,
+                                                 int group_i, int lane,
+                                                 float& v0, float& v1) {
+    if constexpr (RK == kRkF16) {
+        const __half2* h2 = reinterpret_cast<const __half2*>(row);
+        const float2 f = __half22float2(h2[group_i * 32 + lane]);
+        v0 = f.x;
+        v1 = f.y;
+    } else if constexpr (RK == kRkInt8) {
+        const float s = __half2float(reinterpret_cast<const __half*>(row)[group_i]);
+        const uint16_t u = *reinterpret_cast<const uint16_t*>(row + 8 + 64 * group_i + 2 * lane);
+        v0 = s * static_cast<float>(static_cast<int8_t>(u & 0xFFu));
+        v1 = s * static_cast<float>(static_cast<int8_t>(u >> 8));
+    } else if constexpr (RK == kRkQ4) {
+        const int e0 = 2 * (lane & 15);
+        const int qoff = (e0 < 16) ? e0 : (e0 - 16);
+        const int nsh = (e0 < 16) ? 0 : 4;
+        const block_q4_0* blk = reinterpret_cast<const block_q4_0*>(row);
+        const int b = 2 * group_i + (lane >> 4);
+        const float d = __half2float(blk[b].d);
+        const uint16_t u = *reinterpret_cast<const uint16_t*>(blk[b].qs + qoff);
+        v0 = d * (static_cast<float>((u >> nsh) & 0xFu) - 8.0f);
+        v1 = d * (static_cast<float>((u >> (nsh + 8)) & 0xFu) - 8.0f);
+    } else if constexpr (RK == kRkLm4) {
+        load_row256_rht_lm_pair<4>(row, group_i, lane, v0, v1);
+    } else {
+        load_row256_rht_lm_pair<2>(row, group_i, lane, v0, v1);
+    }
+}
+
+// Unified 256-dim row writer for all 5 inline-scale row kinds.
+template <int RK>
+__device__ __forceinline__ void store_row256_kind(const float* __restrict__ src,
+                                                  uint8_t* __restrict__ dst_row,
+                                                  int lane, uint32_t rht_seed) {
+    if constexpr (RK == kRkF16) {
+        store_row256_f16(src, dst_row, lane);
+    } else if constexpr (RK == kRkInt8) {
+        store_row256_int8(src, dst_row, lane);
+    } else if constexpr (RK == kRkQ4) {
+        store_row256_q4(src, dst_row, lane, true);
+    } else if constexpr (RK == kRkLm4) {
+        store_row256_rht_lm<4>(src, dst_row, lane, rht_seed);
+    } else {
+        store_row256_rht_lm<2>(src, dst_row, lane, rht_seed);
     }
 }
 

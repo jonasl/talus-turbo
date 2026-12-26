@@ -70,4 +70,17 @@ void kv_gather_q4_step(const uint8_t* k_q4, const uint8_t* v_q4, const int32_t* 
                        const int32_t* step, int64_t max_ids, const QsaShapes& s, uint16_t* k_scratch,
                        uint16_t* v_scratch, void* stream);
 
+/// Split-scale Hadamard + RMS-scaled Gaussian Lloyd-Max 4-bit / 2-bit KV writers (shared `talus_kv_codec.cuh`).
+/// `kv_fmt`: 4 = rht_k4v4 (4b K, 4b V), 5 = rht_k4v2 (4b K, 2b V), 6 = rht_k2v2 (2b K, 2b V).
+/// Codes live in `k_buf` / `v_buf` (`128 B` for 4-bit, `64 B` for 2-bit per 256-dim head);
+/// per-64 fp16 RMS scales live in `k_scale` / `v_scale` (`4` fp16s per 256-dim head).
+void kv_append_rht_steps(uint8_t* k_buf, uint8_t* v_buf, uint16_t* k_scale, uint16_t* v_scale,
+                         const int32_t* page_table, const int32_t* step, int step_stride, int n_steps,
+                         const float* kcur, const float* vcur, int cur_stride, const QsaShapes& s,
+                         int kv_fmt, void* stream);
+
+void kv_append_rht(uint8_t* k_buf, uint8_t* v_buf, uint16_t* k_scale, uint16_t* v_scale,
+                   const int32_t* page_table, int64_t pos0, int64_t T, const float* K, const float* V,
+                   const QsaShapes& s, int kv_fmt, void* stream);
+
 }  // namespace strata::kernels

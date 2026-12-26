@@ -771,7 +771,12 @@ int tk_qwen4exp_p3_kv_append_raw(const tk_qwen4exp_p3_qsa_raw_t* q, const int32_
     if (!q) return -1;
     const QsaShapes sh = raw_qsa_shapes(q);
     try {
-        if (q->kv_hybrid) {
+        if (q->kv_q4 >= 4) {
+            uint8_t* kb = (q->kv_q4 == 6) ? reinterpret_cast<uint8_t*>(q->k_q) : q->k_q4;
+            uint8_t* vb = (q->kv_q4 == 4) ? q->v_q4 : reinterpret_cast<uint8_t*>(q->v_q);
+            kv_append_rht_steps(kb, vb, q->k_scale, q->v_scale, q->page_table, step, step_stride, n, kcur, vcur,
+                                cur_stride, sh, q->kv_q4, s);
+        } else if (q->kv_hybrid) {
             kv_append_q8_steps(q->k_q, q->k_q, q->k_scale, q->k_scale, q->page_table, step, step_stride, kcur, kcur,
                                cur_stride, n, sh, s, nullptr);
             kv_append_q4_steps(q->v_q4, q->v_q4, q->page_table, step, step_stride, n, vcur, vcur, sh, s, nullptr);

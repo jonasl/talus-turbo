@@ -1581,9 +1581,6 @@ impl Inkling2Engine {
             None
         };
 
-        // Guard against silent XRT timeout/corruption mid-chunk: if NPU transitioned from
-        // healthy -> unhealthy while async NPU jobs ran, discard the tainted slot state and
-        // fail cleanly so subsequent chunks/retries run on pure GPU instead of emitting garbage.
         if npu_was_healthy
             && self
                 .fv51_npu
@@ -1591,12 +1588,8 @@ impl Inkling2Engine {
                 .is_some_and(|n| !n.healthy(&self.tki))
         {
             eprintln!(
-                "talus-fv51-npu: NPU became unhealthy during prefill chunk (pos0={pos0}, T={t_len}); resetting slot and disabling NPU"
+                "talus-fv51-npu: NPU became unhealthy during prefill chunk (pos0={pos0}, T={t_len}); affected visit(s) fell back to GPU seamlessly"
             );
-            let _ = self.reset_slot(slot);
-            return Err(invalid(
-                "talus-fv51-npu: NPU failure mid-prefill chunk (GPU fallback active for retry)",
-            ));
         }
 
         Ok(out)
@@ -3933,14 +3926,16 @@ impl Inkling2Engine {
                                                         ),
                                                         "fv51_moe_gu_wmma_masked",
                                                     )?;
-                                                    check_tki(
+                                                    let rc_j =
                                                         (eng.tki.tki_fv51_npu_moe_stream_join)(
                                                             npu.ctx,
                                                             s as *mut c_void,
-                                                        ),
-                                                        "fv51_npu_moe_gu_join",
-                                                    )?;
-                                                    moe_npu_active = true;
+                                                        );
+                                                    if rc_j == 0 {
+                                                        moe_npu_active = true;
+                                                    } else if rc_j != -2 {
+                                                        check_tki(rc_j, "fv51_npu_moe_gu_join")?;
+                                                    }
                                                 }
                                             }
                                         }
@@ -4039,14 +4034,27 @@ impl Inkling2Engine {
                                                     ),
                                                     "fv51_moe_dn_wmma_masked",
                                                 )?;
-                                                check_tki(
-                                                    (eng.tki.tki_fv51_npu_moe_stream_join)(
-                                                        npu.ctx,
-                                                        s as *mut c_void,
-                                                    ),
-                                                    "fv51_npu_moe_dn_join",
-                                                )?;
-                                                dn_npu_done = true;
+                                                let rc_j = (eng.tki.tki_fv51_npu_moe_stream_join)(
+                                                    npu.ctx,
+                                                    s as *mut c_void,
+                                                );
+                                                if rc_j == 0 {
+                                                    dn_npu_done = true;
+                                                } else if rc_j == -2 {
+                                                    // NPU timed out/failed on this visit; re-zero
+                                                    // moe_out and fall through seamlessly to GPU.
+                                                    hip_ok(
+                                                        hipMemsetAsync(
+                                                            eng.sc.moe_out.as_mut_ptr(),
+                                                            0,
+                                                            bytes_td,
+                                                            s,
+                                                        ),
+                                                        "re-zero moe_out after npu join fallback",
+                                                    )?;
+                                                } else {
+                                                    check_tki(rc_j, "fv51_npu_moe_dn_join")?;
+                                                }
                                             } else {
                                                 // Partial NPU scatters may have atomicAdd'd into moe_out;
                                                 // join stage_stream and re-zero before GPU fallback.

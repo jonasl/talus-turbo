@@ -408,6 +408,10 @@ pub struct Gemma4Options {
     /// P38 (`--kv-idle-evict <seconds>`): free a session's KV when it has been
     /// idle this long (stash cleared with it; re-admission reprefills).  0 = off.
     pub kv_idle_evict_s: u64,
+    /// Optional quantized KV format (`--kv fp16|int8|q4_0|k8v4|rht_k4v4|rht_k4v2|rht_k2v2`).
+    /// `None` preserves the legacy FP32 + FP16 mirror path; `Some(fmt)` stores global layers
+    /// in inline-scale `fmt` and SWA rings in `fp16` with zero `k16`/`v16` mirrors.
+    pub kv_format: Option<talus_core_api::KvFormat>,
     /// Prefill chunk size (≤ [`MAX_CHUNK`]).
     pub chunk: usize,
     /// HIP device ordinal.
@@ -426,6 +430,7 @@ impl Default for Gemma4Options {
             kv_growth_cap: 0,
             kv_grow: true,
             kv_idle_evict_s: 0,
+            kv_format: None,
             chunk: 1024,
             device: 0,
         }
@@ -923,7 +928,15 @@ impl Gemma4Engine {
         let max_ctx = opts.max_ctx.max(SWA_RING * 8);
         let pool_rows = opts.kv_pool_rows;
         let growth_cap = opts.kv_growth_cap;
-        let pools = Self::alloc_pools(&model.meta, max_ctx, ring, pool_rows, false, growth_cap)?;
+        let pools = Self::alloc_pools(
+            &model.meta,
+            max_ctx,
+            ring,
+            pool_rows,
+            false,
+            growth_cap,
+            opts.kv_format,
+        )?;
         let sc = Self::alloc_scratch(&model.meta, &tk, ring)?;
         let host_attn = std::env::var_os("TALUS_GEMMA4_HOST_ATTN").is_some_and(|v| v != "0");
         // P8 WMMA prefill attention: needs the vendored symbol; hd 256/512 is
@@ -1385,6 +1398,7 @@ impl Gemma4Engine {
             self.opts.kv_pool_rows.min(ctx),
             false,
             self.opts.kv_growth_cap,
+            self.opts.kv_format,
         )?;
         self.sessions.push(SessionKV {
             pools,
@@ -1433,6 +1447,7 @@ impl Gemma4Engine {
                 init,
                 lazy,
                 self.opts.kv_growth_cap,
+                self.opts.kv_format,
             )?;
             sess.n_seen = 0;
             sess.lazy = lazy;
@@ -1442,18 +1457,64 @@ impl Gemma4Engine {
         Ok(())
     }
 
+    /// Effective KV format for layer `il`: `None` = legacy FP32 + FP16 mirror;
+    /// `Some(fmt)` = inline-scale quantized global layer or FP16 SWA ring (zero mirrors).
+    #[inline]
+    pub fn kv_layer_format(&self, il: usize) -> Option<talus_core_api::KvFormat> {
+        let fmt = self.opts.kv_format?;
+        if self.model.meta.is_full[il] {
+            Some(fmt)
+        } else {
+            Some(talus_core_api::KvFormat::F16)
+        }
+    }
+
+    /// Bytes per token row for layer `il` K (`is_v = false`) or V (`is_v = true`).
+    #[inline]
+    fn kv_row_bytes(&self, il: usize, is_v: bool) -> usize {
+        let n_kv = self.model.meta.n_head_kv(il);
+        let hd = self.model.meta.head_dim(il);
+        match self.kv_layer_format(il) {
+            Some(fmt) => n_kv * fmt.inline_row_bytes(hd, is_v),
+            None => n_kv * hd * 4,
+        }
+    }
+
+    /// Explicit human/INFO name for the configured KV format (`"fp32"` when unset).
+    #[inline]
+    pub fn kv_format_name(&self) -> &'static str {
+        self.opts
+            .kv_format
+            .map_or("fp32", talus_core_api::KvFormat::as_str)
+    }
+
     /// P38: allocates a lazy session's stub buffers from its stored geometry.
     pub fn ensure_session(&mut self, s: usize) -> Result<()> {
-        let sess = &mut self.sessions[s];
-        if !sess.lazy {
+        if !self.sessions[s].lazy {
             return Ok(());
         }
+        let n_layers = self.sessions[s].pools.len();
+        let row_specs: Vec<(usize, usize, bool)> = (0..n_layers)
+            .map(|il| {
+                (
+                    self.kv_row_bytes(il, false),
+                    self.kv_row_bytes(il, true),
+                    self.kv_layer_format(il).is_none(),
+                )
+            })
+            .collect();
+        let sess = &mut self.sessions[s];
         for (il, p) in sess.pools.iter_mut().enumerate() {
-            let rb = self.model.meta.n_head_kv(il) * self.model.meta.head_dim(il) * 4;
-            p.k = DevBuf::alloc(p.rows * rb)?;
-            p.v = Some(DevBuf::alloc(p.rows * rb)?);
-            p.k16 = DevBuf::alloc(p.rows * rb / 2)?;
-            p.v16 = DevBuf::alloc(p.rows * rb / 2)?;
+            let (k_rb, v_rb, need_mirror) = row_specs[il];
+            p.k = DevBuf::alloc(p.rows * k_rb)?;
+            p.v = Some(DevBuf::alloc(p.rows * v_rb)?);
+            if need_mirror {
+                p.k16 = DevBuf::alloc(p.rows * k_rb / 2)?;
+                p.v16 = DevBuf::alloc(p.rows * v_rb / 2)?;
+            } else {
+                p.k16 = DevBuf::empty();
+                p.v16 = DevBuf::empty();
+            }
         }
         sess.lazy = false;
         self.mem_dirty = true;
@@ -1518,7 +1579,12 @@ impl Gemma4Engine {
     fn session_fingerprints(&self) -> (u64, u64) {
         let m = &self.model.meta;
         let model_tag = format!("gemma4:{}:{}:{}", m.n_layer, m.n_embd, m.n_vocab);
-        let cfg_tag = format!("ctx={}:ring={}", self.opts.max_ctx, ring_cap());
+        let cfg_tag = format!(
+            "ctx={}:ring={}:kv={}",
+            self.opts.max_ctx,
+            ring_cap(),
+            self.kv_format_name()
+        );
         (
             talus_state::fnv64(model_tag.as_bytes()),
             talus_state::fnv64(cfg_tag.as_bytes()),
@@ -1536,13 +1602,17 @@ impl Gemma4Engine {
         }
         let mut layers = Vec::with_capacity(sess.pools.len());
         for (il, p) in sess.pools.iter().enumerate() {
-            let rb = self.model.meta.n_head_kv(il) * self.model.meta.head_dim(il) * 4;
+            let k_rb = self.kv_row_bytes(il, false);
+            let v_rb = self.kv_row_bytes(il, true);
             let live_rows = p.stored.min(p.rows);
-            let bytes = live_rows * rb;
-            let mut k_bytes = vec![0u8; bytes];
-            let mut v_bytes = vec![0u8; bytes];
-            if bytes > 0 {
+            let kb = live_rows * k_rb;
+            let vb = live_rows * v_rb;
+            let mut k_bytes = vec![0u8; kb];
+            let mut v_bytes = vec![0u8; vb];
+            if kb > 0 {
                 hip_d2h(&mut k_bytes, p.k.as_mut_ptr())?;
+            }
+            if vb > 0 {
                 if let Some(ref v) = p.v {
                     hip_d2h(&mut v_bytes, v.as_mut_ptr())?;
                 }
@@ -1582,8 +1652,17 @@ impl Gemma4Engine {
             });
         }
         self.ensure_session(s)?;
+        let row_specs: Vec<(usize, usize, bool)> = (0..p.layers.len())
+            .map(|il| {
+                (
+                    self.kv_row_bytes(il, false),
+                    self.kv_row_bytes(il, true),
+                    self.kv_layer_format(il).is_none(),
+                )
+            })
+            .collect();
         for (il, saved) in p.layers.iter().enumerate() {
-            let rb = self.model.meta.n_head_kv(il) * self.model.meta.head_dim(il) * 4;
+            let (k_rb, v_rb, need_mirror) = row_specs[il];
             let pool = &mut self.sessions[s].pools[il];
             if saved.rows > pool.rows {
                 if saved.rows > pool.grow_max {
@@ -1598,10 +1677,15 @@ impl Gemma4Engine {
                 while new_rows < saved.rows {
                     new_rows = (new_rows * 2).min(pool.grow_max);
                 }
-                pool.k = DevBuf::alloc(new_rows * rb)?;
-                pool.v = Some(DevBuf::alloc(new_rows * rb)?);
-                pool.k16 = DevBuf::alloc(new_rows * rb / 2)?;
-                pool.v16 = DevBuf::alloc(new_rows * rb / 2)?;
+                pool.k = DevBuf::alloc(new_rows * k_rb)?;
+                pool.v = Some(DevBuf::alloc(new_rows * v_rb)?);
+                if need_mirror {
+                    pool.k16 = DevBuf::alloc(new_rows * k_rb / 2)?;
+                    pool.v16 = DevBuf::alloc(new_rows * v_rb / 2)?;
+                } else {
+                    pool.k16 = DevBuf::empty();
+                    pool.v16 = DevBuf::empty();
+                }
                 pool.rows = new_rows;
             }
             if !saved.k_bytes.is_empty() {
@@ -2676,11 +2760,11 @@ impl Gemma4Engine {
             .msc
             .as_ref()
             .ok_or_else(|| invalid("mtp scratch missing"))?;
-        let meta = &self.model.meta;
         let mut off_k = 0usize;
         let mut off_v = 0usize;
         for (il, p) in self.sessions[self.cur].pools.iter().enumerate() {
-            let rb = meta.n_head_kv(il) * meta.head_dim(il) * 4;
+            let k_rb = self.kv_row_bytes(il, false);
+            let v_rb = self.kv_row_bytes(il, true);
             if p.next + t <= p.rows {
                 continue; // no wrap: nothing committed can be clobbered
             }
@@ -2693,31 +2777,31 @@ impl Gemma4Engine {
             unsafe {
                 hip_d2d(
                     kd.add(off_k) as *mut c_void,
-                    kp.add(p.next * rb) as *const c_void,
-                    seg1 * rb,
+                    kp.add(p.next * k_rb) as *const c_void,
+                    seg1 * k_rb,
                 )?;
                 if seg2 > 0 {
                     hip_d2d(
-                        kd.add(off_k + seg1 * rb) as *mut c_void,
+                        kd.add(off_k + seg1 * k_rb) as *mut c_void,
                         kp as *const c_void,
-                        seg2 * rb,
+                        seg2 * k_rb,
                     )?;
                 }
                 hip_d2d(
                     vd.add(off_v) as *mut c_void,
-                    vp.add(p.next * rb) as *const c_void,
-                    seg1 * rb,
+                    vp.add(p.next * v_rb) as *const c_void,
+                    seg1 * v_rb,
                 )?;
                 if seg2 > 0 {
                     hip_d2d(
-                        vd.add(off_v + seg1 * rb) as *mut c_void,
+                        vd.add(off_v + seg1 * v_rb) as *mut c_void,
                         vp as *const c_void,
-                        seg2 * rb,
+                        seg2 * v_rb,
                     )?;
                 }
             }
-            off_k += t * rb;
-            off_v += t * rb;
+            off_k += t * k_rb;
+            off_v += t * v_rb;
         }
         Ok(())
     }
@@ -2757,7 +2841,8 @@ impl Gemma4Engine {
         let mut off_k = 0usize;
         let mut off_v = 0usize;
         for (il, p) in self.sessions[self.cur].pools.iter().enumerate() {
-            let rb = meta.n_head_kv(il) * meta.head_dim(il) * 4;
+            let k_rb = self.kv_row_bytes(il, false);
+            let v_rb = self.kv_row_bytes(il, true);
             let next0 = base % p.rows;
             if next0 + t_all <= p.rows {
                 continue; // never saved for this pool — offsets do not advance
@@ -2768,19 +2853,19 @@ impl Gemma4Engine {
                 let phys = (next0 + j) % p.rows;
                 unsafe {
                     hip_d2d(
-                        kp.add(phys * rb) as *mut c_void,
-                        (save_k as *mut u8).add(off_k + j * rb) as *const c_void,
-                        rb,
+                        kp.add(phys * k_rb) as *mut c_void,
+                        (save_k as *mut u8).add(off_k + j * k_rb) as *const c_void,
+                        k_rb,
                     )?;
                     hip_d2d(
-                        vp.add(phys * rb) as *mut c_void,
-                        (save_v as *mut u8).add(off_v + j * rb) as *const c_void,
-                        rb,
+                        vp.add(phys * v_rb) as *mut c_void,
+                        (save_v as *mut u8).add(off_v + j * v_rb) as *const c_void,
+                        v_rb,
                     )?;
                 }
             }
-            off_k += t_all * rb;
-            off_v += t_all * rb;
+            off_k += t_all * k_rb;
+            off_v += t_all * v_rb;
         }
         // Rewind cursors + logical count + FP16 mirror frontier (GEMMA_MERGE_CHONK P0 #3).
         let c = base + accepted + 1;
@@ -2886,17 +2971,13 @@ impl Gemma4Engine {
         init_rows: usize,
         lazy: bool,
         growth_cap: usize,
+        kv_format: Option<talus_core_api::KvFormat>,
     ) -> Result<Vec<KvPools>> {
         let (hd_s, kv_s) = (meta.head_dim(0), meta.n_head_kv(0));
         let (hd_f, kv_f) = (meta.head_dim(29), meta.n_head_kv(29));
         meta.is_full
             .iter()
             .map(|&full| {
-                // Global layers start at `init_rows` and grow on demand
-                // (`ensure_pool_rows`); SWA rings keep their fixed capacity.
-                // The budget's growth ceiling caps global rows (qwen4's
-                // shared-pool meaning: the engine never holds more token rows
-                // of KV than the budget split across its sessions).
                 let cap = if full && growth_cap > 0 {
                     growth_cap
                 } else {
@@ -2907,10 +2988,28 @@ impl Gemma4Engine {
                 } else {
                     ring
                 };
-                let (rows, rb) = if full {
-                    (rows, kv_f * hd_f * 4)
-                } else {
-                    (rows, kv_s * hd_s * 4)
+                let (k_rb, v_rb, need_mirror) = match kv_format {
+                    Some(fmt) => {
+                        let lf = if full {
+                            fmt
+                        } else {
+                            talus_core_api::KvFormat::F16
+                        };
+                        let (n_kv, hd) = if full { (kv_f, hd_f) } else { (kv_s, hd_s) };
+                        (
+                            n_kv * lf.inline_row_bytes(hd, false),
+                            n_kv * lf.inline_row_bytes(hd, true),
+                            false,
+                        )
+                    }
+                    None => {
+                        let rb = if full {
+                            kv_f * hd_f * 4
+                        } else {
+                            kv_s * hd_s * 4
+                        };
+                        (rb, rb, true)
+                    }
                 };
                 let grow_max = if full { max_ctx.min(cap) } else { rows };
                 // P38: lazy sessions keep the geometry and stub out the buffers.
@@ -2921,16 +3020,19 @@ impl Gemma4Engine {
                         DevBuf::empty(),
                         DevBuf::empty(),
                     )
+                } else if need_mirror {
+                    (
+                        DevBuf::alloc(rows * k_rb)?,
+                        DevBuf::alloc(rows * v_rb)?,
+                        DevBuf::alloc(rows * k_rb / 2)?,
+                        DevBuf::alloc(rows * v_rb / 2)?,
+                    )
                 } else {
                     (
-                        DevBuf::alloc(rows * rb)?,
-                        // Global layers carry a real V pool too: HF's "k_eq_v" value is
-                        // the *weightless-normed, un-roped* raw k_proj row, not the
-                        // norm+rope'd key.
-                        DevBuf::alloc(rows * rb)?,
-                        // Binary16 mirrors at half the row width (P8 WMMA prefill attn).
-                        DevBuf::alloc(rows * rb / 2)?,
-                        DevBuf::alloc(rows * rb / 2)?,
+                        DevBuf::alloc(rows * k_rb)?,
+                        DevBuf::alloc(rows * v_rb)?,
+                        DevBuf::empty(),
+                        DevBuf::empty(),
                     )
                 };
                 let v = Some(v);
@@ -3901,21 +4003,21 @@ impl Gemma4Engine {
         next0: &[usize],
     ) -> Vec<(usize, usize, usize, usize, usize)> {
         // (pool layer, session, save offset k, save offset v, len)
-        let meta = &self.model.meta;
         let mut out = Vec::new();
         let mut off_k = 0usize;
         let mut off_v = 0usize;
         for &(sess, _, len, base) in wchains {
             let _ = next0;
             for (il, p) in self.sessions[sess].pools.iter().enumerate() {
-                let rb = meta.n_head_kv(il) * meta.head_dim(il) * 4;
+                let k_rb = self.kv_row_bytes(il, false);
+                let v_rb = self.kv_row_bytes(il, true);
                 // Per-pool anchor: each layer's cursor is `n_seen % rows`.
                 if base % p.rows + len <= p.rows {
                     continue;
                 }
                 out.push((il, sess, off_k, off_v, len));
-                off_k += len * rb;
-                off_v += len * rb;
+                off_k += len * k_rb;
+                off_v += len * v_rb;
             }
         }
         out
@@ -3932,12 +4034,12 @@ impl Gemma4Engine {
             next0.push(self.sessions[sess].pools[0].next);
         }
         let plan = self.win_save_iter(wchains, next0);
-        let meta = &self.model.meta;
         let sk = self.wsave_k.as_ref().expect("wsave_k").as_mut_ptr() as *mut u8;
         let sv = self.wsave_v.as_ref().expect("wsave_v").as_mut_ptr() as *mut u8;
         for &(il, sess, off_k, off_v, len) in &plan {
+            let k_rb = self.kv_row_bytes(il, false);
+            let v_rb = self.kv_row_bytes(il, true);
             let p = &self.sessions[sess].pools[il];
-            let rb = meta.n_head_kv(il) * meta.head_dim(il) * 4;
             let base = wchains
                 .iter()
                 .find(|&&c| c.0 == sess)
@@ -3951,26 +4053,26 @@ impl Gemma4Engine {
             unsafe {
                 hip_d2d(
                     sk.add(off_k) as *mut c_void,
-                    kp.add(next0 * rb) as *const c_void,
-                    seg1 * rb,
+                    kp.add(next0 * k_rb) as *const c_void,
+                    seg1 * k_rb,
                 )?;
                 if seg2 > 0 {
                     hip_d2d(
-                        sk.add(off_k + seg1 * rb) as *mut c_void,
+                        sk.add(off_k + seg1 * k_rb) as *mut c_void,
                         kp as *const c_void,
-                        seg2 * rb,
+                        seg2 * k_rb,
                     )?;
                 }
                 hip_d2d(
                     sv.add(off_v) as *mut c_void,
-                    vp.add(next0 * rb) as *const c_void,
-                    seg1 * rb,
+                    vp.add(next0 * v_rb) as *const c_void,
+                    seg1 * v_rb,
                 )?;
                 if seg2 > 0 {
                     hip_d2d(
-                        sv.add(off_v + seg1 * rb) as *mut c_void,
+                        sv.add(off_v + seg1 * v_rb) as *mut c_void,
                         vp as *const c_void,
-                        seg2 * rb,
+                        seg2 * v_rb,
                     )?;
                 }
             }
@@ -4001,8 +4103,9 @@ impl Gemma4Engine {
                 if s2 != sess {
                     continue;
                 }
+                let k_rb = self.kv_row_bytes(il, false);
+                let v_rb = self.kv_row_bytes(il, true);
                 let p = &self.sessions[sess].pools[il];
-                let rb = meta.n_head_kv(il) * meta.head_dim(il) * 4;
                 let next0 = base % p.rows;
                 let kp = p.k.as_mut_ptr() as *mut u8;
                 let vp = p.v.as_ref().expect("v pool").as_mut_ptr() as *mut u8;
@@ -4010,14 +4113,14 @@ impl Gemma4Engine {
                     let phys = (next0 + jj) % p.rows;
                     unsafe {
                         hip_d2d(
-                            kp.add(phys * rb) as *mut c_void,
-                            sk.add(ok_off + jj * rb) as *const c_void,
-                            rb,
+                            kp.add(phys * k_rb) as *mut c_void,
+                            sk.add(ok_off + jj * k_rb) as *const c_void,
+                            k_rb,
                         )?;
                         hip_d2d(
-                            vp.add(phys * rb) as *mut c_void,
-                            sv.add(ov_off + jj * rb) as *const c_void,
-                            rb,
+                            vp.add(phys * v_rb) as *mut c_void,
+                            sv.add(ov_off + jj * v_rb) as *const c_void,
+                            v_rb,
                         )?;
                     }
                 }
@@ -4727,7 +4830,9 @@ impl Gemma4Engine {
         // ONE launch does q/k norm+roPE, the weightless v norm, and the FP32-
         // pool + binary16-mirror stores (bit-identical to the split chain);
         // `TALUS_GEMMA4_FUSED_KVPOST=0` restores the split path bitwise.
+        let layer_kv_fmt = self.kv_layer_format(il);
         let fused_kvpost = self.env_fused_kvpost
+            && layer_kv_fmt.is_none()
             && !self.host_attn
             && t > K_MMVQ_MAX
             && groups.len() == 1
@@ -4835,6 +4940,7 @@ impl Gemma4Engine {
         // unrotated dims (post-rope multiply), so prefill attention can read
         // the shrunk rotated-dims K cache and take those key dims from V.
         let derived = self.derived_k
+            && layer_kv_fmt.is_none()
             && full
             && hd == 512
             && self.global_pairs > 0
@@ -5077,29 +5183,56 @@ impl Gemma4Engine {
                 let ob = unsafe { (o as *mut u8).add(off * Q_HEADS * hd * 4) as *mut f32 };
                 let posb = unsafe { pos.add(off) };
                 let ga0 = std::time::Instant::now();
-                self.call(|c, strm| unsafe {
-                    (self
-                        .tk
-                        .tk_gemma4_attn_decode
-                        .expect("gemma4 attn kernels missing: rebuild libtalus_kernels"))(
-                        c,
-                        qb,
-                        kp,
-                        vp,
-                        ob,
-                        self.sc.attn_scratch.as_mut_ptr() as *mut f32,
-                        rows as i32,
-                        Q_HEADS as i32,
-                        n_kv as i32,
-                        hd as i32,
-                        kv_stride as i32,
-                        window,
-                        filled as i32,
-                        1.0,
-                        posb,
-                        strm,
-                    )
-                })?;
+                if let Some(kv_fmt) = layer_kv_fmt {
+                    let abi = kv_fmt.tkn_abi_id().unwrap_or(0) as i32;
+                    self.call(|c, strm| unsafe {
+                        (self.tk.tk_gemma4_attn_decode_fmt.expect(
+                            "gemma4 quantized attn kernels missing: rebuild libtalus_kernels",
+                        ))(
+                            c,
+                            qb,
+                            kp,
+                            vp,
+                            ob,
+                            self.sc.attn_scratch.as_mut_ptr() as *mut f32,
+                            rows as i32,
+                            Q_HEADS as i32,
+                            n_kv as i32,
+                            hd as i32,
+                            kv_stride as i32,
+                            window,
+                            filled as i32,
+                            1.0,
+                            posb,
+                            abi,
+                            strm,
+                        )
+                    })?;
+                } else {
+                    self.call(|c, strm| unsafe {
+                        (self
+                            .tk
+                            .tk_gemma4_attn_decode
+                            .expect("gemma4 attn kernels missing: rebuild libtalus_kernels"))(
+                            c,
+                            qb,
+                            kp,
+                            vp,
+                            ob,
+                            self.sc.attn_scratch.as_mut_ptr() as *mut f32,
+                            rows as i32,
+                            Q_HEADS as i32,
+                            n_kv as i32,
+                            hd as i32,
+                            kv_stride as i32,
+                            window,
+                            filled as i32,
+                            1.0,
+                            posb,
+                            strm,
+                        )
+                    })?;
+                }
 
                 g_attn_ms += ga0.elapsed().as_secs_f64() * 1e3;
             }
@@ -5109,6 +5242,74 @@ impl Gemma4Engine {
             if std::env::var_os("TALUS_GEMMA4_ATTN_PARITY").is_some() && t > 1 && groups.len() == 1
             {
                 self.attn_row_parity(il, t)?;
+            }
+        } else if let Some(kv_fmt) = layer_kv_fmt {
+            assert!(
+                groups.len() == 1 && groups[0].1 == 0 && groups[0].2 == t,
+                "the quantized prefill path is single-sequence; windows stay <= K_MMVQ_MAX"
+            );
+            let wmma_sess = groups[0].0;
+            let (pool_rows, filled) = (
+                self.sessions[wmma_sess].pools[il].rows,
+                self.sessions[wmma_sess].pools[il].stored,
+            );
+            let (kp, vp) = (
+                self.sessions[wmma_sess].pools[il].k.as_mut_ptr(),
+                self.sessions[wmma_sess].pools[il]
+                    .v
+                    .as_ref()
+                    .expect("v pool")
+                    .as_mut_ptr(),
+            );
+            if kv_fmt == talus_core_api::KvFormat::F16
+                && self.pf_wmma_attn
+                && (hd == 256 || hd == 512)
+                && self.tk.tk_gufo_wmma_attn.is_some()
+            {
+                let first_position = (filled - t) as i32;
+                let ring = if full { 0 } else { pool_rows as i32 };
+                self.call(|c, s| unsafe {
+                    (self.tk.tk_gufo_wmma_attn.unwrap())(
+                        c,
+                        q as *const f32,
+                        kp,
+                        vp,
+                        o as *mut f32,
+                        t as i32,
+                        Q_HEADS as i32,
+                        n_kv as i32,
+                        hd as i32,
+                        first_position,
+                        window,
+                        ring,
+                        s,
+                    )
+                })?;
+            } else {
+                let abi = kv_fmt.tkn_abi_id().unwrap_or(0) as i32;
+                self.call(|c, s| unsafe {
+                    (self.tk.tk_gemma4_attn_prefill_fmt.expect(
+                        "gemma4 quantized prefill kernel missing: rebuild libtalus_kernels",
+                    ))(
+                        c,
+                        q as *const f32,
+                        kp,
+                        vp,
+                        o as *mut f32,
+                        t as i32,
+                        Q_HEADS as i32,
+                        n_kv as i32,
+                        hd as i32,
+                        0,
+                        window,
+                        filled as i32,
+                        pool_rows as i32,
+                        1.0,
+                        std::ptr::null(),
+                        abi,
+                        s,
+                    )
+                })?;
             }
         } else if self.pf_wmma_attn && (hd == 256 || hd == 512) {
             // GEMMA_MERGE_CHONK P0 #4: always read the chain's explicit session (`groups[0].0`),
@@ -5514,47 +5715,65 @@ impl Gemma4Engine {
         t: usize,
     ) -> Result<(usize, bool)> {
         let meta = self.model.meta.clone();
-        let row_bytes = meta.n_head_kv(il) * meta.head_dim(il) * 4;
         let (p0, rows) = (
             self.sessions[sess].pools[il].next,
             self.sessions[sess].pools[il].rows,
         );
         let wrapped = p0 + t > rows;
-        let seg1 = (rows - p0).min(t);
         let kd = self.sessions[sess].pools[il].k.as_mut_ptr() as *mut u8;
         let vd = self.sessions[sess].pools[il]
             .v
             .as_ref()
             .expect("v pool")
             .as_mut_ptr() as *mut u8;
-        let s = self.stream;
-        unsafe {
-            // Segment 1 lands at the write cursor `p0`; only the wrapped
-            // remainder (segment 2) wraps to physical row 0.  Both segments
-            // previously copied to offset 0, so every store past the first
-            // chunk clobbered row 0 and never reached its ring slot — the
-            // kernels map logical position L to physical row L % rows (see
-            // `host_attn`'s `l = total-1-((total+rows-1-r) % rows)`), so all
-            // decode-step KV was effectively lost.
-            hip_d2d_on(s, kd.add(p0 * row_bytes).cast(), k.cast(), seg1 * row_bytes)?;
-            if !vd.is_null() {
-                hip_d2d_on(s, vd.add(p0 * row_bytes).cast(), v.cast(), seg1 * row_bytes)?;
-            }
-            if t > seg1 {
-                let seg2 = t - seg1;
-                hip_d2d_on(
+        if let Some(kv_fmt) = self.kv_layer_format(il) {
+            let n_kv = meta.n_head_kv(il) as i32;
+            let hd = meta.head_dim(il) as i32;
+            let abi = kv_fmt.tkn_abi_id().unwrap_or(0) as i32;
+            self.call(|c, s| unsafe {
+                (self
+                    .tk
+                    .tk_gemma4_kv_store_fmt
+                    .expect("gemma4 quantized kv store kernel missing: rebuild libtalus_kernels"))(
+                    c,
+                    k as *const f32,
+                    v as *const f32,
+                    kd as *mut c_void,
+                    vd as *mut c_void,
+                    t as i32,
+                    n_kv,
+                    hd,
+                    p0 as i32,
+                    rows as i32,
+                    abi,
                     s,
-                    kd.cast(),
-                    k.add(seg1 * row_bytes).cast(),
-                    seg2 * row_bytes,
-                )?;
+                )
+            })?;
+        } else {
+            let row_bytes = meta.n_head_kv(il) * meta.head_dim(il) * 4;
+            let seg1 = (rows - p0).min(t);
+            let s = self.stream;
+            unsafe {
+                hip_d2d_on(s, kd.add(p0 * row_bytes).cast(), k.cast(), seg1 * row_bytes)?;
                 if !vd.is_null() {
+                    hip_d2d_on(s, vd.add(p0 * row_bytes).cast(), v.cast(), seg1 * row_bytes)?;
+                }
+                if t > seg1 {
+                    let seg2 = t - seg1;
                     hip_d2d_on(
                         s,
-                        vd.cast(),
-                        v.add(seg1 * row_bytes).cast(),
+                        kd.cast(),
+                        k.add(seg1 * row_bytes).cast(),
                         seg2 * row_bytes,
                     )?;
+                    if !vd.is_null() {
+                        hip_d2d_on(
+                            s,
+                            vd.cast(),
+                            v.add(seg1 * row_bytes).cast(),
+                            seg2 * row_bytes,
+                        )?;
+                    }
                 }
             }
         }

@@ -422,6 +422,8 @@ pub struct CarvedQsaState {
     pub k_scale: *mut u16,
     pub v_scale: *mut u16,
     pub kv_q4: bool,
+    /// Non-zero when using shared RHT+Lloyd-Max KV (`4 = rht_k4v4`, `5 = rht_k4v2`, `6 = rht_k2v2`).
+    pub kv_rht_fmt: i32,
     pub k_q4: *mut u8,
     pub v_q4: *mut u8,
     pub kv_hybrid: bool,
@@ -447,6 +449,21 @@ pub struct CarvedQsaState {
     pub host_pos: *mut i32,
 }
 
+impl CarvedQsaState {
+    /// Encodes `kv_q4` / `kv_rht_fmt` into the C ABI `int32_t kv_q4` field:
+    /// `0` = non-Q4/RHT, `1` = `q4_0`, `4` = `rht_k4v4`, `5` = `rht_k4v2`, `6` = `rht_k2v2`.
+    #[inline]
+    pub const fn kv_q4_code(&self) -> i32 {
+        if self.kv_rht_fmt != 0 {
+            self.kv_rht_fmt
+        } else if self.kv_q4 {
+            1
+        } else {
+            0
+        }
+    }
+}
+
 impl Default for CarvedQsaState {
     fn default() -> Self {
         Self {
@@ -458,6 +475,7 @@ impl Default for CarvedQsaState {
             k_scale: std::ptr::null_mut(),
             v_scale: std::ptr::null_mut(),
             kv_q4: false,
+            kv_rht_fmt: 0,
             k_q4: std::ptr::null_mut(),
             v_q4: std::ptr::null_mut(),
             kv_hybrid: false,
@@ -591,9 +609,16 @@ impl OwnedSession {
                 base: slot_base,
                 used: 0,
             };
+            let kv_rht_fmt = match alloc_opts.kv_format {
+                KvFormat::RhtK4V4 => 4,
+                KvFormat::RhtK4V2 => 5,
+                KvFormat::RhtK2V2 => 6,
+                _ => 0,
+            };
             let mut st = CarvedQsaState {
                 kv_int8: alloc_opts.kv_format == KvFormat::Int8,
                 kv_q4: alloc_opts.kv_format == KvFormat::Q4,
+                kv_rht_fmt,
                 kv_hybrid: alloc_opts.kv_format == KvFormat::Hybrid,
                 kv_mode: p.mode,
                 n_slots: p.slots,
@@ -603,11 +628,27 @@ impl OwnedSession {
                 kv_shared_vram: p.mode == 0 && alloc_opts.kv_shared_vram,
                 ..Default::default()
             };
-            st.kv_rot = st.kv_q4 || (st.kv_int8 && alloc_opts.kv_int8_rotate);
+            st.kv_rot = st.kv_q4 || st.kv_rht_fmt != 0 || (st.kv_int8 && alloc_opts.kv_int8_rotate);
             let rows = p.slots as u64 * cfg.n_head_kv as u64 * alloc_opts.page_size.max(1) as u64;
             let q4_row = kv_q4_bytes_per_head(cfg.head_dim);
             if !st.kv_shared_vram && !(alloc_opts.kv_elastic && p.mode == 0) {
-                if st.kv_hybrid {
+                if st.kv_rht_fmt == 4 {
+                    st.k_q4 = c.take::<u8>(rows * (cfg.head_dim as u64 / 2));
+                    st.v_q4 = c.take::<u8>(rows * (cfg.head_dim as u64 / 2));
+                    st.k_scale = c.take::<u16>(rows * (cfg.head_dim as u64 / KV_Q8_GROUP));
+                    st.v_scale = c.take::<u16>(rows * (cfg.head_dim as u64 / KV_Q8_GROUP));
+                } else if st.kv_rht_fmt == 5 {
+                    st.k_q4 = c.take::<u8>(rows * (cfg.head_dim as u64 / 2));
+                    st.v_q = c.take::<i8>(rows * (cfg.head_dim as u64 / 4));
+                    st.k_scale = c.take::<u16>(rows * (cfg.head_dim as u64 / KV_Q8_GROUP));
+                    st.v_scale = c.take::<u16>(rows * (cfg.head_dim as u64 / KV_Q8_GROUP));
+                } else if st.kv_rht_fmt == 6 {
+                    st.k_q = c.take::<i8>(rows * (cfg.head_dim as u64 / 4));
+                    st.k_q4 = st.k_q as *mut u8;
+                    st.v_q = c.take::<i8>(rows * (cfg.head_dim as u64 / 4));
+                    st.k_scale = c.take::<u16>(rows * (cfg.head_dim as u64 / KV_Q8_GROUP));
+                    st.v_scale = c.take::<u16>(rows * (cfg.head_dim as u64 / KV_Q8_GROUP));
+                } else if st.kv_hybrid {
                     st.k_q = c.take::<i8>(rows * cfg.head_dim as u64);
                     st.k_scale = c.take::<u16>(rows * (cfg.head_dim as u64 / KV_Q8_GROUP));
                     st.v_q4 = c.take::<u8>(rows * q4_row);

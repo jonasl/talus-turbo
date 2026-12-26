@@ -1950,6 +1950,7 @@ p2_ffi_table! {
     kv_unstage_to_host: fn(Atp, Kvp, i32, i64, i64, Shp, Vp);
     kv_append: fn(Ef, Ef, i64, i64, Ei, i64, Mh, Mh, *mut i8, *mut i8, Mh, Mh, Vp, Kvp, Kvp);
     kv_append_q4: fn(*mut u8, *mut u8, Ei, i64, i64, Ef, Ef, Shp, Vp, Kvp, Kvp);
+    kv_append_rht: fn(*mut u8, *mut u8, Mh, Mh, Ei, i64, i64, Ef, Ef, Shp, i32, Vp);
     indexer_append_batch: fn(Ef, i64, i64, Ef, f32, Ibp, Shp, i64, Vp, *mut c_char, usize) -> c_int;
     indexer_append: fn(Ef, Ei, Ef, f32, Ibp, Shp, i64, Vp, *mut c_char, usize) -> c_int;
     block_scores_tc: fn(Ef, Ef, Ef, Ei, i64, i64, Shp, Mf, Vp, i64) -> c_int;

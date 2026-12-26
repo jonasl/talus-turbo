@@ -969,6 +969,68 @@ tk_status tk_gemma4_attn_prefill(
     tk_stream stream) TK_NOEXCEPT;
 
 /**
+ * Gemma 4 inline-scale quantized KV store (`kv_fmt`: 0=fp16, 1=int8, 2=q4_0,
+ * 3=k8v4, 4=rht_k4v4, 5=rht_k4v2, 6=rht_k2v2; shared `talus_kv_codec.cuh`).
+ */
+tk_status tk_gemma4_kv_store_fmt(
+    tk_ctx* ctx,
+    const float* k,
+    const float* v,
+    void* k_pool,
+    void* v_pool,
+    int32_t n_tok,
+    int32_t n_kv,
+    int32_t head_dim,
+    int32_t p0,
+    int32_t pool_rows,
+    int32_t kv_fmt,
+    tk_stream stream) TK_NOEXCEPT;
+
+/**
+ * Gemma 4 format-aware decode attention (serial + split-K) over quantized KV pools.
+ */
+tk_status tk_gemma4_attn_decode_fmt(
+    tk_ctx* ctx,
+    const float* q,
+    const void* k_pool,
+    const void* v_pool,
+    float* out,
+    float* scratch,
+    int32_t n_tok,
+    int32_t n_head,
+    int32_t n_kv,
+    int32_t head_dim,
+    int32_t pool_rows,
+    int32_t window,
+    int32_t filled,
+    float scale,
+    const int32_t* pos_dev,
+    int32_t kv_fmt,
+    tk_stream stream) TK_NOEXCEPT;
+
+/**
+ * Gemma 4 format-aware chunked causal prefill attention (gfx11 WMMA tiled + Wave32 fallback).
+ */
+tk_status tk_gemma4_attn_prefill_fmt(
+    tk_ctx* ctx,
+    const float* q,
+    const void* k_pool,
+    const void* v_pool,
+    float* out,
+    int32_t n_tok,
+    int32_t n_head,
+    int32_t n_kv,
+    int32_t head_dim,
+    int32_t p0,
+    int32_t window,
+    int32_t filled,
+    int32_t pool_rows,
+    float scale,
+    const float* mask,
+    int32_t kv_fmt,
+    tk_stream stream) TK_NOEXCEPT;
+
+/**
  * In-place per-head RMSNorm + NEOX p-RoPE (`strata::kernels::gemma4_head_norm_rope`):
  * rows of `head_dim` FP32, rotated with runtime sincos over `omega`
  * [head_dim/2] pair frequencies (zero entries are identity).  Row r uses

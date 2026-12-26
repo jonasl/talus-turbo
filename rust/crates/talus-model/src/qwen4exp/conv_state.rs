@@ -826,10 +826,11 @@ fn kv_layout(st: &P5Qsa, l: &P5Layout, upto: i64, index: bool) -> Result<KvLayou
     if upto < 0 || upto > st.max_cells || upto > i64::MAX - (page - 1) {
         return Err(snap_fail("invalid K/V extent"));
     }
-    let (q4, int8, hybrid) = (st.kv_q4 != 0, st.kv_int8 != 0, st.kv_hybrid != 0);
-    if hybrid && (q4 || int8) {
+    let rht_fmt = if st.kv_q4 >= 4 { st.kv_q4 } else { 0 };
+    let (q4, int8, hybrid) = (st.kv_q4 == 1, st.kv_int8 != 0, st.kv_hybrid != 0);
+    if hybrid && (q4 || int8 || rht_fmt != 0) {
         return Err(snap_fail(
-            "hybrid K8V4 cannot combine with Q4_0 or INT8 flags",
+            "hybrid K8V4 cannot combine with Q4_0, RHT, or INT8 flags",
         ));
     }
     let int8_keys = int8 || hybrid;
@@ -837,13 +838,17 @@ fn kv_layout(st: &P5Qsa, l: &P5Layout, upto: i64, index: bool) -> Result<KvLayou
         || l.head_dim <= 0
         || l.head_dim > i32::MAX as i64
         || l.idx_key_dim <= 0
-        || (q4 && l.head_dim % 32 != 0)
-        || (int8_keys && !q4 && l.head_dim % 64 != 0)
+        || ((q4 || rht_fmt != 0) && l.head_dim % 32 != 0)
+        || ((int8_keys || rht_fmt != 0) && !q4 && l.head_dim % 64 != 0)
     {
         return Err(snap_fail("invalid K/V geometry"));
     }
     let cells = (upto + page - 1) / page * page;
-    let per = if q4 {
+    let per = if rht_fmt == 6 {
+        (l.head_dim / 4) as u64
+    } else if rht_fmt == 4 || rht_fmt == 5 {
+        (l.head_dim / 2) as u64
+    } else if q4 {
         l.kv_q4_bytes_per_head as u64
     } else {
         l.head_dim as u64 * if int8_keys { 1 } else { 2 }
@@ -853,7 +858,7 @@ fn kv_layout(st: &P5Qsa, l: &P5Layout, upto: i64, index: bool) -> Result<KvLayou
     } else {
         0
     };
-    let rotated = if st.kv_rot != 0 && !q4 && !hybrid {
+    let rotated = if st.kv_rot != 0 && !q4 && !hybrid && rht_fmt == 0 {
         16
     } else {
         0
@@ -863,7 +868,7 @@ fn kv_layout(st: &P5Qsa, l: &P5Layout, upto: i64, index: bool) -> Result<KvLayou
     let scales = product(&[
         cells as u64,
         l.n_head_kv as u64,
-        if int8_keys && !q4 {
+        if (int8_keys || rht_fmt != 0) && !q4 {
             (l.head_dim / 64) as u64 * 2
         } else {
             0
@@ -872,7 +877,10 @@ fn kv_layout(st: &P5Qsa, l: &P5Layout, upto: i64, index: bool) -> Result<KvLayou
     .ok_or_else(ovf)?;
     let pooled_b = product(&[pooled as u64, l.idx_key_dim as u64, 4]).ok_or_else(ovf)?;
     let (mut value_data, mut value_scales) = (data, scales);
-    if hybrid {
+    if rht_fmt == 5 {
+        value_data = product(&[cells as u64, l.n_head_kv as u64, (l.head_dim / 4) as u64])
+            .ok_or_else(ovf)?;
+    } else if hybrid {
         value_data = product(&[
             cells as u64,
             l.n_head_kv as u64,

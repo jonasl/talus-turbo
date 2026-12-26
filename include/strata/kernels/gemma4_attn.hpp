@@ -102,4 +102,22 @@ void gemma4_qkv_post_store(float* q, float* k, float* v, const float* q_norm, co
 /// the softcap a pass-through (only the EMBD scale is applied).
 void gemma4_softcap_rows(float* x, long long n, float cap, float inv_embd, void* stream);
 
+/// Quantized inline-scale KV store (`kv_fmt`: 0=fp16, 1=int8, 2=q4_0, 3=k8v4,
+/// 4=rht_k4v4, 5=rht_k4v2, 6=rht_k2v2; shared `include/talus_kv_codec.cuh`).
+/// Writes `n_tok` rows starting at physical cursor `(p0 + tok) % pool_rows`.
+void gemma4_kv_store_fmt(const float* k, const float* v, void* k_pool, void* v_pool, int n_tok, int n_kv,
+                         int head_dim, int p0, int pool_rows, int kv_fmt, void* stream);
+
+/// Format-aware decode attention (serial + split-K FlashDecoding) over inline-scale
+/// quantized KV pools (`kv_fmt` in 0..6, `head_dim` in {256, 512}).
+void gemma4_attn_decode_fmt(const float* q, const void* k_pool, const void* v_pool, float* out, float* scratch,
+                            int n_tok, int n_head, int n_kv, int head_dim, int pool_rows, int window, int filled,
+                            float scale, const int32_t* pos_dev, int kv_fmt, void* stream);
+
+/// Format-aware chunked causal prefill attention (gfx11 WMMA tiled + Wave32 fallback)
+/// over inline-scale quantized KV pools (`kv_fmt` in 0..6, `head_dim` in {256, 512}).
+void gemma4_attn_prefill_fmt(const float* q, const void* k_pool, const void* v_pool, float* out, int n_tok,
+                             int n_head, int n_kv, int head_dim, int p0, int window, int filled, int pool_rows,
+                             float scale, const float* mask, int kv_fmt, void* stream);
+
 }  // namespace strata::kernels

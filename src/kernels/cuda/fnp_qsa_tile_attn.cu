@@ -374,7 +374,8 @@ bool fnp_qsa_tile_attn(const float* q, const QsaAttnPools& pools, const int32_t*
                        const QsaShapes& s, float* attn, int64_t n_q, void* scratch, void* stream) {
     if (n_q <= 0) return true;
     if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || pools.k_q == nullptr || pools.v_q == nullptr ||
-        pools.k_scale == nullptr || pools.v_scale == nullptr || pools.page_table == nullptr || scratch == nullptr ||
+        pools.k_scale == nullptr || pools.v_scale == nullptr || pools.k_q4 != nullptr || pools.v_q4 != nullptr ||
+        pools.page_table == nullptr || scratch == nullptr ||
         cap <= 0 || cap > (1 << 20) || !gfx11_device())
         return false;
     const int64_t tiles = (n_q + TQ - 1) / TQ;

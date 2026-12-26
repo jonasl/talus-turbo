@@ -2209,6 +2209,110 @@ tk_status tk_gemma4_attn_prefill(
     TK_TRY_END(ctx)
 }
 
+tk_status tk_gemma4_kv_store_fmt(
+    tk_ctx*          ctx,
+    const float*     k,
+    const float*     v,
+    void*            k_pool,
+    void*            v_pool,
+    int32_t          n_tok,
+    int32_t          n_kv,
+    int32_t          head_dim,
+    int32_t          p0,
+    int32_t          pool_rows,
+    int32_t          kv_fmt,
+    tk_stream        stream) TK_NOEXCEPT {
+    if (ctx == nullptr || k == nullptr || k_pool == nullptr) {
+        return tk_null_err(ctx, "tk_gemma4_kv_store_fmt: null pointer argument");
+    }
+    if (n_tok <= 0 || n_kv <= 0 || (head_dim != 256 && head_dim != 512) || pool_rows <= 0 ||
+        p0 < 0 || kv_fmt < 0 || kv_fmt > 6) {
+        return tk_arg_err(ctx, "tk_gemma4_kv_store_fmt: invalid dimensions or kv_fmt");
+    }
+    if (!ctx->has_gpu) {
+        return tk_hip_err(ctx, "tk_gemma4_kv_store_fmt: no HIP device available");
+    }
+    TK_TRY_BEGIN
+    strata::kernels::gemma4_kv_store_fmt(k, v, k_pool, v_pool, n_tok, n_kv, head_dim, p0, pool_rows,
+                                         kv_fmt, tk_effective_stream(stream));
+    return TK_OK;
+    TK_TRY_END(ctx)
+}
+
+tk_status tk_gemma4_attn_decode_fmt(
+    tk_ctx*          ctx,
+    const float*     q,
+    const void*      k_pool,
+    const void*      v_pool,
+    float*           out,
+    float*           scratch,
+    int32_t          n_tok,
+    int32_t          n_head,
+    int32_t          n_kv,
+    int32_t          head_dim,
+    int32_t          pool_rows,
+    int32_t          window,
+    int32_t          filled,
+    float            scale,
+    const int32_t*   pos_dev,
+    int32_t          kv_fmt,
+    tk_stream        stream) TK_NOEXCEPT {
+    if (ctx == nullptr || q == nullptr || k_pool == nullptr || out == nullptr || pos_dev == nullptr) {
+        return tk_null_err(ctx, "tk_gemma4_attn_decode_fmt: null pointer argument");
+    }
+    if (n_tok <= 0 || n_head <= 0 || n_kv <= 0 || (n_head % n_kv) != 0 ||
+        (head_dim != 256 && head_dim != 512) || pool_rows <= 0 || filled < 0 || !(scale > 0.0f) ||
+        kv_fmt < 0 || kv_fmt > 6) {
+        return tk_arg_err(ctx, "tk_gemma4_attn_decode_fmt: invalid dimensions or kv_fmt");
+    }
+    if (!ctx->has_gpu) {
+        return tk_hip_err(ctx, "tk_gemma4_attn_decode_fmt: no HIP device available");
+    }
+    TK_TRY_BEGIN
+    strata::kernels::gemma4_attn_decode_fmt(q, k_pool, v_pool, out, scratch, n_tok, n_head, n_kv,
+                                            head_dim, pool_rows, window, filled, scale, pos_dev,
+                                            kv_fmt, tk_effective_stream(stream));
+    return TK_OK;
+    TK_TRY_END(ctx)
+}
+
+tk_status tk_gemma4_attn_prefill_fmt(
+    tk_ctx*          ctx,
+    const float*     q,
+    const void*      k_pool,
+    const void*      v_pool,
+    float*           out,
+    int32_t          n_tok,
+    int32_t          n_head,
+    int32_t          n_kv,
+    int32_t          head_dim,
+    int32_t          p0,
+    int32_t          window,
+    int32_t          filled,
+    int32_t          pool_rows,
+    float            scale,
+    const float*     mask,
+    int32_t          kv_fmt,
+    tk_stream        stream) TK_NOEXCEPT {
+    if (ctx == nullptr || q == nullptr || k_pool == nullptr || out == nullptr) {
+        return tk_null_err(ctx, "tk_gemma4_attn_prefill_fmt: null pointer argument");
+    }
+    if (n_tok <= 0 || n_head <= 0 || n_kv <= 0 || (n_head % n_kv) != 0 ||
+        (head_dim != 256 && head_dim != 512) || filled < n_tok || p0 < 0 || pool_rows <= 0 ||
+        !(scale > 0.0f) || kv_fmt < 0 || kv_fmt > 6) {
+        return tk_arg_err(ctx, "tk_gemma4_attn_prefill_fmt: invalid dimensions or kv_fmt");
+    }
+    if (!ctx->has_gpu) {
+        return tk_hip_err(ctx, "tk_gemma4_attn_prefill_fmt: no HIP device available");
+    }
+    TK_TRY_BEGIN
+    strata::kernels::gemma4_attn_prefill_fmt(q, k_pool, v_pool, out, n_tok, n_head, n_kv, head_dim,
+                                             p0, window, filled, pool_rows, scale, mask, kv_fmt,
+                                             tk_effective_stream(stream));
+    return TK_OK;
+    TK_TRY_END(ctx)
+}
+
 tk_status tk_gemma4_kv_mirror(tk_ctx*         ctx,
                               const float*    k_src,
                               const float*    v_src,

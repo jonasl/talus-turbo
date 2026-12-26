@@ -441,6 +441,9 @@ impl Q4EnginePlan {
             KvFormat::Int8 => KvFormat::Int8,
             KvFormat::Q4 => KvFormat::Q4,
             KvFormat::Hybrid => KvFormat::Hybrid,
+            KvFormat::RhtK4V4 => KvFormat::RhtK4V4,
+            KvFormat::RhtK4V2 => KvFormat::RhtK4V2,
+            KvFormat::RhtK2V2 => KvFormat::RhtK2V2,
             _ => KvFormat::F16,
         }
     }

@@ -185,6 +185,8 @@ pub struct CliConfig {
     pub kv_q8: bool,
     /// `--kv` was passed (the engines that have no int8 KV say so instead of ignoring it).
     pub kv_explicit: bool,
+    /// Parsed canonical KV format when `--kv` was explicitly passed (`None` = engine default / fp32).
+    pub kv_format: Option<talus_core_api::KvFormat>,
     /// Laguna: teacher-forced decode tokens at end of prompt (`--force-decode <F>`, default `0`).
     pub force_decode: i32,
     /// Laguna: dump only forced-decode rows to `--dump-logits` (`--dump-decode-only`).
@@ -299,6 +301,7 @@ impl Default for CliConfig {
             generate: 0,
             kv_q8: true,
             kv_explicit: false,
+            kv_format: None,
             force_decode: 0,
             dump_decode_only: false,
             verify_test: 0,
@@ -730,10 +733,13 @@ where
             }
             "--kv" => {
                 let v = next_val(&mut i, a)?;
-                match talus_core_api::KvFormat::parse(&v) {
-                    Ok(talus_core_api::KvFormat::Int8) => cfg.kv_q8 = true,
-                    Ok(talus_core_api::KvFormat::F16) => cfg.kv_q8 = false,
-                    _ => return Err("talus-laguna: --kv takes f16 or q8".to_string()),
+                if matches!(v.trim().to_ascii_lowercase().as_str(), "fp32" | "f32") {
+                    cfg.kv_q8 = false;
+                    cfg.kv_format = None;
+                } else {
+                    let parsed = talus_core_api::KvFormat::parse(&v)?;
+                    cfg.kv_q8 = parsed == talus_core_api::KvFormat::Int8;
+                    cfg.kv_format = Some(parsed);
                 }
                 cfg.kv_explicit = true;
             }
@@ -2271,10 +2277,6 @@ pub fn kv_flag_warning(engine: &str, cfg: &CliConfig) -> Option<&'static str> {
              KV cells. Its int8 decode/verify copy is TALUS_Q27_KV8 (on by default for the quantized dense 27B since \
              v0.1.3); it speeds up deep decode and adds memory rather than halving the KV cache",
         ),
-        "gemma4" => Some(
-            "talus-gemma4: WARN: --kv int8/q8 is not supported by the Gemma 4 engine and is ignored: \
-             gemma4 keeps FP32 master KV pools with F16 mirrors for prefill attention",
-        ),
         _ => None,
     }
 }
@@ -2375,6 +2377,9 @@ pub fn run_gemma4_cli(cfg: &CliConfig, model_path: &Path) -> i32 {
             }
         }
         opts.kv_growth_cap = talus_mem::kv_pool::per_session_kv_cap(opts.max_ctx, n, sessions);
+    }
+    if cfg.kv_explicit {
+        opts.kv_format = cfg.kv_format;
     }
     opts.kv_grow = cfg.kv_grow;
     if cfg.kv_idle_evict_s > 0 {
@@ -4166,7 +4171,7 @@ mod tests {
         assert!(kv_flag_warning("qwen35", &cfg)
             .unwrap()
             .contains("TALUS_Q27_KV8"));
-        assert!(kv_flag_warning("gemma4", &cfg).unwrap().contains("FP32"));
+        assert!(kv_flag_warning("gemma4", &cfg).is_none());
         assert!(kv_flag_warning("laguna", &cfg).is_none());
         // the default (q8, not passed) and an explicit f16 say nothing
         let cfg = parse_cli_args(["--model", "m.gguf"]).unwrap();

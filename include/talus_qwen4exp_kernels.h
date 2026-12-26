@@ -1855,6 +1855,9 @@ void tk_qwen4exp_p2_kv_append(const float* k, const float* v, int64_t t, int64_t
 void tk_qwen4exp_p2_kv_append_q4(uint8_t* k_q4, uint8_t* v_q4, const int32_t* page_table, int64_t pos0, int64_t t,
                                  const float* k, const float* v, const tk_qwen4exp_p2_qsa_shapes_t* s, void* stream,
                                  const tk_qwen4exp_p2_kv_pools_t* host, const tk_qwen4exp_p2_kv_pools_t* stage);
+void tk_qwen4exp_p2_kv_append_rht(uint8_t* k_buf, uint8_t* v_buf, uint16_t* k_scale, uint16_t* v_scale,
+                                  const int32_t* page_table, int64_t pos0, int64_t t, const float* k, const float* v,
+                                  const tk_qwen4exp_p2_qsa_shapes_t* s, int32_t kv_fmt, void* stream);
 int tk_qwen4exp_p2_indexer_append_batch(const float* raw, int64_t n, int64_t p0, const float* gamma, float eps,
                                         const tk_qwen4exp_p2_idx_bufs_t* b, const tk_qwen4exp_p2_qsa_shapes_t* s,
                                         int64_t max_cells, void* stream, char* err, size_t err_cap);
