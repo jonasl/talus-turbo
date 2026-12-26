@@ -24,12 +24,13 @@ use crate::qwen4exp::spec::parse_logit_bias;
 use talus_mem::kv_pool::SessionPoolController;
 use talus_mem::probe::probe_mem_figures;
 use talus_sched::{
-    parse_gen_line, write_badm_line, write_bdone_line, write_bevict_line, write_bp_err_line,
-    write_bpadmit_line, write_bpdone_line, write_bpp_line, write_bpresume_line, write_bpt_line,
-    write_bt_line, write_done_line, write_evict_reply, write_mem_line, write_pool_line,
-    write_pp_line, write_resume_line, write_slot_err_line, write_token_line, BatchDraftStats,
-    BatchPrefillDoneStats, CancelToken, DecodeInterleaver, DoneStats, FinishReason, GenCommand,
-    InputQueue, LayerYieldPlanner, PrefillCand, PrefillScheduler, SlotCommand,
+    apply_yield_decode_events, drain_layer_yield_decode, parse_slot_request, write_done_line,
+    write_mem_line, write_pool_line, write_pp_line, write_resume_line, write_token_line,
+    write_vms_line, AdmitOutcome, BatchedEngineDriver, CancelToken, ClearOutcome,
+    DecodeInterleaver, DecodeStepEvent, DoneStats, DriverSlot, DriverSlotPhase, EngineCore,
+    FinishReason, FirstTokenOutcome, GenCommand, InputQueue, LayerYieldPlanner,
+    PrefillChunkOutcome, PrefillError, SessionCommandOutcome, SlotCommand, SlotId, SlotRequest,
+    SlotRequestError, VisionPollOutcome,
 };
 use talus_spec::sampling::{sample_from_logits, Mt19937_64, SampCfg};
 use talus_spec::service::SuffixDrafter;
@@ -512,6 +513,7 @@ fn engine_error_text(e: &talus_core_api::CoreError) -> String {
     }
 }
 
+#[cfg(test)]
 fn bgen_error_message(e: &talus_core_api::CoreError, context: &str) -> String {
     let msg = engine_error_text(e);
     if msg.starts_with("KV pool full") {
@@ -522,6 +524,7 @@ fn bgen_error_message(e: &talus_core_api::CoreError, context: &str) -> String {
     }
 }
 
+#[cfg(test)]
 fn bp_error_message_from_text(slot: usize, msg: String, context: &str) -> String {
     if msg.starts_with("KV pool full") {
         format!("BPERR {slot} {msg}")
@@ -530,6 +533,7 @@ fn bp_error_message_from_text(slot: usize, msg: String, context: &str) -> String
     }
 }
 
+#[cfg(test)]
 fn bp_error_message(slot: usize, e: &talus_core_api::CoreError, context: &str) -> String {
     bp_error_message_from_text(slot, engine_error_text(e), context)
 }
@@ -571,6 +575,7 @@ fn pick_token_from_logits(
 }
 
 /// Adapter over `talus_sched::strip_vision_tokens` keeping existing tuple call sites concise.
+#[cfg(test)]
 fn strip_vision_tokens(tokens: &[&str]) -> (String, Option<String>, Option<String>, Option<f64>) {
     let m = talus_sched::strip_vision_tokens(tokens);
     (m.gen_line, m.img_keys, m.img_bytes, m.decode_share)
@@ -813,8 +818,6 @@ fn batch_mtp_max_b_from_env() -> usize {
         .unwrap_or(4)
         .max(1)
 }
-
-use talus_sched::parse_img_key_list;
 
 #[allow(clippy::too_many_arguments)]
 fn run_solo_gen(
@@ -1507,33 +1510,16 @@ fn run_solo_gen(
 // Multi-slot batched serve loop (`--batch N`, N = 2..=8, with `--batch-mtp`)
 // ============================================================================
 
-struct BatchSlot {
-    hist: Vec<i32>,
+struct NemoDecodeState {
     suffix: SuffixDrafter,
     copy: Option<CopyProposer>,
     policy: NemochonkSpecPolicy,
     last_tok: i32,
-    samp: SampCfg,
-    needs_logits: bool,
-    logit_bias: Option<Vec<f32>>,
-    matcher: Option<Matcher>,
-    rng: Mt19937_64,
-    ignore_eos: bool,
-    use_cache: bool,
-    max_new: usize,
-    emitted: usize,
-    accepted: usize,
-    offered: usize,
-    cancelled: bool,
-    t_dec: Instant,
 }
 
-/// Chunk-interleaved `BPREFILL` state for a slot so incoming prompts never stall active decoders.
-struct PendingPrefill {
-    prompt_ids: Vec<i32>,
+struct NemoSlotState {
+    hist: Vec<i32>,
     img_key_list: Vec<String>,
-    reuse: usize,
-    tail_off: usize,
     samp: SampCfg,
     needs_logits: bool,
     logit_bias: Option<Vec<f32>>,
@@ -1541,16 +1527,15 @@ struct PendingPrefill {
     rng: Mt19937_64,
     ignore_eos: bool,
     use_cache: bool,
-    max_new: usize,
-    t_pp: Instant,
-    pf_ms: f64,
     vision_rows: Option<Vec<f32>>,
     vision_row_off: usize,
-    cancelled: bool,
+    greedy_pred: Option<i32>,
+    tail_len: usize,
+    decode: Option<NemoDecodeState>,
 }
 
-/// Staged `BPREFILL` request whose Pixtral vision frames are encoding asynchronously on `VisionWorker`.
-struct PendingVisionPrefill {
+/// Staged request metadata while Pixtral vision frames encode on `VisionWorker`.
+struct PendingVisionMeta {
     prompt_ids: Vec<i32>,
     img_key_list: Vec<String>,
     samp: SampCfg,
@@ -1560,33 +1545,12 @@ struct PendingVisionPrefill {
     rng: Mt19937_64,
     ignore_eos: bool,
     use_cache: bool,
-    max_new: usize,
-    t_req: Instant,
-    cancelled: bool,
 }
 
-/// Sessions that pressure eviction must leave untouched.  A slot is protected while it has a
-/// decode, prefill, or asynchronous vision job; `extra` covers a request between admission and
-/// insertion into one of those vectors.
-fn pressure_protected_sessions(
-    slots: &[Option<BatchSlot>],
-    prefills: &[Option<PendingPrefill>],
-    pending_vision: &[Option<PendingVisionPrefill>],
-    extra: &[usize],
-) -> Vec<usize> {
+fn pressure_protected_from_mask(busy_slots: &[bool], extra: &[usize]) -> Vec<usize> {
     let mut protected = extra.to_vec();
-    for (s, slot) in slots.iter().enumerate() {
-        if slot.is_some() {
-            protected.push(s);
-        }
-    }
-    for (s, prefill) in prefills.iter().enumerate() {
-        if prefill.is_some() {
-            protected.push(s);
-        }
-    }
-    for (s, pending) in pending_vision.iter().enumerate() {
-        if pending.is_some() {
+    for (s, &busy) in busy_slots.iter().enumerate() {
+        if busy {
             protected.push(s);
         }
     }
@@ -1595,19 +1559,17 @@ fn pressure_protected_sessions(
     protected
 }
 
-/// Mirrors engine-side pressure victims into the serve-loop pool ledger and wire protocol.
-fn drain_pressure_evictions(
-    eng: &mut NemochonkEngine,
-    pool_ctl: &mut SessionPoolController,
-    out: &mut dyn Write,
-) {
-    for s in eng.take_pressure_evictions() {
-        pool_ctl.mark_freed(s);
-        // The server ignores an out-of-range solo index in batched mode, while in solo mode this
-        // clears the corresponding held-prefix mirror just like an explicit idle eviction.
-        let _ = write_bevict_line(out, s);
-        let _ = out.flush();
-    }
+fn decode_error_events(actives: &[usize]) -> Vec<DecodeStepEvent> {
+    actives
+        .iter()
+        .map(|&s| DecodeStepEvent {
+            id: SlotId::Batch(s),
+            tokens: Vec::new(),
+            accepted_delta: 0,
+            offered_delta: 0,
+            finish: Some(FinishReason::Error),
+        })
+        .collect()
 }
 
 type VisionEncodeResult = Result<(Vec<f32>, f64, f64, String), String>;
@@ -1744,28 +1706,34 @@ impl VisionWorker {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_nemochonk_decode_round<W: Write + ?Sized>(
+fn run_nemochonk_decode_round(
     eng: &mut NemochonkEngine,
-    slots: &mut [Option<BatchSlot>],
+    slots: &mut [Option<DriverSlot<NemoSlotState>>],
     pool_ctl: &mut SessionPoolController,
-    out: &mut W,
     eos_ids: &[i32],
     mtp_depth: usize,
     batch_mtp: bool,
     batch_mtp_max_b: usize,
     scratch: &mut Vec<f32>,
-) -> bool {
-    let actives: Vec<usize> = (0..slots.len()).filter(|&s| slots[s].is_some()).collect();
+) -> Vec<DecodeStepEvent> {
+    let actives: Vec<usize> = (0..slots.len())
+        .filter(|&s| {
+            slots[s].as_ref().is_some_and(|st| {
+                st.phase == DriverSlotPhase::Decoding && st.state.decode.is_some()
+            })
+        })
+        .collect();
     if actives.is_empty() {
-        return false;
+        return Vec::new();
     }
+    let mut events: Vec<DecodeStepEvent> = Vec::with_capacity(actives.len());
     let t_round = Instant::now();
 
     // Determine whether packed --batch-mtp can run on this active set
     let b = actives.len();
     let d_cap = (MAX_VERIFY_ROWS / b).saturating_sub(1);
     let any_constrained = actives.iter().any(|&s| {
-        let rt = slots[s].as_ref().unwrap();
+        let rt = &slots[s].as_ref().unwrap().state;
         rt.matcher.is_some() || rt.logit_bias.is_some()
     });
     let use_solo_dflash = b == 1 && !any_constrained && eng.dflash_ready_for_slot(actives[0]);
@@ -1777,11 +1745,11 @@ fn run_nemochonk_decode_round<W: Write + ?Sized>(
             let min_room = actives
                 .iter()
                 .map(|&s| {
-                    let rt = slots[s].as_ref().unwrap();
+                    let st = slots[s].as_ref().unwrap();
                     let room_ctx = eng
                         .session_cap_limit(s)
                         .saturating_sub(eng.session_pos(s) + 1);
-                    let room_gen = rt.max_new.saturating_sub(rt.emitted);
+                    let room_gen = st.max_new.saturating_sub(st.emitted);
                     room_ctx.min(room_gen.saturating_sub(1))
                 })
                 .min()
@@ -1808,16 +1776,25 @@ fn run_nemochonk_decode_round<W: Write + ?Sized>(
         // so slot-independent HIP graphs stay tiny and hot (zero cold captures).
         let seeds: Vec<i32> = actives
             .iter()
-            .map(|&s| slots[s].as_ref().unwrap().last_tok)
+            .map(|&s| {
+                slots[s]
+                    .as_ref()
+                    .unwrap()
+                    .state
+                    .decode
+                    .as_ref()
+                    .unwrap()
+                    .last_tok
+            })
             .collect();
         let slot_lims: Vec<usize> = actives
             .iter()
             .map(|&s| {
-                let rt = slots[s].as_ref().unwrap();
+                let st = slots[s].as_ref().unwrap();
                 let room_ctx = eng
                     .session_cap_limit(s)
                     .saturating_sub(eng.session_pos(s) + 1);
-                let room_gen = rt.max_new.saturating_sub(rt.emitted);
+                let room_gen = st.max_new.saturating_sub(st.emitted);
                 d_cap.min(room_ctx).min(room_gen.saturating_sub(1))
             })
             .collect();
@@ -1826,12 +1803,13 @@ fn run_nemochonk_decode_round<W: Write + ?Sized>(
         let mut draft_origins: Vec<DraftOrigin> = Vec::with_capacity(b);
         if b == 1 {
             for (bi, &s) in actives.iter().enumerate() {
-                let rt = slots[s].as_mut().unwrap();
+                let rt = &mut slots[s].as_mut().unwrap().state;
+                let dec = rt.decode.as_mut().unwrap();
                 let sampled = rt.needs_logits && !rt.samp.is_greedy();
                 if let Some((dr, orig)) = propose_zero_cost_drafts(
-                    rt.copy.as_ref(),
-                    &mut rt.suffix,
-                    &rt.policy,
+                    dec.copy.as_ref(),
+                    &mut dec.suffix,
+                    &dec.policy,
                     slot_lims[bi],
                     sampled,
                     eos_ids,
@@ -1859,21 +1837,16 @@ fn run_nemochonk_decode_round<W: Write + ?Sized>(
                 }
                 Err(e) => {
                     eprintln!("talus-nemochonk: dflash_draft_tree_solo failed: {e}");
-                    for &s in &actives {
-                        if let Some(rt) = slots[s].take() {
-                            let ms = rt.t_dec.elapsed().as_secs_f64() * 1000.0;
-                            let _ =
-                                write_bdone_line(out, s, rt.emitted, FinishReason::Error, ms, None);
-                        }
-                    }
-                    return true;
+                    return decode_error_events(&actives);
                 }
             }
         } else if use_solo_dflash {
             draft_origins.clear();
             let s0 = actives[0];
             let (tau, df_seed, ctr) = {
-                let rt = slots[s0].as_mut().unwrap();
+                let st = slots[s0].as_mut().unwrap();
+                let em = st.emitted;
+                let rt = &mut st.state;
                 let sampled = rt.needs_logits && !rt.samp.is_greedy();
                 let tau = if sampled && rt.samp.temp > 0.0 {
                     crate::dflash::effective_draft_tau(rt.samp.temp, eng.dflash_is_causal())
@@ -1885,7 +1858,7 @@ fn run_nemochonk_decode_round<W: Write + ?Sized>(
                 } else {
                     0
                 };
-                (tau, df_seed, rt.emitted as u32)
+                (tau, df_seed, em as u32)
             };
             match eng.dflash_draft_solo(s0, seeds[0], slot_lims[0], tau, df_seed, ctr) {
                 Ok(out) => {
@@ -1898,14 +1871,7 @@ fn run_nemochonk_decode_round<W: Write + ?Sized>(
                 }
                 Err(e) => {
                     eprintln!("talus-nemochonk: dflash_draft_solo failed: {e}");
-                    for &s in &actives {
-                        if let Some(rt) = slots[s].take() {
-                            let ms = rt.t_dec.elapsed().as_secs_f64() * 1000.0;
-                            let _ =
-                                write_bdone_line(out, s, rt.emitted, FinishReason::Error, ms, None);
-                        }
-                    }
-                    return true;
+                    return decode_error_events(&actives);
                 }
             }
         } else {
@@ -1914,13 +1880,14 @@ fn run_nemochonk_decode_round<W: Write + ?Sized>(
                 Ok(mut v) => {
                     if b == 1 {
                         for (bi, &s) in actives.iter().enumerate() {
-                            let rt = slots[s].as_mut().unwrap();
+                            let rt = &mut slots[s].as_mut().unwrap().state;
                             let sampled = rt.needs_logits && !rt.samp.is_greedy();
+                            let dec = rt.decode.as_mut().unwrap();
                             let orig = try_chain_after_mtp(
                                 &mut v[bi],
-                                rt.copy.as_ref(),
-                                &mut rt.suffix,
-                                &rt.policy,
+                                dec.copy.as_ref(),
+                                &mut dec.suffix,
+                                &dec.policy,
                                 slot_lims[bi],
                                 sampled,
                                 eos_ids,
@@ -1936,14 +1903,7 @@ fn run_nemochonk_decode_round<W: Write + ?Sized>(
                 }
                 Err(e) => {
                     eprintln!("talus-nemochonk: mtp_draft_batch failed: {e}");
-                    for &s in &actives {
-                        if let Some(rt) = slots[s].take() {
-                            let ms = rt.t_dec.elapsed().as_secs_f64() * 1000.0;
-                            let _ =
-                                write_bdone_line(out, s, rt.emitted, FinishReason::Error, ms, None);
-                        }
-                    }
-                    return true;
+                    return decode_error_events(&actives);
                 }
             }
         };
@@ -1956,16 +1916,10 @@ fn run_nemochonk_decode_round<W: Write + ?Sized>(
             offered_counts[0] = tree.n_drafts();
             if let Err(e) = eng.verify_tree_solo(s0, tree) {
                 eprintln!("talus-nemochonk: verify_tree_solo failed: {e}");
-                for &s in &actives {
-                    if let Some(rt) = slots[s].take() {
-                        let ms = rt.t_dec.elapsed().as_secs_f64() * 1000.0;
-                        let _ = write_bdone_line(out, s, rt.emitted, FinishReason::Error, ms, None);
-                    }
-                }
-                return true;
+                return decode_error_events(&actives);
             }
             let tree_res = {
-                let rt = slots[s0].as_mut().unwrap();
+                let rt = &mut slots[s0].as_mut().unwrap().state;
                 let greedy_0 = !rt.needs_logits || rt.samp.is_greedy();
                 if greedy_0 {
                     eng.decide_tree_greedy_gpu(tree).inspect(|o| {
@@ -1982,20 +1936,7 @@ fn run_nemochonk_decode_round<W: Write + ?Sized>(
                 Ok(outcome) => {
                     if let Err(e) = eng.commit_verify_tree(s0, tree, &outcome) {
                         eprintln!("talus-nemochonk: commit_verify_tree failed: {e}");
-                        for &s in &actives {
-                            if let Some(rt) = slots[s].take() {
-                                let ms = rt.t_dec.elapsed().as_secs_f64() * 1000.0;
-                                let _ = write_bdone_line(
-                                    out,
-                                    s,
-                                    rt.emitted,
-                                    FinishReason::Error,
-                                    ms,
-                                    None,
-                                );
-                            }
-                        }
-                        return true;
+                        return decode_error_events(&actives);
                     }
                     drafts_vec[0] = outcome.path_tokens[1..].to_vec();
                     outcomes.push(Ok((outcome.accepted, outcome.bonus_token)));
@@ -2016,17 +1957,11 @@ fn run_nemochonk_decode_round<W: Write + ?Sized>(
 
             if let Err(e) = eng.verify_windows_batch(&actives, &windows_ref) {
                 eprintln!("talus-nemochonk: verify_windows_batch failed: {e}");
-                for &s in &actives {
-                    if let Some(rt) = slots[s].take() {
-                        let ms = rt.t_dec.elapsed().as_secs_f64() * 1000.0;
-                        let _ = write_bdone_line(out, s, rt.emitted, FinishReason::Error, ms, None);
-                    }
-                }
-                return true;
+                return decode_error_events(&actives);
             }
 
             let all_greedy = actives.iter().all(|&s| {
-                let rt = slots[s].as_ref().unwrap();
+                let rt = &slots[s].as_ref().unwrap().state;
                 !rt.needs_logits || rt.samp.is_greedy()
             });
 
@@ -2037,7 +1972,7 @@ fn run_nemochonk_decode_round<W: Write + ?Sized>(
                     Ok(argmaxes) => {
                         let mut base = 0usize;
                         for (bi, &s) in actives.iter().enumerate() {
-                            let rt = slots[s].as_mut().unwrap();
+                            let rt = &mut slots[s].as_mut().unwrap().state;
                             let d_bi = drafts_vec[bi].len();
                             let mut acc = 0usize;
                             while acc < d_bi && argmaxes[base + acc] == drafts_vec[bi][acc] {
@@ -2059,7 +1994,7 @@ fn run_nemochonk_decode_round<W: Write + ?Sized>(
             } else {
                 let mut base = 0usize;
                 for (bi, &s) in actives.iter().enumerate() {
-                    let rt = slots[s].as_mut().unwrap();
+                    let rt = &mut slots[s].as_mut().unwrap().state;
                     let d_bi = drafts_vec[bi].len();
                     let wlen_bi = 1 + d_bi;
                     let greedy_bi = !rt.needs_logits || rt.samp.is_greedy();
@@ -2111,13 +2046,7 @@ fn run_nemochonk_decode_round<W: Write + ?Sized>(
                 eng.commit_verify_batch_ex(&actives, &windows_ref, &k_commits, mtp_pos0_ready)
             {
                 eprintln!("talus-nemochonk: commit_verify_batch failed: {e}");
-                for &s in &actives {
-                    if let Some(rt) = slots[s].take() {
-                        let ms = rt.t_dec.elapsed().as_secs_f64() * 1000.0;
-                        let _ = write_bdone_line(out, s, rt.emitted, FinishReason::Error, ms, None);
-                    }
-                }
-                return true;
+                return decode_error_events(&actives);
             }
         }
 
@@ -2125,13 +2054,16 @@ fn run_nemochonk_decode_round<W: Write + ?Sized>(
         for (bi, &s) in actives.iter().enumerate() {
             pool_ctl.touch(s);
             let mut finished: Option<FinishReason> = None;
-            let emitted_now;
-            let dec_ms;
+            let mut out_toks: Vec<i32> = Vec::new();
+            let mut acc_delta = 0usize;
+            let mut off_delta = 0usize;
             let save_snap;
-            let acc_tot;
-            let off_tot;
             {
-                let rt = slots[s].as_mut().unwrap();
+                let st = slots[s].as_mut().unwrap();
+                let max_new = st.max_new;
+                let mut emitted_now = st.emitted;
+                let rt = &mut st.state;
+                let dec = rt.decode.as_mut().unwrap();
                 match &outcomes[bi] {
                     Err(e) => {
                         eprintln!("talus-nemochonk: slot {s} mtp error: {e}");
@@ -2149,30 +2081,30 @@ fn run_nemochonk_decode_round<W: Write + ?Sized>(
                             .unwrap_or(DraftOrigin::MtpOnly);
                         observe_draft_origin(
                             orig,
-                            &mut rt.copy,
-                            &mut rt.policy,
+                            &mut dec.copy,
+                            &mut dec.policy,
                             offered_counts[bi],
                             n_acc,
                             round_ms,
                         );
-                        rt.offered += offered_counts[bi];
-                        rt.accepted += n_acc;
+                        off_delta = offered_counts[bi];
+                        acc_delta = n_acc;
                         for &tok in drafts_vec[bi][..n_acc]
                             .iter()
                             .chain(std::iter::once(&bonus))
                         {
-                            let _ = write_bt_line(out, s, tok);
-                            rt.emitted += 1;
-                            rt.last_tok = tok;
-                            rt.suffix.append(tok);
-                            if let Some(ref mut cp) = rt.copy {
+                            out_toks.push(tok);
+                            emitted_now += 1;
+                            dec.last_tok = tok;
+                            dec.suffix.append(tok);
+                            if let Some(ref mut cp) = dec.copy {
                                 cp.push(tok);
                             }
                             if !rt.ignore_eos && eos_ids.contains(&tok) {
                                 finished = Some(FinishReason::Stop);
                                 break;
                             }
-                            if rt.emitted >= rt.max_new
+                            if emitted_now >= max_new
                                 || eng.session_pos(s) + 1 >= eng.session_cap_limit(s)
                             {
                                 finished = Some(FinishReason::Length);
@@ -2181,13 +2113,9 @@ fn run_nemochonk_decode_round<W: Write + ?Sized>(
                         }
                     }
                 }
-                emitted_now = rt.emitted;
-                dec_ms = rt.t_dec.elapsed().as_secs_f64() * 1000.0;
                 save_snap = rt.use_cache
                     && finished
                         .is_some_and(|f| f != FinishReason::Error && f != FinishReason::NonFinite);
-                acc_tot = rt.accepted;
-                off_tot = rt.offered;
             }
             if let Some(fin) = finished {
                 if fin == FinishReason::NonFinite {
@@ -2195,44 +2123,40 @@ fn run_nemochonk_decode_round<W: Write + ?Sized>(
                 } else if save_snap {
                     let _ = eng.save_gdp_snapshot(s);
                 }
-                slots[s] = None;
-                let draft = (off_tot > 0).then_some(BatchDraftStats {
-                    accepted: acc_tot,
-                    offered: off_tot,
-                });
-                let _ = write_bdone_line(out, s, emitted_now, fin, dec_ms, draft);
-                let tps = if dec_ms > 0.0 {
-                    (emitted_now as f64) * 1000.0 / dec_ms
-                } else {
-                    0.0
-                };
-                eprintln!(
-                                    "talus-nemochonk: slot {s} done ({fin}): {emitted_now} tok in {dec_ms:.1} ms ({tps:.2} tok/s), mtp {acc_tot}/{off_tot}"
-                                );
             }
+            events.push(DecodeStepEvent {
+                id: SlotId::Batch(s),
+                tokens: out_toks,
+                accepted_delta: acc_delta,
+                offered_delta: off_delta,
+                finish: finished,
+            });
         }
-        return true;
+        return events;
     }
 
     // Plain packed decode_batch fallback (no MTP or constrained decoding or 1 token remaining)
     let step_toks: Vec<i32> = actives
         .iter()
-        .map(|&s| slots[s].as_ref().unwrap().last_tok)
+        .map(|&s| {
+            slots[s]
+                .as_ref()
+                .unwrap()
+                .state
+                .decode
+                .as_ref()
+                .unwrap()
+                .last_tok
+        })
         .collect();
 
     if let Err(e) = eng.decode_batch(&actives, &step_toks) {
         eprintln!("talus-nemochonk: decode_batch failed: {e}");
-        for &s in &actives {
-            if let Some(rt) = slots[s].take() {
-                let ms = rt.t_dec.elapsed().as_secs_f64() * 1000.0;
-                let _ = write_bdone_line(out, s, rt.emitted, FinishReason::Error, ms, None);
-            }
-        }
-        return true;
+        return decode_error_events(&actives);
     }
 
     let all_greedy = actives.iter().all(|&s| {
-        let rt = slots[s].as_ref().unwrap();
+        let rt = &slots[s].as_ref().unwrap().state;
         (!rt.needs_logits || rt.samp.is_greedy()) && rt.logit_bias.is_none() && rt.matcher.is_none()
     });
 
@@ -2249,7 +2173,7 @@ fn run_nemochonk_decode_round<W: Write + ?Sized>(
             .iter()
             .enumerate()
             .map(|(bi, &s)| {
-                let rt = slots[s].as_mut().unwrap();
+                let rt = &mut slots[s].as_mut().unwrap().state;
                 if rt.logit_bias.is_none() && rt.matcher.is_none() {
                     eng.sample_row_gpu(bi, &rt.samp, &rt.hist, &mut rt.rng)
                         .map(Some)
@@ -2279,13 +2203,14 @@ fn run_nemochonk_decode_round<W: Write + ?Sized>(
     for (bi, &s) in actives.iter().enumerate() {
         pool_ctl.touch(s);
         let mut finished: Option<FinishReason> = None;
-        let emitted_now;
-        let dec_ms;
+        let mut out_toks = Vec::new();
         let save_snap;
-        let acc_tot;
-        let off_tot;
         {
-            let rt = slots[s].as_mut().unwrap();
+            let st = slots[s].as_mut().unwrap();
+            let max_new = st.max_new;
+            let emitted_now = st.emitted;
+            let rt = &mut st.state;
+            let dec = rt.decode.as_mut().unwrap();
             match &next_toks[bi] {
                 Err(e) => {
                     eprintln!("talus-nemochonk: slot {s} sample error: {e}");
@@ -2300,12 +2225,11 @@ fn run_nemochonk_decode_round<W: Write + ?Sized>(
                 }
                 Ok(Some(tok)) => {
                     let tok = *tok;
-                    let _ = write_bt_line(out, s, tok);
-                    rt.emitted += 1;
-                    rt.last_tok = tok;
+                    out_toks.push(tok);
+                    dec.last_tok = tok;
                     rt.hist.push(tok);
-                    rt.suffix.append(tok);
-                    if let Some(ref mut cp) = rt.copy {
+                    dec.suffix.append(tok);
+                    if let Some(ref mut cp) = dec.copy {
                         cp.push(tok);
                     }
                     if let Some(ref mut m) = rt.matcher {
@@ -2313,20 +2237,16 @@ fn run_nemochonk_decode_round<W: Write + ?Sized>(
                     }
                     if !rt.ignore_eos && eos_ids.contains(&tok) {
                         finished = Some(FinishReason::Stop);
-                    } else if rt.emitted >= rt.max_new
+                    } else if emitted_now + 1 >= max_new
                         || eng.session_pos(s) + 1 >= eng.session_cap_limit(s)
                     {
                         finished = Some(FinishReason::Length);
                     }
                 }
             }
-            emitted_now = rt.emitted;
-            dec_ms = rt.t_dec.elapsed().as_secs_f64() * 1000.0;
             save_snap = rt.use_cache
                 && finished
                     .is_some_and(|f| f != FinishReason::Error && f != FinishReason::NonFinite);
-            acc_tot = rt.accepted;
-            off_tot = rt.offered;
         }
         if let Some(fin) = finished {
             if fin == FinishReason::NonFinite {
@@ -2334,26 +2254,19 @@ fn run_nemochonk_decode_round<W: Write + ?Sized>(
             } else if save_snap {
                 let _ = eng.save_gdp_snapshot(s);
             }
-            slots[s] = None;
-            let draft = (off_tot > 0).then_some(BatchDraftStats {
-                accepted: acc_tot,
-                offered: off_tot,
-            });
-            let _ = write_bdone_line(out, s, emitted_now, fin, dec_ms, draft);
-            let tps = if dec_ms > 0.0 {
-                (emitted_now as f64) * 1000.0 / dec_ms
-            } else {
-                0.0
-            };
-            eprintln!(
-                                "talus-nemochonk: slot {s} done ({fin}): {emitted_now} tok in {dec_ms:.1} ms ({tps:.2} tok/s)"
-                            );
         }
+        events.push(DecodeStepEvent {
+            id: SlotId::Batch(s),
+            tokens: out_toks,
+            accepted_delta: 0,
+            offered_delta: 0,
+            finish: finished,
+        });
     }
-    true
+    events
 }
 
-struct NemochonkServeBackend<'a> {
+struct NemochonkCore<'a> {
     eng: &'a mut NemochonkEngine,
     model_path: &'a Path,
     eos_ids: &'a [i32],
@@ -2367,24 +2280,44 @@ struct NemochonkServeBackend<'a> {
     grammar_ctx: Option<GrammarCtx>,
     scratch: Vec<f32>,
     vision_worker: Option<VisionWorker>,
-    input: Arc<InputQueue>,
-    slots: Vec<Option<BatchSlot>>,
-    prefills: Vec<Option<PendingPrefill>>,
-    pending_vision: Vec<Option<PendingVisionPrefill>>,
-    interleaver: DecodeInterleaver,
-    pf_sched: PrefillScheduler,
-    yield_planner: LayerYieldPlanner,
+    vision_meta: Vec<Option<PendingVisionMeta>>,
     pool_ctl: SessionPoolController,
-    pool_timer: talus_sched::PoolReportTimer,
+    input: Arc<InputQueue>,
 }
 
-impl talus_sched::BatchedEngineBackend for NemochonkServeBackend<'_> {
+impl NemochonkCore<'_> {
+    fn make_decode_state(hist: &[i32], first_tok: i32) -> NemoDecodeState {
+        let mut suffix = SuffixDrafter::new(3, 64, 65536);
+        suffix.append_slice(hist);
+        let copy = copy_enabled().then(|| {
+            let mut c = CopyProposer::new(copy_cfg_from_env());
+            c.sync(hist);
+            c.begin_request();
+            c.push(first_tok);
+            c
+        });
+        NemoDecodeState {
+            suffix,
+            copy,
+            policy: NemochonkSpecPolicy::nemochonk_default(),
+            last_tok: first_tok,
+        }
+    }
+}
+
+impl EngineCore for NemochonkCore<'_> {
+    type SlotState = NemoSlotState;
+
     fn max_context(&self) -> usize {
         self.ctx
     }
 
     fn n_slots(&self) -> usize {
         self.n_slots
+    }
+
+    fn vision_enabled(&self) -> bool {
+        self.vision_worker.is_some()
     }
 
     fn pool_report(&self) -> (u64, u64, u64, Vec<u64>, u64) {
@@ -2407,23 +2340,26 @@ impl talus_sched::BatchedEngineBackend for NemochonkServeBackend<'_> {
         (cells, free, main, slots, kv_mib)
     }
 
-    fn has_active_work(&self) -> bool {
-        self.slots.iter().any(|s| s.is_some()) || self.prefills.iter().any(|p| p.is_some())
+    fn total_tokens(&self) -> usize {
+        self.eng.total_pos()
     }
 
-    fn async_poll_wait(&self) -> Option<Duration> {
-        self.pending_vision
-            .iter()
-            .any(|p| p.is_some())
-            .then_some(Duration::from_millis(2))
+    fn kv_pool_tokens(&self) -> usize {
+        self.eng.opts().kv_pool_tokens
+    }
+
+    fn slot_kv_tokens(&self, id: SlotId) -> usize {
+        self.eng
+            .session_pos(id.batch_index().unwrap_or(self.solo_session))
+    }
+
+    fn slot_kv_growth(&self, id: SlotId, prompt_len: usize) -> usize {
+        let s = id.batch_index().unwrap_or(self.solo_session);
+        prompt_len.saturating_sub(self.eng.session_cap_rows(s))
     }
 
     fn take_mem_dirty(&mut self) -> bool {
         self.eng.take_mem_dirty()
-    }
-
-    fn total_tokens(&self) -> usize {
-        self.eng.total_pos()
     }
 
     fn idle_evict_enabled(&self) -> bool {
@@ -2435,612 +2371,69 @@ impl talus_sched::BatchedEngineBackend for NemochonkServeBackend<'_> {
         Ok(())
     }
 
-    fn note_cancel(&mut self, slot: usize, _out: &mut dyn Write) -> io::Result<()> {
-        if let Some(rt) = self.slots.get_mut(slot).and_then(|o| o.as_mut()) {
-            rt.cancelled = true;
-        }
-        if let Some(pf) = self.prefills.get_mut(slot).and_then(|o| o.as_mut()) {
-            pf.cancelled = true;
-        }
-        if let Some(pv) = self.pending_vision.get_mut(slot).and_then(|o| o.as_mut()) {
-            pv.cancelled = true;
-        }
-        Ok(())
+    fn touch_slot(&mut self, id: SlotId) {
+        self.pool_ctl
+            .touch(id.batch_index().unwrap_or(self.solo_session));
     }
 
-    fn poll_async(&mut self, out: &mut dyn Write) -> io::Result<()> {
-        let protected =
-            pressure_protected_sessions(&self.slots, &self.prefills, &self.pending_vision, &[]);
-        self.eng.set_pressure_eviction_protected(&protected);
-        drain_pressure_evictions(self.eng, &mut self.pool_ctl, out);
-
-        // Drain completed background Pixtral vision jobs before scheduling prefill/decode!
-        if let Some(ref vw) = self.vision_worker {
-            while let Some(done) = vw.try_take_done() {
-                let Some(pv) = self.pending_vision[done.slot].take() else {
-                    continue;
-                };
-                if pv.cancelled || self.input.take_slot_cancel(done.slot) {
-                    let ms = pv.t_req.elapsed().as_secs_f64() * 1000.0;
-                    let plen = pv.prompt_ids.len();
-                    let _ = write_bpdone_line(
-                        out,
-                        done.slot,
-                        &BatchPrefillDoneStats {
-                            prompt_tokens: plen,
-                            prefill_ms: ms,
-                            decode_ms: 0.0,
-                            finish: FinishReason::Cancel,
-                            reuse: 0,
-                            fresh: plen,
-                        },
-                    );
-                    let _ = write_bpadmit_line(out, done.slot, false);
-                    continue;
-                }
-                match done.res {
-                    Err(e) => {
-                        let _ = write_bp_err_line(out, done.slot, &format!("vision: {e}"));
-                    }
-                    Ok((rows, prep, tower, vrow_line)) => {
-                        emit!(out, "{vrow_line}");
-                        emit!(out, "VMS {} {:.1} {:.1}", done.slot, prep + tower, prep);
-                        self.pool_ctl.touch(done.slot);
-                        let protected = pressure_protected_sessions(
-                            &self.slots,
-                            &self.prefills,
-                            &self.pending_vision,
-                            &[done.slot],
-                        );
-                        self.eng.set_pressure_eviction_protected(&protected);
-                        let reuse = match self.eng.prepare_prefix_with_imgs(
-                            done.slot,
-                            &pv.prompt_ids,
-                            &pv.img_key_list,
-                            pv.use_cache,
-                        ) {
-                            Ok(r) => r,
-                            Err(e) => {
-                                emit!(out, "{}", bp_error_message(done.slot, &e, ""));
-                                continue;
-                            }
-                        };
-                        let vision_row_off = pv.prompt_ids[..reuse]
-                            .iter()
-                            .filter(|&&id| id == IMG_TOK)
-                            .count();
-                        let _ = write_bpresume_line(out, done.slot, reuse);
-                        if reuse > 0 {
-                            let _ = write_bpp_line(
-                                out,
-                                done.slot,
-                                reuse,
-                                pv.prompt_ids.len(),
-                                0.0,
-                                reuse,
-                            );
-                        }
-                        self.prefills[done.slot] = Some(PendingPrefill {
-                            prompt_ids: pv.prompt_ids,
-                            img_key_list: pv.img_key_list,
-                            reuse,
-                            tail_off: 0,
-                            samp: pv.samp,
-                            needs_logits: pv.needs_logits,
-                            logit_bias: pv.logit_bias,
-                            matcher: pv.matcher,
-                            rng: pv.rng,
-                            ignore_eos: pv.ignore_eos,
-                            use_cache: pv.use_cache,
-                            max_new: pv.max_new,
-                            t_pp: Instant::now(),
-                            pf_ms: 0.0,
-                            vision_rows: Some(rows),
-                            vision_row_off,
-                            cancelled: false,
-                        });
-                    }
-                }
-            }
-        }
-
-        Ok(())
-    }
-
-    fn evict_idle(&mut self, now: Instant, out: &mut dyn Write) -> io::Result<()> {
-        for s in 0..self.n_slots {
-            if self.slots[s].is_none()
-                && self.prefills[s].is_none()
-                && self.pending_vision[s].is_none()
-                && self.pool_ctl.is_due_for_evict(s, now)
-                && self.eng.free_session(s)
-            {
-                self.pool_ctl.mark_freed(s);
-                let _ = write_bevict_line(out, s);
-                eprintln!("talus-nemochonk: idle eviction slot {s}");
-            }
-        }
-        if self.pool_ctl.is_due_for_evict(self.solo_session, now)
-            && self.eng.free_session(self.solo_session)
-        {
-            self.pool_ctl.mark_freed(self.solo_session);
-            eprintln!("talus-nemochonk: idle eviction solo session");
-        }
-        Ok(())
-    }
-
-    fn handle_command(
+    fn handle_extra_command(
         &mut self,
-        cmd: SlotCommand<'_>,
-        frame: Option<Vec<u8>>,
+        cmd: &SlotCommand<'_>,
+        frame: Option<&[u8]>,
         out: &mut dyn Write,
-    ) -> io::Result<bool> {
-        let v_len = self.eng.hp().n_vocab;
+    ) -> io::Result<Option<bool>> {
         match cmd {
-            SlotCommand::Quit => return Ok(false),
-            SlotCommand::Unknown("PING") => emit!(out, "PONG"),
+            SlotCommand::Unknown("PING") => {
+                emit!(out, "PONG");
+                Ok(Some(true))
+            }
             SlotCommand::Unknown("WARMUP") => {
                 if let Err(e) = self.eng.warmup_graphs(self.mtp_depth) {
                     emit!(out, "ERR WARMUP: {e}");
                 } else {
                     emit!(out, "WARMED");
                 }
+                Ok(Some(true))
             }
-            SlotCommand::VGeom => match self.vision_worker.as_ref() {
-                Some(v) => emit!(out, "{}", v.vgeom_line),
-                None => emit!(out, "ERR VGEOM: this engine has no vision tower"),
-            },
-            SlotCommand::BStop(s_opt) => {
-                let s = s_opt.unwrap_or(usize::MAX);
-                if let Some(rt) = self.slots.get_mut(s).and_then(|o| o.as_mut()) {
-                    rt.cancelled = true;
-                }
-                if let Some(pf) = self.prefills.get_mut(s).and_then(|o| o.as_mut()) {
-                    pf.cancelled = true;
-                }
-                if let Some(pv) = self.pending_vision.get_mut(s).and_then(|o| o.as_mut()) {
-                    pv.cancelled = true;
-                }
-            }
-            SlotCommand::BShare(v) => {
-                self.interleaver.set_decode_share(v);
-            }
-            SlotCommand::BYield => {}
-            SlotCommand::Pin => {
-                let n = self.eng.pin_session(self.solo_session);
-                emit!(out, "PINNED {n}");
-            }
-            SlotCommand::Unpin => {
-                self.eng.unpin_all();
-                emit!(out, "UNPINNED");
-            }
-            SlotCommand::Save(path_s) => {
-                if path_s.is_empty() {
-                    emit!(
-                        out,
-                        "{}",
-                        talus_state::format_serr_line(
-                            talus_state::SessionError::Invalid,
-                            false,
-                            "missing path"
-                        )
-                    );
-                } else {
-                    let t0 = Instant::now();
-                    match self
-                        .eng
-                        .save_session_to_file(self.solo_session, Path::new(path_s))
-                    {
-                        Ok((n_tok, bytes)) => {
-                            let ms = t0.elapsed().as_secs_f64() * 1000.0;
-                            emit!(
-                                out,
-                                "{}",
-                                talus_state::format_saved_line(n_tok, bytes as u64, ms)
-                            );
-                        }
-                        Err(e) => emit!(
-                            out,
-                            "{}",
-                            talus_state::format_serr_line(
-                                talus_state::SessionError::Io,
-                                false,
-                                &e.to_string()
-                            )
-                        ),
-                    }
-                }
-            }
-            SlotCommand::Restore(path_s) => {
-                if path_s.is_empty() {
-                    emit!(
-                        out,
-                        "{}",
-                        talus_state::format_serr_line(
-                            talus_state::SessionError::Invalid,
-                            false,
-                            "missing path"
-                        )
-                    );
-                } else {
-                    let t0 = Instant::now();
-                    match self
-                        .eng
-                        .restore_session_from_file(self.solo_session, Path::new(path_s))
-                    {
-                        Ok((n_tok, bytes)) => {
-                            let ms = t0.elapsed().as_secs_f64() * 1000.0;
-                            emit_mem_report(self.eng, self.n_slots, self.solo_session, out);
-                            let _ = self.eng.take_mem_dirty();
-                            self.pool_timer.mark_emitted(self.eng.total_pos());
-                            emit!(
-                                out,
-                                "{}",
-                                talus_state::format_restored_line(n_tok, bytes as u64, ms)
-                            );
-                        }
-                        Err(e) => emit!(
-                            out,
-                            "{}",
-                            talus_state::format_serr_line(
-                                talus_state::SessionError::Invalid,
-                                false,
-                                &e.to_string()
-                            )
-                        ),
-                    }
-                }
-            }
-            SlotCommand::Evict => {
-                // EVICT is a cache-maintenance command, never a cancellation command. Evict every
-                // idle, unpinned session and unpinned parked conversation even when other self.slots
-                // are active. Active and pinned caches are left untouched.
-                let busy = self.slots.iter().any(Option::is_some)
-                    || self.prefills.iter().any(Option::is_some)
-                    || self.pending_vision.iter().any(Option::is_some);
-                let protected = pressure_protected_sessions(
-                    &self.slots,
-                    &self.prefills,
-                    &self.pending_vision,
-                    &[],
-                );
-                let freed = self.eng.evict_idle_caches(&protected);
-                for &s in &freed {
-                    self.pool_ctl.mark_freed(s);
-                    let _ = write_bevict_line(out, s);
-                }
-                if !busy {
-                    if let Some(vw) = self.vision_worker.as_ref() {
-                        // This submits a FIFO job to the VisionWorker thread; the tower and its
-                        // weights stay loaded while only the picture-row cache is cleared.
-                        let vrow = vw.clear_sync();
-                        emit!(out, "{vrow}");
-                    }
-                    self.eng.evict_vision_rows();
-                }
-                emit_mem_report(self.eng, self.n_slots, self.solo_session, out);
-                let _ = self.eng.take_mem_dirty();
-                self.pool_timer.mark_emitted(self.eng.total_pos());
-                eprintln!("talus-nemochonk: on-demand cache eviction complete");
-                let _ = write_evict_reply(out, false);
-            }
-            SlotCommand::Shrink {
-                target_bytes,
-                classes,
-            } => {
-                use talus_mem::pressure::{resolve_shrink_classes, trim_host_heap, ShedClass};
-                use talus_mem::HostMemProbe;
-
-                let want_classes = resolve_shrink_classes(classes);
-                let mut freed = 0u64;
-                let mut changed = false;
-                let remaining = |freed: u64| -> u64 {
-                    if target_bytes == 0 {
-                        0
-                    } else {
-                        target_bytes.saturating_sub(freed)
-                    }
-                };
-
-                for cls in want_classes {
-                    if target_bytes > 0 && freed >= target_bytes {
-                        break;
-                    }
-                    let rem = remaining(freed);
-                    match cls {
-                        ShedClass::TransientArenas => {
-                            freed = freed.saturating_add(trim_host_heap());
-                        }
-                        ShedClass::VisionCache => {
-                            let vis_busy = self.pending_vision.iter().any(Option::is_some);
-                            if !vis_busy {
-                                if let Some(vw) = self.vision_worker.as_ref() {
-                                    let vrow = vw.clear_sync();
-                                    emit!(out, "{vrow}");
-                                }
-                                self.eng.evict_vision_rows();
-                                changed = true;
-                            }
-                        }
-                        ShedClass::PromptCacheRam => {
-                            let rel = self.eng.shrink_conv_cache(rem as usize) as u64;
-                            if rel > 0 {
-                                freed = freed.saturating_add(rel);
-                                changed = true;
-                            }
-                        }
-                        ShedClass::KvPoolIdle => {
-                            let protected = pressure_protected_sessions(
-                                &self.slots,
-                                &self.prefills,
-                                &self.pending_vision,
-                                &[],
-                            );
-                            let (evicted, kv_freed) =
-                                self.eng.shrink_idle_sessions(&protected, rem);
-                            for &s in &evicted {
-                                self.pool_ctl.mark_freed(s);
-                                let _ = write_bevict_line(out, s);
-                            }
-                            if kv_freed > 0 || !evicted.is_empty() {
-                                freed = freed.saturating_add(kv_freed);
-                                changed = true;
-                            }
-                        }
-                        ShedClass::DecodeGraphs
-                        | ShedClass::ExpertCache
-                        | ShedClass::PromptSnapshots => {}
-                    }
-                }
-                if changed {
-                    emit_mem_report(self.eng, self.n_slots, self.solo_session, out);
-                    let _ = self.eng.take_mem_dirty();
-                    self.pool_timer.mark_emitted(self.eng.total_pos());
-                }
-                let avail = talus_mem::probe::LinuxProcMemProbe::new()
-                    .mem_available_bytes()
-                    .unwrap_or(0) as u64;
-                talus_sched::telemetry::write_shrunk_line(out, freed, avail)?;
-            }
-            SlotCommand::Clear | SlotCommand::Reset => {
-                let cleared_toks = self.eng.total_pos();
-                for s in 0..self.n_slots {
-                    if let Some(rt) = self.slots[s].take() {
-                        let ms = rt.t_dec.elapsed().as_secs_f64() * 1000.0;
-                        let _ =
-                            write_bdone_line(out, s, rt.emitted, FinishReason::Cancel, ms, None);
-                    }
-                    if let Some(pf) = self.prefills[s].take() {
-                        let ms = pf.t_pp.elapsed().as_secs_f64() * 1000.0;
-                        let plen = pf.prompt_ids.len();
-                        let _ = write_bpdone_line(
-                            out,
-                            s,
-                            &BatchPrefillDoneStats {
-                                prompt_tokens: plen,
-                                prefill_ms: ms,
-                                decode_ms: 0.0,
-                                finish: FinishReason::Cancel,
-                                reuse: pf.reuse,
-                                fresh: plen.saturating_sub(pf.reuse),
-                            },
-                        );
-                        let _ = write_bpadmit_line(out, s, false);
-                    }
-                    let _ = self.eng.reset_session(s);
-                    if self.n_slots > 1 {
-                        let _ = write_bevict_line(out, s);
-                    }
-                }
-                let _ = self.eng.reset_session(self.solo_session);
-                self.eng.unpin_all();
-                let _ = self.eng.clear_conv_cache();
-                emit_mem_report(self.eng, self.n_slots, self.solo_session, out);
-                let _ = self.eng.take_mem_dirty();
-                self.pool_timer.mark_emitted(self.eng.total_pos());
-                emit!(out, "CLEARED {cleared_toks}");
-            }
-            SlotCommand::BPrefill(rest_s) => {
-                let mut parts = rest_s.split_whitespace();
-                let Some(slot_str) = parts.next() else {
-                    let _ = write_slot_err_line(out, 0, false, "BPREFILL: missing slot");
-                    return Ok(true);
-                };
-                let Ok(slot) = slot_str.parse::<usize>() else {
-                    let _ = write_slot_err_line(
-                        out,
-                        0,
-                        false,
-                        &format!("BPREFILL: invalid slot {slot_str}"),
-                    );
-                    return Ok(true);
-                };
-                if slot >= self.n_slots {
-                    let _ = write_bp_err_line(out, slot, &format!("slot {slot} out of range"));
-                    return Ok(true);
-                }
-                if self.slots[slot].is_some()
-                    || self.prefills[slot].is_some()
-                    || self.pending_vision[slot].is_some()
-                {
-                    let _ = write_bp_err_line(out, slot, &format!("slot {slot} is busy"));
-                    return Ok(true);
-                }
-                let rest: Vec<&str> = parts.collect();
-                let (synthetic_gen, img_keys, img_bytes, pf_decode_share) =
-                    strip_vision_tokens(&rest);
-                if let Some(ds) = pf_decode_share {
-                    self.interleaver.set_decode_share(ds);
-                }
-                let is_img = img_keys.is_some() || img_bytes.is_some() || frame.is_some();
-                let Ok(gen_cmd) = parse_gen_line(&synthetic_gen) else {
-                    let _ = write_bp_err_line(out, slot, "malformed command");
-                    return Ok(true);
-                };
-                let slot_cap = self.eng.session_cap_limit(slot);
-                let plen = gen_cmd.prompt_ids.len();
-                if plen == 0 || plen >= slot_cap {
-                    let _ = write_bpresume_line(out, slot, 0);
-                    let _ = write_bpdone_line(
-                        out,
-                        slot,
-                        &BatchPrefillDoneStats {
-                            prompt_tokens: plen,
-                            prefill_ms: 0.0,
-                            decode_ms: 0.0,
-                            finish: FinishReason::Length,
-                            reuse: 0,
-                            fresh: plen,
-                        },
-                    );
-                    let _ = write_bpadmit_line(out, slot, false);
-                    return Ok(true);
-                }
-
-                let logit_bias: Option<Vec<f32>> = match gen_cmd.logit_bias.as_deref() {
-                    Some(spec) if !spec.is_empty() => match parse_logit_bias(spec, v_len) {
-                        Ok(v) if !v.is_empty() => Some(v),
-                        Ok(_) => None,
-                        Err(e) => {
-                            let _ = write_bp_err_line(out, slot, &format!("logit_bias: {e}"));
-                            return Ok(true);
-                        }
-                    },
-                    _ => None,
-                };
-                let matcher: Option<Matcher> = match GrammarCtx::compile_lazy(
-                    &mut self.grammar_ctx,
-                    self.model_path,
-                    v_len,
-                    self.eos_ids,
-                    gen_cmd.json_schema.as_deref(),
-                ) {
-                    Ok(m) => m,
-                    Err(e) => {
-                        let _ = write_bp_err_line(out, slot, &e);
-                        return Ok(true);
-                    }
-                };
-
-                let img_key_list = parse_img_key_list(img_keys.as_deref());
-                let samp = samp_from_cmd(&gen_cmd);
-                let rng = Mt19937_64::new(gen_cmd.seed);
-                let needs_logits = gen_cmd.needs_logits();
-                let max_new = gen_cmd.max_new.max(0) as usize;
-                if is_img {
-                    let Some(ref vw) = self.vision_worker else {
-                        let _ = write_bp_err_line(out, slot, "vision: vision tower not loaded");
-                        return Ok(true);
-                    };
-                    self.input.clear_slot_cancel(slot);
-                    let prompt_ids_bg = gen_cmd.prompt_ids.clone();
-                    self.pending_vision[slot] = Some(PendingVisionPrefill {
-                        prompt_ids: gen_cmd.prompt_ids,
-                        img_key_list,
-                        samp,
-                        needs_logits,
-                        logit_bias,
-                        matcher,
-                        rng,
-                        ignore_eos: gen_cmd.ignore_eos,
-                        use_cache: gen_cmd.use_cache,
-                        max_new,
-                        t_req: Instant::now(),
-                        cancelled: false,
-                    });
-                    vw.submit_async(slot, img_keys, img_bytes, frame, prompt_ids_bg);
-                    return Ok(true);
-                }
-
-                self.input.clear_slot_cancel(slot);
-                self.pool_ctl.touch(slot);
-                let protected = pressure_protected_sessions(
-                    &self.slots,
-                    &self.prefills,
-                    &self.pending_vision,
-                    &[slot],
-                );
-                self.eng.set_pressure_eviction_protected(&protected);
-                let reuse = match self.eng.prepare_prefix_with_imgs(
-                    slot,
-                    &gen_cmd.prompt_ids,
-                    &img_key_list,
-                    gen_cmd.use_cache,
-                ) {
+            SlotCommand::Gen { is_img, .. } => {
+                // Solo GEN/GENI uses the unified parser and preserves Nemochonk's solo
+                // DFlash/MTP/logprobs path verbatim.
+                self.input.cancel_token().reset();
+                let req = match parse_slot_request(cmd) {
                     Ok(r) => r,
                     Err(e) => {
-                        emit!(out, "{}", bp_error_message(slot, &e, ""));
-                        return Ok(true);
+                        e.emit(out)?;
+                        return Ok(Some(true));
                     }
                 };
-                let _ = write_bpresume_line(out, slot, reuse);
-                if reuse > 0 {
-                    let _ = write_bpp_line(out, slot, reuse, plen, 0.0, reuse);
-                }
-                self.prefills[slot] = Some(PendingPrefill {
-                    prompt_ids: gen_cmd.prompt_ids,
-                    img_key_list,
-                    reuse,
-                    tail_off: 0,
-                    samp,
-                    needs_logits,
-                    logit_bias,
-                    matcher,
-                    rng,
-                    ignore_eos: gen_cmd.ignore_eos,
-                    use_cache: gen_cmd.use_cache,
-                    max_new,
-                    t_pp: Instant::now(),
-                    pf_ms: 0.0,
-                    vision_rows: None,
-                    vision_row_off: 0,
-                    cancelled: false,
-                });
-            }
-            SlotCommand::Gen {
-                is_img,
-                rest: rest_s,
-            } => {
-                self.input.cancel_token().reset();
-                let cmd_word = if is_img { "GENI" } else { "GEN" };
-                let rest: Vec<&str> = rest_s.split_whitespace().collect();
-                let (gen_str, img_keys, img_bytes, _) = if is_img {
-                    strip_vision_tokens(&rest)
-                } else {
-                    (format!("GEN {rest_s}"), None, None, None)
-                };
-                let Ok(gen_cmd) = parse_gen_line(&gen_str) else {
-                    emit!(out, "ERR bad {cmd_word} line");
-                    return Ok(true);
-                };
-                let img_key_list = parse_img_key_list(img_keys.as_deref());
-                let vision_rows = if is_img {
+                let img_key_list = req.img_key_list();
+                let vision_rows = if *is_img || req.is_vision() {
                     let Some(ref vw) = self.vision_worker else {
                         emit!(out, "ERR vision: vision tower not loaded");
-                        return Ok(true);
+                        return Ok(Some(true));
                     };
-                    match vw.encode_sync(img_keys, img_bytes, frame, gen_cmd.prompt_ids.clone()) {
+                    match vw.encode_sync(
+                        req.img_keys.clone(),
+                        req.img_bytes.clone(),
+                        frame.map(|b| b.to_vec()),
+                        req.gen.prompt_ids.clone(),
+                    ) {
                         Ok((rows, prep, tower, vrow_line)) => {
                             emit!(out, "{vrow_line}");
-                            emit!(out, "VMS -1 {:.1} {:.1}", prep + tower, prep);
+                            let _ = write_vms_line(out, -1, prep + tower, prep);
                             Some(rows)
                         }
                         Err(e) => {
                             emit!(out, "ERR vision: {e}");
-                            return Ok(true);
+                            return Ok(Some(true));
                         }
                     }
                 } else {
                     None
                 };
                 self.pool_ctl.touch(self.solo_session);
-                let protected = pressure_protected_sessions(
-                    &self.slots,
-                    &self.prefills,
-                    &self.pending_vision,
-                    &[self.solo_session],
-                );
-                self.eng.set_pressure_eviction_protected(&protected);
+                self.eng
+                    .set_pressure_eviction_protected(&[self.solo_session]);
                 let _ = run_solo_gen(
                     self.eng,
                     self.model_path,
@@ -3049,7 +2442,7 @@ impl talus_sched::BatchedEngineBackend for NemochonkServeBackend<'_> {
                     self.n_slots,
                     self.solo_session,
                     self.mtp_depth,
-                    &gen_cmd,
+                    &req.gen,
                     &img_key_list,
                     vision_rows.as_deref(),
                     self.input.cancel_token(),
@@ -3057,917 +2450,744 @@ impl talus_sched::BatchedEngineBackend for NemochonkServeBackend<'_> {
                 );
                 self.eng.clear_vision_rows();
                 self.pool_ctl.touch(self.solo_session);
-                self.pool_timer.mark_emitted(self.eng.total_pos());
+                Ok(Some(true))
             }
-            SlotCommand::BGen {
-                is_img,
-                rest: rest_s,
-            } => {
-                let mut parts = rest_s.split_whitespace();
-                let Some(slot_str) = parts.next() else {
-                    emit!(out, "ERR BGEN: missing slot");
-                    return Ok(true);
-                };
-                let Ok(slot) = slot_str.parse::<usize>() else {
-                    emit!(out, "ERR BGEN: invalid slot {slot_str}");
-                    return Ok(true);
-                };
-                if slot >= self.n_slots {
-                    emit!(out, "ERR BGEN: slot {slot} out of range");
-                    return Ok(true);
-                }
-                if self.slots[slot].is_some()
-                    || self.prefills[slot].is_some()
-                    || self.pending_vision[slot].is_some()
-                {
-                    emit!(out, "ERR BGEN: slot {slot} busy");
-                    return Ok(true);
-                }
-                let rest: Vec<&str> = parts.collect();
-                let (synthetic_gen, img_keys, img_bytes, _) = if is_img {
-                    strip_vision_tokens(&rest)
-                } else {
-                    (format!("GEN {}", rest.join(" ")), None, None, None)
-                };
-                let Ok(gen_cmd) = parse_gen_line(&synthetic_gen) else {
-                    emit!(out, "ERR BGEN: malformed command");
-                    return Ok(true);
-                };
-                let slot_cap = self.eng.session_cap_limit(slot);
-                let plen = gen_cmd.prompt_ids.len();
-                if plen == 0 || plen >= slot_cap {
-                    emit!(out, "DONE 0 {plen} 0.0 0.0 length 0 0 0");
-                    let _ = write_badm_line(out, slot, false);
-                    return Ok(true);
-                }
+            _ => Ok(None),
+        }
+    }
 
-                let logit_bias: Option<Vec<f32>> = match gen_cmd.logit_bias.as_deref() {
-                    Some(spec) if !spec.is_empty() => match parse_logit_bias(spec, v_len) {
-                        Ok(v) if !v.is_empty() => Some(v),
-                        Ok(_) => None,
-                        Err(e) => {
-                            emit!(out, "ERR BGEN: logit_bias: {e}");
-                            return Ok(true);
-                        }
-                    },
-                    _ => None,
-                };
-                let mut matcher: Option<Matcher> = match GrammarCtx::compile_lazy(
-                    &mut self.grammar_ctx,
-                    self.model_path,
-                    v_len,
-                    self.eos_ids,
-                    gen_cmd.json_schema.as_deref(),
-                ) {
-                    Ok(m) => m,
-                    Err(e) => {
-                        emit!(out, "ERR BGEN: {e}");
-                        return Ok(true);
-                    }
-                };
-
-                let img_key_list = parse_img_key_list(img_keys.as_deref());
-                let vision_rows = if is_img {
-                    let Some(ref vw) = self.vision_worker else {
-                        emit!(out, "ERR vision: vision tower not loaded");
-                        return Ok(true);
-                    };
-                    match vw.encode_sync(img_keys, img_bytes, frame, gen_cmd.prompt_ids.clone()) {
-                        Ok((rows, prep, tower, vrow_line)) => {
-                            emit!(out, "{vrow_line}");
-                            emit!(out, "VMS -1 {:.1} {:.1}", prep + tower, prep);
-                            Some(rows)
-                        }
-                        Err(e) => {
-                            emit!(out, "ERR vision: {e}");
-                            return Ok(true);
-                        }
-                    }
-                } else {
-                    None
-                };
-
-                self.input.cancel_token().reset();
-                self.pool_ctl.touch(slot);
-                self.eng.activate(slot);
-                let protected = pressure_protected_sessions(
-                    &self.slots,
-                    &self.prefills,
-                    &self.pending_vision,
-                    &[slot],
-                );
-                self.eng.set_pressure_eviction_protected(&protected);
-                let reuse = match self.eng.prepare_prefix_with_imgs(
-                    slot,
-                    &gen_cmd.prompt_ids,
-                    &img_key_list,
-                    gen_cmd.use_cache,
-                ) {
-                    Ok(r) => r,
-                    Err(e) => {
-                        self.eng.clear_vision_rows();
-                        emit!(out, "{}", bgen_error_message(&e, ""));
-                        return Ok(true);
-                    }
-                };
-                if let Some(ref rows) = vision_rows {
-                    let skip_rows = gen_cmd.prompt_ids[..reuse]
-                        .iter()
-                        .filter(|&&id| id == IMG_TOK)
-                        .count();
-                    let off = skip_rows * self.eng.hp().n_embd;
-                    if off < rows.len() {
-                        if let Err(e) = self.eng.set_vision_rows(&rows[off..]) {
-                            emit!(out, "ERR vision: {e}");
-                            return Ok(true);
-                        }
-                    } else {
-                        self.eng.clear_vision_rows();
-                    }
+    fn admit_request(
+        &mut self,
+        id: SlotId,
+        req: SlotRequest,
+        frame: Option<Vec<u8>>,
+        busy_slots: &[bool],
+    ) -> std::result::Result<AdmitOutcome<Self::SlotState>, SlotRequestError> {
+        let slot = id.batch_index().unwrap_or(0);
+        let is_bp = req.is_bprefill();
+        let v_len = self.eng.hp().n_vocab;
+        let slot_cap = self.eng.session_cap_limit(slot);
+        let plen = req.gen.prompt_ids.len();
+        if plen == 0 || plen >= slot_cap {
+            return Ok(AdmitOutcome::RejectWithDone {
+                reuse: 0,
+                finish: FinishReason::Length,
+            });
+        }
+        let logit_bias: Option<Vec<f32>> = match req.gen.logit_bias.as_deref() {
+            Some(spec) if !spec.is_empty() => match parse_logit_bias(spec, v_len) {
+                Ok(v) if !v.is_empty() => Some(v),
+                Ok(_) => None,
+                Err(e) => {
+                    return Err(SlotRequestError::new(
+                        Some(slot),
+                        is_bp,
+                        format!("logit_bias: {e}"),
+                    ));
                 }
-                let tail = &gen_cmd.prompt_ids[reuse..];
-                let samp = samp_from_cmd(&gen_cmd);
-                let needs_logits = gen_cmd.needs_logits();
-                let greedy = !needs_logits || samp.is_greedy();
-                let can_cache_greedy = greedy
-                    && !samp.has_penalties(&gen_cmd.prompt_ids)
-                    && logit_bias.is_none()
-                    && matcher.is_none();
-                let exact_cached_tok = if tail.is_empty() && can_cache_greedy {
-                    self.eng.take_exact_greedy_tok(slot)
-                } else {
-                    let _ = self.eng.take_exact_greedy_tok(slot);
-                    None
-                };
+            },
+            _ => None,
+        };
+        let matcher: Option<Matcher> = GrammarCtx::compile_lazy(
+            &mut self.grammar_ctx,
+            self.model_path,
+            v_len,
+            self.eos_ids,
+            req.gen.json_schema.as_deref(),
+        )
+        .map_err(|e| SlotRequestError::new(Some(slot), is_bp, e))?;
 
-                let t_pp = Instant::now();
-                let prefill_ok = if exact_cached_tok.is_some() {
-                    Ok(true)
-                } else if tail.is_empty() {
-                    self.eng.logits_from_pending_h(slot).map(|()| true)
-                } else {
-                    self.eng.prefill_with_engine(tail, |e, done, _total| {
-                        let ms = t_pp.elapsed().as_secs_f64() * 1000.0;
-                        let _ =
-                            write_pp_line(out, done as i64, gen_cmd.prompt_ids.len() as i64, ms);
-                        if e.take_mem_dirty() || self.pool_timer.should_emit_interval(false) {
-                            emit_mem_report(e, self.n_slots, self.solo_session, out);
-                            self.pool_timer.mark_emitted(e.total_pos());
-                        }
-                        !self.input.cancel_token().is_cancelled()
-                    })
-                };
-                self.eng.clear_vision_rows();
-                let prompt_ms = t_pp.elapsed().as_secs_f64() * 1000.0;
+        let img_key_list = req.img_key_list();
+        let samp = samp_from_cmd(&req.gen);
+        let rng = Mt19937_64::new(req.gen.seed);
+        let needs_logits = req.gen.needs_logits();
 
-                match prefill_ok {
-                    Err(e) => {
-                        emit_mem_report(self.eng, self.n_slots, self.solo_session, out);
-                        let _ = self.eng.take_mem_dirty();
-                        self.pool_timer.mark_emitted(self.eng.total_pos());
-                        emit!(out, "{}", bgen_error_message(&e, "prefill failed: "));
-                        return Ok(true);
-                    }
-                    Ok(false) => {
-                        emit_mem_report(self.eng, self.n_slots, self.solo_session, out);
-                        let _ = self.eng.take_mem_dirty();
-                        self.pool_timer.mark_emitted(self.eng.total_pos());
-                        emit!(out, "DONE 0 {plen} {prompt_ms:.1} 0.0 cancel 0 0 {reuse}");
-                        let _ = write_badm_line(out, slot, false);
-                        return Ok(true);
-                    }
-                    Ok(true) => {}
-                }
-
-                let mut rng = Mt19937_64::new(gen_cmd.seed);
-                let mut hist = gen_cmd.prompt_ids.clone();
-                let first_res = if let Some(tok) = exact_cached_tok {
-                    Ok(Some(tok))
-                } else if logit_bias.is_none() && matcher.is_none() {
-                    self.eng.sample_row_gpu(0, &samp, &hist, &mut rng).map(Some)
-                } else {
-                    self.eng.host_logits().map(|l| {
-                        pick_token_from_logits(
-                            l,
-                            &samp,
-                            greedy,
-                            &hist,
-                            &mut rng,
-                            logit_bias.as_deref(),
-                            matcher.as_ref(),
-                            &mut self.scratch,
-                        )
-                    })
-                };
-                let first_tok = match first_res {
-                    Ok(Some(t)) => t,
-                    Ok(None) => {
-                        if gen_cmd.use_cache && !tail.is_empty() {
-                            let _ = self.eng.save_gdp_snapshot_with_pred(slot, None);
-                        }
-                        emit_mem_report(self.eng, self.n_slots, self.solo_session, out);
-                        let _ = self.eng.take_mem_dirty();
-                        self.pool_timer.mark_emitted(self.eng.total_pos());
-                        emit!(out, "DONE 0 {plen} {prompt_ms:.1} 0.0 stop 0 0 {reuse}");
-                        let _ = write_badm_line(out, slot, false);
-                        return Ok(true);
-                    }
-                    Err(e) => {
-                        emit!(out, "{}", bgen_error_message(&e, "sample failed: "));
-                        return Ok(true);
-                    }
-                };
-
-                let greedy_pred = can_cache_greedy.then_some(first_tok);
-                let max_new = gen_cmd.max_new.max(0) as usize;
-                if max_new == 0 {
-                    emit!(out, "DONE 0 {plen} {prompt_ms:.1} 0.0 length 0 0 {reuse}");
-                    let _ = write_badm_line(out, slot, false);
-                    if gen_cmd.use_cache && (!tail.is_empty() || greedy_pred.is_some()) {
-                        let _ = self.eng.save_gdp_snapshot_with_pred(slot, greedy_pred);
-                    }
-                    emit_mem_report(self.eng, self.n_slots, self.solo_session, out);
-                    let _ = self.eng.take_mem_dirty();
-                    self.pool_timer.mark_emitted(self.eng.total_pos());
-                    return Ok(true);
-                }
-
-                let hit_eos = !gen_cmd.ignore_eos && self.eos_ids.contains(&first_tok);
-                let will_decode =
-                    max_new > 1 && !hit_eos && self.eng.session_pos(slot) + 1 < slot_cap;
-                if will_decode {
-                    // Reserve before the first token or BADM admission is emitted.  A pool-full
-                    // refusal therefore leaves no partially admitted BGEN request behind.
-                    let pre_need =
-                        (self.eng.session_pos(slot) + max_new.min(4096) + 16).min(slot_cap);
-                    if let Err(e) = self.eng.ensure_kv_capacity(slot, pre_need) {
-                        emit!(out, "{}", bgen_error_message(&e, ""));
-                        return Ok(true);
-                    }
-                }
-
-                emit!(out, "T {first_tok}");
-                hist.push(first_tok);
-                if let Some(ref mut m) = matcher {
-                    m.advance(first_tok as u32);
-                }
-                if !will_decode {
-                    let fin = if hit_eos { "stop" } else { "length" };
-                    emit!(out, "DONE 1 {plen} {prompt_ms:.1} 0.0 {fin} 0 0 {reuse}");
-                    let _ = write_badm_line(out, slot, false);
-                    if gen_cmd.use_cache && (!tail.is_empty() || greedy_pred.is_some()) {
-                        let _ = self.eng.save_gdp_snapshot_with_pred(slot, greedy_pred);
-                    }
-                    emit_mem_report(self.eng, self.n_slots, self.solo_session, out);
-                    let _ = self.eng.take_mem_dirty();
-                    self.pool_timer.mark_emitted(self.eng.total_pos());
-                    return Ok(true);
-                }
-
-                emit!(out, "DONE 1 {plen} {prompt_ms:.1} 0.0 length 0 0 {reuse}");
-                let _ = write_badm_line(out, slot, true);
-                if gen_cmd.use_cache && (!tail.is_empty() || greedy_pred.is_some()) {
-                    let _ = self.eng.save_gdp_snapshot_with_pred(slot, greedy_pred);
-                }
-                emit_mem_report(self.eng, self.n_slots, self.solo_session, out);
-                let _ = self.eng.take_mem_dirty();
-                self.pool_timer.mark_emitted(self.eng.total_pos());
-                let mut suffix = SuffixDrafter::new(3, 64, 65536);
-                suffix.append_slice(&hist);
-                let copy = copy_enabled().then(|| {
-                    let mut c = CopyProposer::new(copy_cfg_from_env());
-                    c.extend(&hist[..hist.len() - 1]);
-                    c.begin_request();
-                    c.push(first_tok);
-                    c
-                });
-                self.slots[slot] = Some(BatchSlot {
-                    hist,
-                    suffix,
-                    copy,
-                    policy: NemochonkSpecPolicy::nemochonk_default(),
-                    last_tok: first_tok,
+        if req.is_vision() {
+            let Some(ref vw) = self.vision_worker else {
+                return Err(SlotRequestError::new(
+                    Some(slot),
+                    is_bp,
+                    "vision: vision tower not loaded",
+                ));
+            };
+            let prompt_ids_bg = req.gen.prompt_ids.clone();
+            self.vision_meta[slot] = Some(PendingVisionMeta {
+                prompt_ids: req.gen.prompt_ids,
+                img_key_list: img_key_list.clone(),
+                samp: samp.clone(),
+                needs_logits,
+                logit_bias: logit_bias.clone(),
+                matcher,
+                rng: rng.clone(),
+                ignore_eos: req.gen.ignore_eos,
+                use_cache: req.gen.use_cache,
+            });
+            vw.submit_async(slot, req.img_keys, req.img_bytes, frame, prompt_ids_bg);
+            return Ok(AdmitOutcome::PendingVision {
+                state: NemoSlotState {
+                    hist: Vec::new(),
+                    img_key_list,
                     samp,
                     needs_logits,
                     logit_bias,
-                    matcher,
+                    matcher: None,
                     rng,
-                    ignore_eos: gen_cmd.ignore_eos,
-                    use_cache: gen_cmd.use_cache,
-                    max_new,
-                    emitted: 1,
-                    accepted: 0,
-                    offered: 0,
-                    cancelled: false,
-                    t_dec: Instant::now(),
-                });
-            }
-            other => {
-                let name = match other {
-                    SlotCommand::Unknown(s) => s,
-                    _ => "unknown",
-                };
-                emit!(out, "ERR unknown command: {name}");
-            }
+                    ignore_eos: req.gen.ignore_eos,
+                    use_cache: req.gen.use_cache,
+                    vision_rows: None,
+                    vision_row_off: 0,
+                    greedy_pred: None,
+                    tail_len: 0,
+                    decode: None,
+                },
+            });
         }
-        Ok(true)
+
+        let protected = pressure_protected_from_mask(busy_slots, &[slot]);
+        self.eng.set_pressure_eviction_protected(&protected);
+        let reuse = self
+            .eng
+            .prepare_prefix_with_imgs(slot, &req.gen.prompt_ids, &img_key_list, req.gen.use_cache)
+            .map_err(|e| SlotRequestError::new(Some(slot), is_bp, engine_error_text(&e)))?;
+        let tail_len = plen.saturating_sub(reuse);
+
+        Ok(AdmitOutcome::Prefill {
+            reuse,
+            exact_tok: None,
+            state: NemoSlotState {
+                hist: req.gen.prompt_ids,
+                img_key_list,
+                samp,
+                needs_logits,
+                logit_bias,
+                matcher,
+                rng,
+                ignore_eos: req.gen.ignore_eos,
+                use_cache: req.gen.use_cache,
+                vision_rows: None,
+                vision_row_off: 0,
+                greedy_pred: None,
+                tail_len,
+                decode: None,
+            },
+        })
     }
 
-    fn step_quantum(&mut self, out: &mut dyn Write) -> io::Result<()> {
-        for s in 0..self.n_slots {
-            let slot_cancelled = self.input.take_slot_cancel(s);
-            if slot_cancelled {
-                if let Some(rt) = self.slots[s].as_mut() {
-                    rt.cancelled = true;
-                }
-                if let Some(pf) = self.prefills[s].as_mut() {
-                    pf.cancelled = true;
-                }
-                if let Some(pv) = self.pending_vision[s].as_mut() {
-                    pv.cancelled = true;
-                }
+    fn poll_vision(&mut self) -> Vec<VisionPollOutcome<Self::SlotState>> {
+        let mut out = Vec::new();
+        let Some(ref vw) = self.vision_worker else {
+            return out;
+        };
+        while let Some(done) = vw.try_take_done() {
+            let Some(pv) = self.vision_meta[done.slot].take() else {
+                continue;
+            };
+            if self.input.take_slot_cancel(done.slot) {
+                out.push(VisionPollOutcome::Cancelled { slot: done.slot });
+                continue;
             }
-            if self.slots[s].as_ref().is_some_and(|rt| rt.cancelled) {
-                let rt = self.slots[s].take().unwrap();
-                let _ = self.eng.save_gdp_snapshot(s);
-                let ms = rt.t_dec.elapsed().as_secs_f64() * 1000.0;
-                let draft = (rt.offered > 0).then_some(BatchDraftStats {
-                    accepted: rt.accepted,
-                    offered: rt.offered,
-                });
-                let _ = write_bdone_line(out, s, rt.emitted, FinishReason::Cancel, ms, draft);
-            }
-            if self.prefills[s].as_ref().is_some_and(|pf| pf.cancelled) {
-                let pf = self.prefills[s].take().unwrap();
-                let ms = pf.t_pp.elapsed().as_secs_f64() * 1000.0;
-                let plen = pf.prompt_ids.len();
-                let _ = write_bpdone_line(
-                    out,
-                    s,
-                    &BatchPrefillDoneStats {
-                        prompt_tokens: plen,
-                        prefill_ms: ms,
-                        decode_ms: 0.0,
-                        finish: FinishReason::Cancel,
-                        reuse: pf.reuse,
-                        fresh: plen.saturating_sub(pf.reuse),
-                    },
-                );
-                let _ = write_bpadmit_line(out, s, false);
+            match done.res {
+                Err(e) => out.push(VisionPollOutcome::Failed {
+                    slot: done.slot,
+                    error: format!("vision: {e}"),
+                }),
+                Ok((rows, prep, tower, vrow_line)) => {
+                    self.pool_ctl.touch(done.slot);
+                    let reuse = match self.eng.prepare_prefix_with_imgs(
+                        done.slot,
+                        &pv.prompt_ids,
+                        &pv.img_key_list,
+                        pv.use_cache,
+                    ) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            out.push(VisionPollOutcome::Failed {
+                                slot: done.slot,
+                                error: engine_error_text(&e),
+                            });
+                            continue;
+                        }
+                    };
+                    let vision_row_off = pv.prompt_ids[..reuse]
+                        .iter()
+                        .filter(|&&id| id == IMG_TOK)
+                        .count();
+                    let tail_len = pv.prompt_ids.len().saturating_sub(reuse);
+                    out.push(VisionPollOutcome::Ready {
+                        slot: done.slot,
+                        vrow_line: Some(vrow_line),
+                        vision_total_ms: prep + tower,
+                        vision_prep_ms: prep,
+                        reuse,
+                        exact_tok: None,
+                        state: NemoSlotState {
+                            hist: pv.prompt_ids,
+                            img_key_list: pv.img_key_list,
+                            samp: pv.samp,
+                            needs_logits: pv.needs_logits,
+                            logit_bias: pv.logit_bias,
+                            matcher: pv.matcher,
+                            rng: pv.rng,
+                            ignore_eos: pv.ignore_eos,
+                            use_cache: pv.use_cache,
+                            vision_rows: Some(rows),
+                            vision_row_off,
+                            greedy_pred: None,
+                            tail_len,
+                            decode: None,
+                        },
+                    });
+                }
             }
         }
+        out
+    }
 
-        let actives: Vec<usize> = (0..self.n_slots)
-            .filter(|&s| self.slots[s].is_some())
-            .collect();
-        let pf_actives: Vec<usize> = (0..self.n_slots)
-            .filter(|&s| self.prefills[s].is_some())
-            .collect();
+    fn drain_pressure_evictions(&mut self) -> Vec<usize> {
+        let mut evicted = Vec::new();
+        for s in self.eng.take_pressure_evictions() {
+            self.pool_ctl.mark_freed(s);
+            evicted.push(s);
+        }
+        evicted
+    }
 
-        let active_used_kv: usize = (0..self.n_slots)
-            .filter(|&s| self.slots[s].is_some() || self.prefills[s].is_some())
-            .map(|s| self.eng.session_pos(s))
-            .sum();
-        let pf_cands: Vec<PrefillCand> = pf_actives
-            .iter()
-            .map(|&s| {
-                let pf = self.prefills[s].as_ref().unwrap();
-                let plen = pf.prompt_ids.len();
-                let done = pf.reuse + pf.tail_off;
-                let rem = plen.saturating_sub(done);
-                let kv_growth = plen.saturating_sub(self.eng.session_cap_rows(s));
-                PrefillCand {
-                    slot: s,
-                    rem,
-                    done,
-                    reuse: pf.reuse,
-                    tail_off: pf.tail_off,
-                    kv_growth,
-                    wait_secs: pf.t_pp.elapsed().as_secs_f64(),
-                }
-            })
-            .collect();
-        let next_pf = self
-            .pf_sched
-            .peek(&pf_cands, self.eng.opts().kv_pool_tokens, active_used_kv);
-        let has_fast_pf = next_pf.is_some_and(|(_, is_fast)| is_fast);
-
-        // Interleave larger BPREFILL chunks with active decode steps according to `decode_share`.
-        let run_prefill_now = next_pf.is_some()
-            && !self
-                .interleaver
-                .should_run_decode(!actives.is_empty(), true, has_fast_pf);
-
-        if run_prefill_now {
-            let (pick_s, is_fast_admit) = next_pf.unwrap();
-            self.pf_sched.note_dispatched(pick_s, is_fast_admit);
-            let mut pf = self.prefills[pick_s].take().unwrap();
-            if pf.cancelled || self.input.take_slot_cancel(pick_s) {
-                let ms = pf.t_pp.elapsed().as_secs_f64() * 1000.0;
-                let plen = pf.prompt_ids.len();
-                let _ = write_bpdone_line(
-                    out,
-                    pick_s,
-                    &BatchPrefillDoneStats {
-                        prompt_tokens: plen,
-                        prefill_ms: ms,
-                        decode_ms: 0.0,
-                        finish: FinishReason::Cancel,
-                        reuse: pf.reuse,
-                        fresh: plen.saturating_sub(pf.reuse),
-                    },
-                );
-                let _ = write_bpadmit_line(out, pick_s, false);
-                return Ok(());
+    fn refresh_lazy_prefix(
+        &mut self,
+        slot: &mut DriverSlot<Self::SlotState>,
+        busy_slots: &[bool],
+    ) -> Option<usize> {
+        let s = slot.id.batch_index()?;
+        if !slot.state.use_cache || slot.reuse >= slot.prompt.len() {
+            return None;
+        }
+        let protected = pressure_protected_from_mask(busy_slots, &[s]);
+        self.eng.set_pressure_eviction_protected(&protected);
+        let new_reuse = self
+            .eng
+            .prepare_prefix_with_imgs(s, &slot.prompt, &slot.state.img_key_list, true)
+            .ok()?;
+        if new_reuse > slot.reuse {
+            if slot.state.vision_rows.is_some() {
+                slot.state.vision_row_off = slot.prompt[..new_reuse]
+                    .iter()
+                    .filter(|&&id| id == IMG_TOK)
+                    .count();
             }
-            let plen = pf.prompt_ids.len();
-            // Lazy cross-slot prefix reuse: if this queued slot has not started yet
-            // (`tail_off == 0`), re-check prefix caches right before its first chunk so
-            // it immediately reuses shared system/repo prefixes populated by peers!
-            if pf.tail_off == 0 && pf.use_cache && pf.reuse < plen {
-                let protected = pressure_protected_sessions(
-                    &self.slots,
-                    &self.prefills,
-                    &self.pending_vision,
-                    &[pick_s],
-                );
-                self.eng.set_pressure_eviction_protected(&protected);
-                if let Ok(new_reuse) = self.eng.prepare_prefix_with_imgs(
-                    pick_s,
-                    &pf.prompt_ids,
-                    &pf.img_key_list,
-                    true,
-                ) {
-                    if new_reuse > pf.reuse {
-                        pf.reuse = new_reuse;
-                        if pf.vision_rows.is_some() {
-                            pf.vision_row_off = pf.prompt_ids[..new_reuse]
-                                .iter()
-                                .filter(|&&id| id == IMG_TOK)
-                                .count();
-                        }
-                        let _ = write_bpresume_line(out, pick_s, new_reuse);
-                        let _ = write_bpp_line(out, pick_s, new_reuse, plen, 0.0, new_reuse);
-                    }
-                }
-            }
-            let t_chunk = Instant::now();
-            let tail_len = plen.saturating_sub(pf.reuse);
-            let n_embd = self.eng.hp().n_embd;
-            let protected = pressure_protected_sessions(
-                &self.slots,
-                &self.prefills,
-                &self.pending_vision,
-                &[pick_s],
-            );
-            self.eng.set_pressure_eviction_protected(&protected);
+            slot.state.tail_len = slot.prompt.len().saturating_sub(new_reuse);
+            Some(new_reuse)
+        } else {
+            None
+        }
+    }
 
-            let greedy_pf = !pf.needs_logits || pf.samp.is_greedy();
-            let can_cache_greedy = greedy_pf
-                && !pf.samp.has_penalties(&pf.prompt_ids)
-                && pf.logit_bias.is_none()
-                && pf.matcher.is_none();
-            let exact_cached_tok = if tail_len == 0 && can_cache_greedy {
-                self.eng.take_exact_greedy_tok(pick_s)
+    fn prefill_chunk(
+        &mut self,
+        slot: &mut DriverSlot<Self::SlotState>,
+        siblings: &mut [Option<DriverSlot<Self::SlotState>>],
+        is_fast_admit: bool,
+        has_decoders: bool,
+        interleaver: &mut DecodeInterleaver,
+        yield_planner: &mut LayerYieldPlanner,
+        out: &mut dyn Write,
+    ) -> std::result::Result<PrefillChunkOutcome, PrefillError> {
+        let pick_s = slot.id.batch_index().unwrap_or(0);
+        let plen = slot.prompt.len();
+        let tail_len = plen.saturating_sub(slot.reuse);
+        slot.state.tail_len = tail_len;
+        let n_embd = self.eng.hp().n_embd;
+        let t_chunk = Instant::now();
+
+        let protected: Vec<usize> = std::iter::once(pick_s)
+            .chain(
+                siblings
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, o)| o.is_some().then_some(i)),
+            )
+            .collect();
+        self.eng.set_pressure_eviction_protected(&protected);
+
+        let greedy_pf = !slot.state.needs_logits || slot.state.samp.is_greedy();
+        let can_cache_greedy = greedy_pf
+            && !slot.state.samp.has_penalties(&slot.prompt)
+            && slot.state.logit_bias.is_none()
+            && slot.state.matcher.is_none();
+        let exact_cached_tok = if tail_len == 0 && can_cache_greedy {
+            self.eng.take_exact_greedy_tok(pick_s)
+        } else {
+            let _ = self.eng.take_exact_greedy_tok(pick_s);
+            None
+        };
+
+        let mut decode_in_chunk_ms = 0.0f64;
+        let (step_n, is_last, credit_ms) = if exact_cached_tok.is_some() {
+            (0usize, true, None)
+        } else if tail_len == 0 {
+            self.eng
+                .logits_from_pending_h(pick_s)
+                .map_err(|e| PrefillError::err(engine_error_text(&e)))?;
+            (0usize, true, None)
+        } else {
+            let tail_off = slot.tail_off();
+            let rem_now = tail_len.saturating_sub(tail_off);
+            let chunk = self.eng.max_chunk();
+            let mut step_n = rem_now.min(chunk);
+            let pre_think_split = if tail_len >= 2048
+                && plen >= 3
+                && slot.prompt[plen - 3] == 4
+                && slot.prompt[plen - 2] == 34
+                && slot.prompt[plen - 1] == 35
+            {
+                Some(tail_len - 2)
             } else {
-                let _ = self.eng.take_exact_greedy_tok(pick_s);
                 None
             };
-
-            let step_res: Result<bool, String> = if exact_cached_tok.is_some() {
-                Ok(true)
-            } else if tail_len == 0 {
-                self.eng
-                    .logits_from_pending_h(pick_s)
-                    .map(|()| true)
-                    .map_err(|e| e.to_string())
-            } else {
-                let rem_now = tail_len.saturating_sub(pf.tail_off);
-                let chunk = self.eng.max_chunk();
-                let mut step_n = rem_now.min(chunk);
-                // If a long prompt (>= 2048 tok) ends with `[/INST][THINK][/THINK]`
-                // ([4, 34, 35], `enable_thinking=false`), stop right at `[/INST]`
-                // (tail_len - 2) to snapshot for multi-turn warm cache hits (`c_warm`),
-                // then admit the remaining 2 tokens immediately via `fast_pf_slot`.
-                let pre_think_split = if tail_len >= 2048
-                    && plen >= 3
-                    && pf.prompt_ids[plen - 3] == 4
-                    && pf.prompt_ids[plen - 2] == 34
-                    && pf.prompt_ids[plen - 1] == 35
-                {
-                    Some(tail_len - 2)
-                } else {
-                    None
-                };
-                if let Some(split_at) = pre_think_split {
-                    if pf.tail_off < split_at && pf.tail_off + step_n > split_at {
-                        step_n = split_at - pf.tail_off;
-                    }
+            if let Some(split_at) = pre_think_split {
+                if tail_off < split_at && tail_off + step_n > split_at {
+                    step_n = split_at - tail_off;
                 }
-                let beg = pf.reuse + pf.tail_off;
-                let end = beg + step_n;
-                let is_last = pf.tail_off + step_n == tail_len;
-                let chunk_toks = &pf.prompt_ids[beg..end];
-                let n_img_in_chunk = chunk_toks.iter().filter(|&&id| id == IMG_TOK).count();
-                let vis_res = if n_img_in_chunk > 0 {
-                    if let Some(ref rows) = pf.vision_rows {
-                        let r0 = pf.vision_row_off * n_embd;
-                        let r1 = (pf.vision_row_off + n_img_in_chunk) * n_embd;
-                        if r1 <= rows.len() {
-                            self.eng
-                                .set_vision_rows(&rows[r0..r1])
-                                .map_err(|e| e.to_string())
-                        } else {
-                            Err("BPREFILL vision slice overflow".to_string())
-                        }
-                    } else {
-                        Ok(())
-                    }
-                } else {
-                    Ok(())
-                };
-                let remaining_after = tail_len.saturating_sub(pf.tail_off + step_n);
-                let mtp_win = self.eng.opts().mtp_window;
-                let skip_mtp = !is_last && mtp_win > 0 && remaining_after >= mtp_win;
-                let mut decode_in_chunk_ms = 0.0f64;
-                let has_dec_now = !actives.is_empty();
-                let share_now = self.interleaver.decode_share();
-                let r = vis_res.and_then(|()| {
-                    self.eng
-                        .prefill_one_chunk_ex_yield(
-                            pick_s,
-                            chunk_toks,
-                            is_last,
-                            skip_mtp,
-                            &mut self.yield_planner,
-                            has_dec_now && !is_fast_admit,
-                            share_now,
-                            &mut |eng, timer| {
-                                let ran0 = run_nemochonk_decode_round(
-                                    eng,
-                                    &mut self.slots,
-                                    &mut self.pool_ctl,
-                                    out,
-                                    self.eos_ids,
-                                    self.mtp_depth,
-                                    self.batch_mtp,
-                                    self.batch_mtp_max_b,
-                                    &mut self.scratch,
-                                );
-                                let (pf_ms, dec0_ms) = timer.finish_first_decode_step();
-                                if !ran0 {
-                                    return Ok((pf_ms, false));
-                                }
-                                decode_in_chunk_ms += dec0_ms;
-                                let still_dec = self.slots.iter().any(|s| s.is_some());
-                                self.interleaver.on_prefill_work(pf_ms, false, still_dec);
-                                self.interleaver.on_decode_work(dec0_ms);
-                                while self.slots.iter().any(|s| s.is_some())
-                                    && self.interleaver.credit_ms() > 0.0
-                                {
-                                    let td = Instant::now();
-                                    let ran = run_nemochonk_decode_round(
-                                        eng,
-                                        &mut self.slots,
-                                        &mut self.pool_ctl,
-                                        out,
-                                        self.eos_ids,
-                                        self.mtp_depth,
-                                        self.batch_mtp,
-                                        self.batch_mtp_max_b,
-                                        &mut self.scratch,
-                                    );
-                                    let dms = td.elapsed().as_secs_f64() * 1000.0;
-                                    decode_in_chunk_ms += dms;
-                                    if !ran {
-                                        break;
-                                    }
-                                    self.interleaver.on_decode_work(dms);
-                                }
-                                let keep = self.slots.iter().any(|s| s.is_some())
-                                    && self.interleaver.decode_share() > 0.0;
-                                Ok((pf_ms, keep))
-                            },
-                        )
-                        .map_err(|e| engine_error_text(&e))
-                });
-                self.eng.clear_vision_rows();
-                if let Ok(outcome) = &r {
-                    pf.vision_row_off += n_img_in_chunk;
-                    pf.tail_off += step_n;
-                    if pre_think_split == Some(pf.tail_off) {
-                        let _ = self.eng.save_gdp_snapshot(pick_s);
-                    }
-                    let step_ms =
-                        (t_chunk.elapsed().as_secs_f64() * 1000.0 - decode_in_chunk_ms).max(0.0);
-                    pf.pf_ms += step_ms;
-                    let _ = write_bpp_line(
-                        out,
-                        pick_s,
-                        pf.reuse + pf.tail_off,
-                        plen,
-                        pf.pf_ms,
-                        pf.reuse,
-                    );
-                    emit_mem_report(self.eng, self.n_slots, self.solo_session, out);
-                    let _ = self.eng.take_mem_dirty();
-                    self.pool_timer.mark_emitted(self.eng.total_pos());
-                    let still_dec = self.slots.iter().any(|s| s.is_some());
-                    let credit_pf_ms = outcome.unyielded_tail_ms.unwrap_or(step_ms);
-                    self.interleaver
-                        .on_prefill_work(credit_pf_ms, is_fast_admit, still_dec);
-                }
-                r.map(|_| is_last)
-            };
-
-            self.pool_ctl.touch(pick_s);
-
-            if pf.cancelled || self.input.take_slot_cancel(pick_s) {
-                let ms = pf.t_pp.elapsed().as_secs_f64() * 1000.0;
-                let plen = pf.prompt_ids.len();
-                let _ = write_bpdone_line(
-                    out,
-                    pick_s,
-                    &BatchPrefillDoneStats {
-                        prompt_tokens: plen,
-                        prefill_ms: ms,
-                        decode_ms: 0.0,
-                        finish: FinishReason::Cancel,
-                        reuse: pf.reuse,
-                        fresh: plen.saturating_sub(pf.reuse),
-                    },
-                );
-                let _ = write_bpadmit_line(out, pick_s, false);
-                return Ok(());
             }
-
-            match step_res {
-                Err(e) => {
-                    if e.contains("nonfinite") {
-                        let prompt_ms = if pf.pf_ms > 0.0 {
-                            pf.pf_ms
-                        } else {
-                            pf.t_pp.elapsed().as_secs_f64() * 1000.0
-                        };
-                        eprintln!("talus-nemochonk: slot {pick_s} {e}; flushing poisoned state");
-                        let _ = self.eng.reset_session(pick_s);
-                        let _ = write_bpdone_line(
-                            out,
-                            pick_s,
-                            &BatchPrefillDoneStats {
-                                prompt_tokens: plen,
-                                prefill_ms: prompt_ms,
-                                decode_ms: 0.0,
-                                finish: FinishReason::NonFinite,
-                                reuse: pf.reuse,
-                                fresh: plen.saturating_sub(pf.reuse),
-                            },
-                        );
-                        let _ = write_bpadmit_line(out, pick_s, false);
-                    } else {
-                        emit!(
-                            out,
-                            "{}",
-                            bp_error_message_from_text(pick_s, e, "prefill failed: ",)
-                        );
-                    }
-                }
-                Ok(false) => {
-                    self.prefills[pick_s] = Some(pf);
-                }
-                Ok(true) => {
-                    let prompt_ms = if pf.pf_ms > 0.0 {
-                        pf.pf_ms
-                    } else {
-                        pf.t_pp.elapsed().as_secs_f64() * 1000.0
-                    };
-                    let greedy = greedy_pf;
-                    let first_res = if let Some(tok) = exact_cached_tok {
-                        Ok(Some(tok))
-                    } else if pf.logit_bias.is_none() && pf.matcher.is_none() {
+            let beg = slot.reuse + tail_off;
+            let end = beg + step_n;
+            let is_last = tail_off + step_n == tail_len;
+            let chunk_toks = &slot.prompt[beg..end];
+            let n_img_in_chunk = chunk_toks.iter().filter(|&&id| id == IMG_TOK).count();
+            if n_img_in_chunk > 0 {
+                if let Some(ref rows) = slot.state.vision_rows {
+                    let r0 = slot.state.vision_row_off * n_embd;
+                    let r1 = (slot.state.vision_row_off + n_img_in_chunk) * n_embd;
+                    if r1 <= rows.len() {
                         self.eng
-                            .sample_row_gpu(0, &pf.samp, &pf.prompt_ids, &mut pf.rng)
-                            .map(Some)
+                            .set_vision_rows(&rows[r0..r1])
+                            .map_err(|e| PrefillError::err(engine_error_text(&e)))?;
                     } else {
-                        self.eng.host_logits().and_then(|l| {
-                            if l.iter().any(|v| v.is_nan()) {
-                                Err(talus_core_api::CoreError::KernelError {
-                                    code: -99,
-                                    message: "nonfinite logits".to_string(),
-                                })
-                            } else {
-                                Ok(pick_token_from_logits(
-                                    l,
-                                    &pf.samp,
-                                    greedy,
-                                    &pf.prompt_ids,
-                                    &mut pf.rng,
-                                    pf.logit_bias.as_deref(),
-                                    pf.matcher.as_ref(),
-                                    &mut self.scratch,
-                                ))
-                            }
-                        })
-                    };
-                    match first_res {
-                        Err(e) => {
-                            let msg = engine_error_text(&e);
-                            if msg.contains("nonfinite") {
-                                eprintln!(
-                                                "talus-nemochonk: slot {pick_s} {msg} after prefill; flushing poisoned state"
-                                            );
-                                let _ = self.eng.reset_session(pick_s);
-                                let _ = write_bpdone_line(
-                                    out,
-                                    pick_s,
-                                    &BatchPrefillDoneStats {
-                                        prompt_tokens: plen,
-                                        prefill_ms: prompt_ms,
-                                        decode_ms: 0.0,
-                                        finish: FinishReason::NonFinite,
-                                        reuse: pf.reuse,
-                                        fresh: plen.saturating_sub(pf.reuse),
-                                    },
-                                );
-                                let _ = write_bpadmit_line(out, pick_s, false);
-                            } else {
-                                emit!(
-                                    out,
-                                    "{}",
-                                    bp_error_message_from_text(pick_s, msg, "sample failed: ",)
-                                );
-                            }
-                        }
-                        Ok(None) => {
-                            if tail_len > 0 {
-                                let _ = self.eng.save_gdp_snapshot_with_pred(pick_s, None);
-                            }
-                            let _ = write_bpdone_line(
-                                out,
-                                pick_s,
-                                &BatchPrefillDoneStats {
-                                    prompt_tokens: plen,
-                                    prefill_ms: prompt_ms,
-                                    decode_ms: 0.0,
-                                    finish: FinishReason::Stop,
-                                    reuse: pf.reuse,
-                                    fresh: plen.saturating_sub(pf.reuse),
-                                },
-                            );
-                            let _ = write_bpadmit_line(out, pick_s, false);
-                        }
-                        Ok(Some(first_tok)) => {
-                            let greedy_pred = can_cache_greedy.then_some(first_tok);
-                            if pf.max_new == 0 {
-                                let _ = write_bpdone_line(
-                                    out,
-                                    pick_s,
-                                    &BatchPrefillDoneStats {
-                                        prompt_tokens: plen,
-                                        prefill_ms: prompt_ms,
-                                        decode_ms: 0.0,
-                                        finish: FinishReason::Length,
-                                        reuse: pf.reuse,
-                                        fresh: plen.saturating_sub(pf.reuse),
-                                    },
-                                );
-                                let _ = write_bpadmit_line(out, pick_s, false);
-                                if tail_len > 0 || greedy_pred.is_some() {
-                                    let _ =
-                                        self.eng.save_gdp_snapshot_with_pred(pick_s, greedy_pred);
-                                }
-                            } else {
-                                let slot_cap = self.eng.session_cap_limit(pick_s);
-                                let hit_eos = !pf.ignore_eos && self.eos_ids.contains(&first_tok);
-                                let will_decode = pf.max_new > 1
-                                    && !hit_eos
-                                    && self.eng.session_pos(pick_s) + 1 < slot_cap;
-                                if will_decode {
-                                    // Reserve before BPT/BPADMIT, just as for BGEN.
-                                    // A refusal drops this pending prefill without
-                                    // disturbing any already-running decode slot.
-                                    let pre_need =
-                                        (self.eng.session_pos(pick_s) + pf.max_new.min(4096) + 16)
-                                            .min(slot_cap);
-                                    if let Err(e) = self.eng.ensure_kv_capacity(pick_s, pre_need) {
-                                        emit!(
-                                            out,
-                                            "{}",
-                                            bp_error_message(pick_s, &e, "prefill failed: ",)
-                                        );
-                                        return Ok(());
-                                    }
-                                }
-                                let mut hist = pf.prompt_ids;
-                                hist.push(first_tok);
-                                if let Some(ref mut m) = pf.matcher {
-                                    m.advance(first_tok as u32);
-                                }
-                                let _ = write_bpt_line(out, pick_s, first_tok);
-                                let fresh = plen.saturating_sub(pf.reuse);
-                                if !will_decode {
-                                    let fin = if hit_eos {
-                                        FinishReason::Stop
-                                    } else {
-                                        FinishReason::Length
-                                    };
-                                    let _ = write_bpdone_line(
-                                        out,
-                                        pick_s,
-                                        &BatchPrefillDoneStats {
-                                            prompt_tokens: plen,
-                                            prefill_ms: prompt_ms,
-                                            decode_ms: 0.0,
-                                            finish: fin,
-                                            reuse: pf.reuse,
-                                            fresh,
-                                        },
-                                    );
-                                    let _ = write_bpadmit_line(out, pick_s, false);
-                                    if tail_len > 0 || greedy_pred.is_some() {
-                                        let _ = self
-                                            .eng
-                                            .save_gdp_snapshot_with_pred(pick_s, greedy_pred);
-                                    }
-                                } else {
-                                    let _ = write_bpdone_line(
-                                        out,
-                                        pick_s,
-                                        &BatchPrefillDoneStats {
-                                            prompt_tokens: plen,
-                                            prefill_ms: prompt_ms,
-                                            decode_ms: 0.0,
-                                            finish: FinishReason::Length,
-                                            reuse: pf.reuse,
-                                            fresh,
-                                        },
-                                    );
-                                    let _ = write_bpadmit_line(out, pick_s, true);
-                                    // Save GDP snapshot AFTER emitting BPT/BPADMIT so
-                                    // client TTFT pays zero host-snapshot copy latency.
-                                    if tail_len > 0 || greedy_pred.is_some() {
-                                        let _ = self
-                                            .eng
-                                            .save_gdp_snapshot_with_pred(pick_s, greedy_pred);
-                                    }
-                                    let mut suffix = SuffixDrafter::new(3, 64, 65536);
-                                    suffix.append_slice(&hist);
-                                    let copy = copy_enabled().then(|| {
-                                        let mut c = CopyProposer::new(copy_cfg_from_env());
-                                        c.extend(&hist[..hist.len() - 1]);
-                                        c.begin_request();
-                                        c.push(first_tok);
-                                        c
-                                    });
-                                    self.slots[pick_s] = Some(BatchSlot {
-                                        hist,
-                                        suffix,
-                                        copy,
-                                        policy: NemochonkSpecPolicy::nemochonk_default(),
-                                        last_tok: first_tok,
-                                        samp: pf.samp,
-                                        needs_logits: pf.needs_logits,
-                                        logit_bias: pf.logit_bias,
-                                        matcher: pf.matcher,
-                                        rng: pf.rng,
-                                        ignore_eos: pf.ignore_eos,
-                                        use_cache: pf.use_cache,
-                                        max_new: pf.max_new,
-                                        emitted: 1,
-                                        accepted: 0,
-                                        offered: 0,
-                                        cancelled: false,
-                                        t_dec: Instant::now(),
-                                    });
-                                }
-                            }
-                        }
+                        return Err(PrefillError::err("BPREFILL vision slice overflow"));
                     }
                 }
             }
-            return Ok(());
-        }
+            let remaining_after = tail_len.saturating_sub(tail_off + step_n);
+            let mtp_win = self.eng.opts().mtp_window;
+            let skip_mtp = !is_last && mtp_win > 0 && remaining_after >= mtp_win;
+            let share_now = interleaver.decode_share();
+            let eos_ids = self.eos_ids;
+            let mtp_depth = self.mtp_depth;
+            let batch_mtp = self.batch_mtp;
+            let batch_mtp_max_b = self.batch_mtp_max_b;
+            let scratch = &mut self.scratch;
+            let pool_ctl = &mut self.pool_ctl;
+            let r = self.eng.prefill_one_chunk_ex_yield(
+                pick_s,
+                chunk_toks,
+                is_last,
+                skip_mtp,
+                yield_planner,
+                has_decoders && !is_fast_admit,
+                share_now,
+                &mut |eng, timer| {
+                    let ev0 = run_nemochonk_decode_round(
+                        eng,
+                        siblings,
+                        pool_ctl,
+                        eos_ids,
+                        mtp_depth,
+                        batch_mtp,
+                        batch_mtp_max_b,
+                        scratch,
+                    );
+                    let ran0 = !ev0.is_empty();
+                    let _ = apply_yield_decode_events(ev0, siblings, out, |done, fin| {
+                        if let Some(idx) = done.id.batch_index() {
+                            if fin == FinishReason::NonFinite {
+                                let _ = eng.reset_session(idx);
+                            } else if done.state.use_cache && fin != FinishReason::Error {
+                                let _ = eng.save_gdp_snapshot(idx);
+                            }
+                        }
+                    });
+                    let still_dec0 = siblings.iter().any(|o| {
+                        o.as_ref()
+                            .is_some_and(|s| s.phase == DriverSlotPhase::Decoding)
+                    });
+                    let (pf_ms, dec0_ms) = timer.finish_first_decode_step();
+                    Ok(drain_layer_yield_decode(
+                        interleaver,
+                        pf_ms,
+                        dec0_ms,
+                        ran0,
+                        still_dec0,
+                        &mut decode_in_chunk_ms,
+                        || {
+                            let td = Instant::now();
+                            let ev = run_nemochonk_decode_round(
+                                eng,
+                                siblings,
+                                pool_ctl,
+                                eos_ids,
+                                mtp_depth,
+                                batch_mtp,
+                                batch_mtp_max_b,
+                                scratch,
+                            );
+                            let ran = !ev.is_empty();
+                            let _ = apply_yield_decode_events(ev, siblings, out, |done, fin| {
+                                if let Some(idx) = done.id.batch_index() {
+                                    if fin == FinishReason::NonFinite {
+                                        let _ = eng.reset_session(idx);
+                                    } else if done.state.use_cache && fin != FinishReason::Error {
+                                        let _ = eng.save_gdp_snapshot(idx);
+                                    }
+                                }
+                            });
+                            let has_more = siblings.iter().any(|o| {
+                                o.as_ref()
+                                    .is_some_and(|s| s.phase == DriverSlotPhase::Decoding)
+                            });
+                            (ran, td.elapsed().as_secs_f64() * 1000.0, has_more)
+                        },
+                    ))
+                },
+            );
+            self.eng.clear_vision_rows();
+            let outcome = r.map_err(|e| {
+                let msg = engine_error_text(&e);
+                if msg.contains("nonfinite") {
+                    let _ = self.eng.reset_session(pick_s);
+                    PrefillError::nonfinite(msg)
+                } else {
+                    PrefillError::err(format!("prefill failed: {msg}"))
+                }
+            })?;
+            slot.state.vision_row_off += n_img_in_chunk;
+            if pre_think_split == Some(tail_off + step_n) {
+                let _ = self.eng.save_gdp_snapshot(pick_s);
+            }
+            (step_n, is_last, outcome.unyielded_tail_ms)
+        };
 
-        if actives.is_empty() {
-            return Ok(());
-        }
+        let compute_ms = (t_chunk.elapsed().as_secs_f64() * 1000.0 - decode_in_chunk_ms).max(0.0);
+        let first = if is_last {
+            let rt = &mut slot.state;
+            let first_res = if let Some(tok) = exact_cached_tok {
+                Ok(Some(tok))
+            } else if rt.logit_bias.is_none() && rt.matcher.is_none() {
+                self.eng
+                    .sample_row_gpu(0, &rt.samp, &slot.prompt, &mut rt.rng)
+                    .map(Some)
+                    .map_err(|e| engine_error_text(&e))
+            } else {
+                self.eng
+                    .host_logits()
+                    .map_err(|e| engine_error_text(&e))
+                    .and_then(|l| {
+                        if l.iter().any(|v| v.is_nan()) {
+                            Err("nonfinite logits".to_string())
+                        } else {
+                            Ok(pick_token_from_logits(
+                                l,
+                                &rt.samp,
+                                greedy_pf,
+                                &slot.prompt,
+                                &mut rt.rng,
+                                rt.logit_bias.as_deref(),
+                                rt.matcher.as_ref(),
+                                &mut self.scratch,
+                            ))
+                        }
+                    })
+            };
+            match first_res {
+                Err(msg) if msg.contains("nonfinite") => {
+                    let _ = self.eng.reset_session(pick_s);
+                    Some(FirstTokenOutcome {
+                        token: None,
+                        hit_eos: false,
+                        finish_override: Some(FinishReason::NonFinite),
+                    })
+                }
+                Err(msg) => return Err(PrefillError::err(format!("sample failed: {msg}"))),
+                Ok(None) => Some(FirstTokenOutcome {
+                    token: None,
+                    hit_eos: false,
+                    finish_override: None,
+                }),
+                Ok(Some(first_tok)) => {
+                    rt.greedy_pred = can_cache_greedy.then_some(first_tok);
+                    let hit_eos = !rt.ignore_eos && self.eos_ids.contains(&first_tok);
+                    if slot.max_new > 0 {
+                        let mut hist = slot.prompt.clone();
+                        hist.push(first_tok);
+                        if let Some(ref mut m) = rt.matcher {
+                            m.advance(first_tok as u32);
+                        }
+                        if !hit_eos && slot.max_new > 1 {
+                            rt.decode = Some(Self::make_decode_state(&hist, first_tok));
+                        }
+                        rt.hist = hist;
+                    }
+                    Some(FirstTokenOutcome {
+                        token: Some(first_tok),
+                        hit_eos,
+                        finish_override: None,
+                    })
+                }
+            }
+        } else {
+            None
+        };
 
-        let t_dec_step = Instant::now();
-        if run_nemochonk_decode_round(
+        Ok(PrefillChunkOutcome {
+            consumed: step_n,
+            compute_ms,
+            credit_ms,
+            done: is_last,
+            first,
+            lazy_reuse: None,
+            dirty_mem: false,
+        })
+    }
+
+    fn before_decode_admit(
+        &mut self,
+        slot: &mut DriverSlot<Self::SlotState>,
+    ) -> Result<(), String> {
+        let pick_s = slot.id.batch_index().unwrap_or(0);
+        let slot_cap = self.eng.session_cap_limit(pick_s);
+        let pre_need = (self.eng.session_pos(pick_s) + slot.max_new.min(4096) + 16).min(slot_cap);
+        self.eng
+            .ensure_kv_capacity(pick_s, pre_need)
+            .map_err(|e| format!("prefill failed: {}", engine_error_text(&e)))
+    }
+
+    fn after_first_token(
+        &mut self,
+        slot: &mut DriverSlot<Self::SlotState>,
+        _cont: bool,
+    ) -> Result<(), String> {
+        let pick_s = slot.id.batch_index().unwrap_or(0);
+        if slot.state.tail_len > 0 || slot.state.greedy_pred.is_some() {
+            let _ = self
+                .eng
+                .save_gdp_snapshot_with_pred(pick_s, slot.state.greedy_pred);
+        }
+        Ok(())
+    }
+
+    fn on_slot_finished(&mut self, slot: DriverSlot<Self::SlotState>, reason: FinishReason) {
+        if let Some(s) = slot.id.batch_index() {
+            if reason == FinishReason::NonFinite {
+                let _ = self.eng.reset_session(s);
+            } else if reason == FinishReason::Cancel && slot.phase == DriverSlotPhase::Decoding {
+                let _ = self.eng.save_gdp_snapshot(s);
+            } else if slot.phase == DriverSlotPhase::Prefilling
+                && (slot.state.tail_len > 0 || slot.state.greedy_pred.is_some())
+                && reason != FinishReason::Error
+            {
+                let _ = self
+                    .eng
+                    .save_gdp_snapshot_with_pred(s, slot.state.greedy_pred);
+            }
+        }
+    }
+
+    fn decode_step(
+        &mut self,
+        _main_slot: Option<&mut DriverSlot<Self::SlotState>>,
+        batch_slots: &mut [Option<DriverSlot<Self::SlotState>>],
+    ) -> (Vec<DecodeStepEvent>, f64) {
+        let t0 = Instant::now();
+        let events = run_nemochonk_decode_round(
             self.eng,
-            &mut self.slots,
+            batch_slots,
             &mut self.pool_ctl,
-            out,
             self.eos_ids,
             self.mtp_depth,
             self.batch_mtp,
             self.batch_mtp_max_b,
             &mut self.scratch,
-        ) {
-            let dec_ms = t_dec_step.elapsed().as_secs_f64() * 1000.0;
-            self.interleaver.on_decode_work(dec_ms);
+        );
+        (events, t0.elapsed().as_secs_f64() * 1000.0)
+    }
+
+    fn evict_idle(&mut self, now: Instant, busy: &[bool]) -> Vec<usize> {
+        let mut evicted = Vec::new();
+        for s in 0..self.n_slots {
+            if !busy.get(s).copied().unwrap_or(false)
+                && self.vision_meta[s].is_none()
+                && self.pool_ctl.is_due_for_evict(s, now)
+                && self.eng.free_session(s)
+            {
+                self.pool_ctl.mark_freed(s);
+                evicted.push(s);
+            }
         }
-        Ok(())
+        if self.pool_ctl.is_due_for_evict(self.solo_session, now)
+            && self.eng.free_session(self.solo_session)
+        {
+            self.pool_ctl.mark_freed(self.solo_session);
+        }
+        evicted
+    }
+
+    fn evict_now(&mut self, busy: &[bool]) -> (bool, Vec<usize>, Option<String>) {
+        let is_busy = busy.iter().any(|&b| b) || self.vision_meta.iter().any(Option::is_some);
+        let protected = pressure_protected_from_mask(busy, &[]);
+        let freed = self.eng.evict_idle_caches(&protected);
+        for &s in &freed {
+            self.pool_ctl.mark_freed(s);
+        }
+        let vrow = if !is_busy {
+            self.eng.evict_vision_rows();
+            self.vision_worker.as_ref().map(VisionWorker::clear_sync)
+        } else {
+            None
+        };
+        (is_busy, freed, vrow)
+    }
+
+    fn shrink(
+        &mut self,
+        target_bytes: u64,
+        classes: &str,
+        busy: &[bool],
+    ) -> (u64, u64, Vec<usize>, Option<String>) {
+        use talus_mem::pressure::{resolve_shrink_classes, trim_host_heap, ShedClass};
+        use talus_mem::HostMemProbe;
+
+        let want_classes = resolve_shrink_classes(classes);
+        let mut freed = 0u64;
+        let mut evicted = Vec::new();
+        let mut vrow = None;
+        let remaining = |f: u64| {
+            if target_bytes == 0 {
+                0
+            } else {
+                target_bytes.saturating_sub(f)
+            }
+        };
+        for cls in want_classes {
+            if target_bytes > 0 && freed >= target_bytes {
+                break;
+            }
+            let rem = remaining(freed);
+            match cls {
+                ShedClass::TransientArenas => freed = freed.saturating_add(trim_host_heap()),
+                ShedClass::VisionCache => {
+                    if !self.vision_meta.iter().any(Option::is_some) {
+                        if let Some(vw) = self.vision_worker.as_ref() {
+                            vrow = Some(vw.clear_sync());
+                        }
+                        self.eng.evict_vision_rows();
+                    }
+                }
+                ShedClass::PromptCacheRam => {
+                    freed = freed.saturating_add(self.eng.shrink_conv_cache(rem as usize) as u64);
+                }
+                ShedClass::KvPoolIdle => {
+                    let protected = pressure_protected_from_mask(busy, &[]);
+                    let ev = self.eng.evict_idle_caches(&protected);
+                    for s in ev {
+                        self.pool_ctl.mark_freed(s);
+                        evicted.push(s);
+                    }
+                }
+                ShedClass::DecodeGraphs | ShedClass::ExpertCache | ShedClass::PromptSnapshots => {}
+            }
+        }
+        let avail = talus_mem::probe::LinuxProcMemProbe::new()
+            .mem_available_bytes()
+            .unwrap_or(0) as u64;
+        (freed, avail, evicted, vrow)
+    }
+
+    fn clear_all(&mut self) -> ClearOutcome {
+        let cleared_toks = self.eng.total_pos();
+        for s in 0..self.n_slots {
+            let _ = self.eng.reset_session(s);
+        }
+        let _ = self.eng.reset_session(self.solo_session);
+        self.eng.unpin_all();
+        let _ = self.eng.clear_conv_cache();
+        ClearOutcome {
+            cleared_tokens: cleared_toks,
+            reply_line: Some(format!("CLEARED {cleared_toks}")),
+        }
+    }
+
+    fn pin(&mut self) -> Option<String> {
+        Some(format!(
+            "PINNED {}",
+            self.eng.pin_session(self.solo_session)
+        ))
+    }
+
+    fn unpin(&mut self) -> Option<String> {
+        self.eng.unpin_all();
+        Some("UNPINNED".to_string())
+    }
+
+    fn vgeom_line(&self) -> Option<String> {
+        self.vision_worker.as_ref().map(|v| v.vgeom_line.clone())
+    }
+
+    fn save_slot(&self, path_s: &str) -> SessionCommandOutcome {
+        if path_s.is_empty() {
+            return SessionCommandOutcome::Error {
+                wire_line: talus_state::format_serr_line(
+                    talus_state::SessionError::Invalid,
+                    false,
+                    "missing path",
+                ),
+            };
+        }
+        let t0 = Instant::now();
+        match self
+            .eng
+            .save_session_to_file(self.solo_session, Path::new(path_s))
+        {
+            Ok((n_tok, bytes)) => SessionCommandOutcome::Saved {
+                n_tokens: n_tok,
+                bytes: bytes as u64,
+                ms: t0.elapsed().as_secs_f64() * 1000.0,
+            },
+            Err(e) => SessionCommandOutcome::Error {
+                wire_line: talus_state::format_serr_line(
+                    talus_state::SessionError::Io,
+                    false,
+                    &e.to_string(),
+                ),
+            },
+        }
+    }
+
+    fn restore_slot(&mut self, path_s: &str) -> SessionCommandOutcome {
+        if path_s.is_empty() {
+            return SessionCommandOutcome::Error {
+                wire_line: talus_state::format_serr_line(
+                    talus_state::SessionError::Invalid,
+                    false,
+                    "missing path",
+                ),
+            };
+        }
+        let t0 = Instant::now();
+        match self
+            .eng
+            .restore_session_from_file(self.solo_session, Path::new(path_s))
+        {
+            Ok((n_tok, bytes)) => SessionCommandOutcome::Restored {
+                n_tokens: n_tok,
+                bytes: bytes as u64,
+                ms: t0.elapsed().as_secs_f64() * 1000.0,
+            },
+            Err(e) => SessionCommandOutcome::Error {
+                wire_line: talus_state::format_serr_line(
+                    talus_state::SessionError::Invalid,
+                    false,
+                    &e.to_string(),
+                ),
+            },
+        }
     }
 }
 
@@ -4023,35 +3243,32 @@ fn serve_batched(
         .collect::<Vec<_>>();
     let pool_ctl = SessionPoolController::new(eng.opts().kv_pool_tokens, evict_s, &pool_cap_limits);
 
-    let mut backend = NemochonkServeBackend {
-        eng,
-        model_path,
-        eos_ids,
-        n_slots,
-        solo_session,
-        ctx,
-        mtp_depth,
-        batch_mtp,
-        batch_mtp_max_b,
-        evict_s,
-        grammar_ctx: None,
-        scratch: Vec::new(),
-        vision_worker,
-        input: Arc::clone(&input),
-        slots: (0..n_slots).map(|_| None).collect(),
-        prefills: (0..n_slots).map(|_| None).collect(),
-        pending_vision: (0..n_slots).map(|_| None).collect(),
-        interleaver: DecodeInterleaver::from_env(),
-        pf_sched: PrefillScheduler::from_env(),
-        yield_planner: LayerYieldPlanner::from_env(),
-        pool_ctl,
-        pool_timer: talus_sched::PoolReportTimer::default_200ms(),
-    };
+    let mut driver = BatchedEngineDriver::new(
+        NemochonkCore {
+            eng,
+            model_path,
+            eos_ids,
+            n_slots,
+            solo_session,
+            ctx,
+            mtp_depth,
+            batch_mtp,
+            batch_mtp_max_b,
+            evict_s,
+            grammar_ctx: None,
+            scratch: Vec::new(),
+            vision_worker,
+            vision_meta: (0..n_slots).map(|_| None).collect(),
+            pool_ctl,
+            input: Arc::clone(&input),
+        },
+        Arc::clone(&input),
+    );
 
     let stdout = io::stdout();
     let mut out = stdout.lock();
     if let Err(e) = talus_sched::batch::serve_batched_stdio(
-        &mut backend,
+        &mut driver,
         &input,
         &mut out,
         &startup,
@@ -4581,7 +3798,7 @@ pub fn run(argv: &[String], parse_ids: fn(&str) -> Result<Vec<i32>, String>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use talus_sched::{select_prefill_slot, PrefillSchedMode};
+    use talus_sched::{select_prefill_slot, PrefillCand, PrefillSchedMode};
 
     #[test]
     fn strip_vision_tokens_extracts_decode_share() {
