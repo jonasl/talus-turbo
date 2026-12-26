@@ -185,6 +185,8 @@ pub struct Q4CliOptions {
     pub conversation_cache_slots: i32,
     pub conversation_cache_min_free_mib: i64,
     pub conversation_cache_min_tokens: i64,
+    /// Unified RAM+disk+async conversation cache config parsed via `talus_state::parse_conv_cache_arg`.
+    pub conv_cache_config: talus_state::ConvCacheCliConfig,
     pub memory_limit_mib: i64,
     pub session_min_free_mib: i64,
     pub session_save_reclaim: bool,
@@ -377,6 +379,7 @@ impl Default for Q4CliOptions {
             conversation_cache_slots: 4,
             conversation_cache_min_free_mib: 2560,
             conversation_cache_min_tokens: 0,
+            conv_cache_config: talus_state::ConvCacheCliConfig::from_env(),
             memory_limit_mib: -1,
             session_min_free_mib: 4096,
             session_save_reclaim: false,
@@ -457,6 +460,21 @@ impl Q4CliOptions {
 
         let argv_owned: Vec<String> = argv.iter().map(|s| s.as_ref().to_string()).collect();
         while i < argv.len() {
+            if talus_state::parse_conv_cache_arg(
+                "talus generate",
+                &argv_owned,
+                &mut i,
+                &mut o.conv_cache_config,
+            )
+            .map_err(|e| (2, e))?
+            {
+                o.conversation_cache_mib = o.conv_cache_config.ram_mib as i64;
+                o.conversation_cache_slots = o.conv_cache_config.max_slots as i32;
+                o.conversation_cache_min_free_mib = o.conv_cache_config.min_free_mib as i64;
+                o.conversation_cache_min_tokens = o.conv_cache_config.min_tokens as i64;
+                i += 1;
+                continue;
+            }
             if talus_mem::parse_kv_arg("talus generate", &argv_owned, &mut i, &mut o.kv_config)
                 .map_err(|e| (2, e))?
             {

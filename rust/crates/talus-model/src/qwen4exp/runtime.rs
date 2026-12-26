@@ -335,6 +335,8 @@ pub struct StandaloneRuntime {
     pub objects: Q4EngineObjects,
     /// Unified KV lifecycle, budget, pressure-eviction, and telemetry ledger driving `objects.kv_pool`.
     pub kv_ledger: talus_mem::KvPoolLedger,
+    /// Unified RAM+disk+async conversation cache wired into `ShedClass::PromptCacheRam`.
+    pub conv_cache: talus_state::TieredConvCache<Vec<u8>>,
     pub window_io: MappedWindowIo,
     pub d_res: Option<DeviceBuf<i32>>,
     pub slot_off_d: Option<DeviceBuf<u64>>,
@@ -579,12 +581,32 @@ impl StandaloneRuntime {
         if objects.kv_pool.active() {
             kv_ledger.sync_from_backend(&objects.kv_pool);
         }
+        let cc_ident = talus_state::disk::DiskIdentity {
+            hash: talus_state::fnv64(
+                format!(
+                    "qwen4exp:{}:{}:{}:kv={}",
+                    plan.model_cfg.n_layers,
+                    plan.model_cfg.n_embd,
+                    plan.model_cfg.n_vocab,
+                    plan.opts.kv
+                )
+                .as_bytes(),
+            ),
+            desc: format!("qwen4exp-L{}-kv{}", plan.model_cfg.n_layers, plan.opts.kv),
+        };
+        let conv_cache = talus_state::TieredConvCache::from_cli_config(
+            &plan.opts.conv_cache_config,
+            cc_ident,
+            std::sync::Arc::new(|p: &Vec<u8>| Ok(p.clone())),
+            std::sync::Arc::new(|b: &[u8]| Ok(b.to_vec())),
+        );
         Ok(Self {
             device,
             stream,
             plan,
             objects,
             kv_ledger,
+            conv_cache,
             window_io,
             d_res,
             slot_off_d,
@@ -5781,6 +5803,7 @@ impl StandaloneRuntime {
             mtp: self.mtp_arena_bytes(),
             dflash: df_dev.saturating_add(df_host),
             kv: pool_kv_mib << 20,
+            conv_cache: self.conv_cache.bytes() as u64,
             slots: slot_session,
             fp_mib: mf.fp_mib,
             file_bytes: mf.file_kib * 1024,
@@ -5832,6 +5855,7 @@ struct MemLineFigures {
     mtp: u64,
     dflash: u64,
     kv: u64,
+    conv_cache: u64,
     slots: u64,
     fp_mib: u64,
     file_bytes: u64,
@@ -5845,12 +5869,13 @@ struct MemLineFigures {
 /// and the rest in bytes.
 fn mem_line_text(f: &MemLineFigures) -> String {
     format!(
-        "MEM weights={} expert_cache={} mtp={} dflash={} kv={} slots={} fp_mib={} file_bytes={} gtt_mib={} anon_mib={}",
+        "MEM weights={} expert_cache={} mtp={} dflash={} kv={} conv_cache={} slots={} fp_mib={} file_bytes={} gtt_mib={} anon_mib={}",
         f.weights,
         f.expert_cache,
         f.mtp,
         f.dflash,
         f.kv,
+        f.conv_cache,
         f.slots,
         f.fp_mib,
         f.file_bytes,
@@ -8945,6 +8970,7 @@ impl talus_sched::EngineCore for Qwen4Core<'_> {
                 evicted.push(idx);
             }
         }
+        let _ = self.rt.conv_cache.evict_unpinned_bytes(0, true);
         (any_busy, evicted, None)
     }
 
@@ -8998,6 +9024,12 @@ impl talus_sched::EngineCore for Qwen4Core<'_> {
                     }
                 }
                 ShedClass::PromptCacheRam => {
+                    let rel = self.rt.conv_cache.evict_unpinned_bytes(rem as usize, true) as u64;
+                    if rel > 0 {
+                        freed = freed.saturating_add(rel);
+                    }
+                }
+                ShedClass::PromptSnapshots => {
                     let mut idle: Vec<(std::time::Instant, Option<usize>)> = Vec::new();
                     if !self.main_active
                         && !self.rt.main_lane.pinned
@@ -9073,7 +9105,6 @@ impl talus_sched::EngineCore for Qwen4Core<'_> {
                         freed = freed.saturating_add(rep.bytes);
                     }
                 }
-                ShedClass::PromptSnapshots => {}
             }
         }
         let avail = talus_mem::probe::LinuxProcMemProbe::new()
@@ -9202,6 +9233,7 @@ mod tests {
             mtp: 3 << 20,
             dflash: 5 << 20,
             kv: 7 << 20,
+            conv_cache: 17 << 20,
             slots: 11 << 20,
             fp_mib: 40_000,
             file_bytes: 13 << 20,
@@ -9219,6 +9251,7 @@ mod tests {
             keys,
             vec![
                 ("anon_mib", "19456"),
+                ("conv_cache", "17825792"),
                 ("dflash", "5242880"),
                 ("expert_cache", "2147483648"),
                 ("file_bytes", "13631488"),
