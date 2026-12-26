@@ -632,11 +632,7 @@ impl ShrinkHook for EngineShrinkHook {
             .as_ref()
             .map(|r| r.get("expert_reclaimable"))
             .unwrap_or(0);
-        let vision_cache = self
-            .0
-            .vision_rowcache()
-            .map(|v| v.row_bytes)
-            .unwrap_or(0);
+        let vision_cache = self.0.vision_rowcache().map(|v| v.row_bytes).unwrap_or(0);
         let snapshots = mem.as_ref().map(|r| r.get("snapshots")).unwrap_or(0);
         ReclaimableByClass {
             kv_idle,

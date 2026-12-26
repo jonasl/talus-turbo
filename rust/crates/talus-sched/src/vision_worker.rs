@@ -486,7 +486,11 @@ mod tests {
     fn vision_cache_config_parses_and_round_trips() {
         let mut cfg = VisionCacheConfig::default();
         assert_eq!(cfg.row_cache_mib, DEFAULT_VISION_ROWS_MIB);
-        let raw = vec!["--model".to_string(), "--vision-rows-mib".to_string(), "128".to_string()];
+        let raw = vec![
+            "--model".to_string(),
+            "--vision-rows-mib".to_string(),
+            "128".to_string(),
+        ];
         let mut i = 0;
         assert!(!parse_vision_cache_arg("t", &raw, &mut i, &mut cfg).unwrap());
         i = 1;
@@ -499,13 +503,10 @@ mod tests {
         let mut j = 0;
         assert!(parse_vision_cache_arg("t", &ser, &mut j, &mut cfg2).unwrap());
         assert_eq!(cfg, cfg2);
-        assert!(parse_vision_cache_arg(
-            "t",
-            &["--vision-rows-mib".to_string()],
-            &mut 0,
-            &mut cfg2
-        )
-        .is_err());
+        assert!(
+            parse_vision_cache_arg("t", &["--vision-rows-mib".to_string()], &mut 0, &mut cfg2)
+                .is_err()
+        );
     }
 
     #[test]

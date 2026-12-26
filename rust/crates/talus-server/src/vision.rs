@@ -1554,7 +1554,8 @@ for line in sys.stdin:
 
     #[test]
     fn video_cache_hit_updates_lru_order_and_partial_shrink() {
-        let dir = PathBuf::from("/tmp/opencode").join(format!("talus_vid_lru_{}", std::process::id()));
+        let dir =
+            PathBuf::from("/tmp/opencode").join(format!("talus_vid_lru_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let cfg = VisionConfig {
             cache_dir: Some(dir.clone()),

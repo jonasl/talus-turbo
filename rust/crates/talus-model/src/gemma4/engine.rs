@@ -1427,19 +1427,13 @@ impl Gemma4Engine {
                 .map(std::path::PathBuf::from)
         });
         if let Some(path) = mmproj {
-            let cap_bytes = eng
-                .opts
-                .vision_rows_mib
-                .map_or(2 * 256 * eng.model.meta.n_embd * std::mem::size_of::<f32>(), |mib| {
-                    mib.saturating_mul(1 << 20)
-                });
-            let vision = super::vision::Gemma4Vision::open(
-                &eng.tk,
-                &path,
-                eng.model.meta.n_embd,
-                cap_bytes,
-            )
-            .map_err(invalid)?;
+            let cap_bytes = eng.opts.vision_rows_mib.map_or(
+                2 * 256 * eng.model.meta.n_embd * std::mem::size_of::<f32>(),
+                |mib| mib.saturating_mul(1 << 20),
+            );
+            let vision =
+                super::vision::Gemma4Vision::open(&eng.tk, &path, eng.model.meta.n_embd, cap_bytes)
+                    .map_err(invalid)?;
             eprintln!(
                 "gemma4: gemma4v tower ready ({} resident, {} soft tokens)",
                 vision.resident_bytes(),

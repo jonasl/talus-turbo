@@ -199,9 +199,7 @@ pub fn shrink_by_classes(
         };
         target.shrink_class(cls, rem, &mut out);
     }
-    out.avail_bytes = LinuxProcMemProbe::new()
-        .mem_available_bytes()
-        .unwrap_or(0) as u64;
+    out.avail_bytes = LinuxProcMemProbe::new().mem_available_bytes().unwrap_or(0) as u64;
     out
 }
 
