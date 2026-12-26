@@ -509,7 +509,31 @@ pub struct Fv51LayerWeights {
     pub moe_dn_pay: usize,
     pub moe_dn_al: usize,
     pub moe_meta: usize,
+    /// Direct sparse-VA base pointer for `moe.gu_pay` when `SparseVmmExpertCache` is active (0 = use `fv.ptr(moe_gu_pay)`).
+    pub moe_gu_pay_ptr: usize,
+    /// Direct sparse-VA base pointer for `moe.dn_pay` when `SparseVmmExpertCache` is active (0 = use `fv.ptr(moe_dn_pay)`).
+    pub moe_dn_pay_ptr: usize,
     pub router_w_f16: DevBuf,
+}
+
+impl Fv51LayerWeights {
+    #[inline]
+    pub fn gu_pay_ptr(&self, fv: &Fv51GlobalWeights) -> *const c_void {
+        if self.moe_gu_pay_ptr != 0 {
+            self.moe_gu_pay_ptr as *const c_void
+        } else {
+            fv.ptr(self.moe_gu_pay)
+        }
+    }
+
+    #[inline]
+    pub fn dn_pay_ptr(&self, fv: &Fv51GlobalWeights) -> *const c_void {
+        if self.moe_dn_pay_ptr != 0 {
+            self.moe_dn_pay_ptr as *const c_void
+        } else {
+            fv.ptr(self.moe_dn_pay)
+        }
+    }
 }
 
 fn read_exact_at(f: &mut File, offset: u64, nbytes: usize) -> Result<Vec<u8>> {
@@ -658,8 +682,34 @@ fn is_slab_entry(name: &str) -> bool {
         )
 }
 
-/// Load a `FV51MAC1` Neutrino-2 model into [`Inkling2Weights`].
+fn is_moe_pay_entry(name: &str) -> bool {
+    name.ends_with(".moe.gu_pay") || name.ends_with(".moe.dn_pay")
+}
+
+/// Load a `FV51MAC1` Neutrino-2 model eagerly (no expert cache).
 pub fn load_fv51_weights(path: &Path) -> Result<Inkling2Weights> {
+    let cfg = talus_mem::ExpertCacheConfig {
+        mode: talus_mem::ExpertCacheMode::Off,
+        ..talus_mem::ExpertCacheConfig::default()
+    };
+    let (w, _, _) = load_fv51_weights_with_expert_cache(path, &cfg)?;
+    Ok(w)
+}
+
+/// Load a `FV51MAC1` Neutrino-2 model with optional sparse-VA VMM expert caching.
+///
+/// When `expert_cfg.mode != Off` and HIP VMM is available, only dense weights (~0.7 GiB) are
+/// uploaded eagerly into a compact slab; all 24 layers' variable-bitrate `moe.{gu,dn}_pay`
+/// tensors (~3.8 GiB) are backed by [`talus_mem::SparseVmmExpertCache`] +
+/// [`talus_mem::FileExpertSource`] (`pread` + `POSIX_FADV_DONTNEED`) and loaded on demand.
+pub fn load_fv51_weights_with_expert_cache(
+    path: &Path,
+    expert_cfg: &talus_mem::ExpertCacheConfig,
+) -> Result<(
+    Inkling2Weights,
+    Option<talus_mem::SparseVmmExpertCache>,
+    Option<talus_mem::FileExpertSource>,
+)> {
     let resolved = resolve_fv51_file(path)?;
     let hdr = parse_fv51_header(&resolved)?;
     let meta = meta_from_fv51(&hdr)?;
@@ -683,38 +733,149 @@ pub fn load_fv51_weights(path: &Path) -> Result<Inkling2Weights> {
         )));
     }
 
-    // 1. Determine tight contiguous byte span for packed GPU weights.
-    let mut slab_start = u64::MAX;
-    let mut slab_end = 0u64;
-    for (name, e) in &hdr.entries {
-        if is_slab_entry(name) {
-            slab_start = slab_start.min(e.offset);
-            slab_end = slab_end.max(e.offset + e.nbytes);
-        }
-    }
-    if slab_start >= slab_end {
-        return Err(invalid("fv51 header contains no packed GPU entries"));
-    }
-    let slab_len = (slab_end - slab_start) as usize;
-
+    let _d = meta.hidden;
+    let _kv_dim = meta.kv_dim();
+    let use_sparse_experts =
+        expert_cfg.mode != talus_mem::ExpertCacheMode::Off && talus_hip::vmm::available();
     let mut f = File::open(&resolved).map_err(|e| io_err(e, "open"))?;
-    let slab = upload_slab_chunked(&mut f, slab_start, slab_len)?;
+
+    // 1. Build either a compact dense-only slab (sparse VMM experts) or the full contiguous slab.
+    let mut dense_offs: HashMap<String, usize> = HashMap::new();
+    let (slab, slab_start, mut sparse_cache, file_source) = if use_sparse_experts {
+        let mut sorted: Vec<(&String, &Fv51Entry)> = hdr
+            .entries
+            .iter()
+            .filter(|(name, _)| is_slab_entry(name) && !is_moe_pay_entry(name))
+            .collect();
+        sorted.sort_by_key(|&(_, e)| e.offset);
+        let mut cur = 0usize;
+        for &(name, e) in &sorted {
+            cur = (cur + 255) & !255;
+            dense_offs.insert(name.clone(), cur);
+            cur += e.nbytes as usize;
+        }
+        let slab = DevBuf::alloc(cur.max(256))?;
+        let mut stage = vec![0u8; 8 * 1024 * 1024];
+        for &(name, e) in &sorted {
+            let dst_off = dense_offs[name];
+            let nbytes = e.nbytes as usize;
+            let mut done = 0usize;
+            while done < nbytes {
+                let take = (nbytes - done).min(stage.len());
+                f.seek(SeekFrom::Start(e.offset + done as u64))
+                    .map_err(|err| io_err(err, "seek dense"))?;
+                f.read_exact(&mut stage[..take])
+                    .map_err(|err| io_err(err, "read dense"))?;
+                unsafe {
+                    let rc = hip_sys::hipMemcpy(
+                        (slab.as_mut_ptr() as *mut u8).add(dst_off + done) as *mut c_void,
+                        stage.as_ptr() as *const c_void,
+                        take,
+                        hip_sys::hipMemcpyHostToDevice,
+                    );
+                    if !rc.is_success() {
+                        return Err(CoreError::HipError {
+                            code: rc.code(),
+                            message: format!(
+                                "fv51 dense h2d failed: {}",
+                                hip_sys::error_string(rc)
+                            ),
+                        });
+                    }
+                }
+                done += take;
+            }
+        }
+        drop_page_cache(&f);
+
+        // Parse per-layer moe.meta [n_experts, 4] u32 = (gu_bits, dn_bits, gu_off, dn_off).
+        let mut vmm_specs: Vec<(u64, Vec<(u64, u64)>)> = Vec::with_capacity(meta.n_phys * 2);
+        let mut file_spans: Vec<Vec<(u64, usize)>> = Vec::with_capacity(meta.n_phys * 2);
+        for il in 0..meta.n_phys {
+            let lp = format!("L{il:02}.");
+            let gu_e = hdr.require(&format!("{lp}moe.gu_pay"))?;
+            let dn_e = hdr.require(&format!("{lp}moe.dn_pay"))?;
+            let me = hdr.require(&format!("{lp}moe.meta"))?;
+            let raw_meta = read_exact_at(&mut f, me.offset, me.nbytes as usize)?;
+            let ne = meta.n_experts;
+            let mut gu_offs = Vec::with_capacity(ne);
+            let mut dn_offs = Vec::with_capacity(ne);
+            for ei in 0..ne {
+                let b = ei * 16;
+                let gu_o = u32::from_le_bytes(raw_meta[b + 8..b + 12].try_into().unwrap()) as u64;
+                let dn_o = u32::from_le_bytes(raw_meta[b + 12..b + 16].try_into().unwrap()) as u64;
+                gu_offs.push(gu_o);
+                dn_offs.push(dn_o);
+            }
+            let mut gu_v = Vec::with_capacity(ne);
+            let mut gu_f = Vec::with_capacity(ne);
+            let mut dn_v = Vec::with_capacity(ne);
+            let mut dn_f = Vec::with_capacity(ne);
+            for ei in 0..ne {
+                let gu_end = if ei + 1 < ne {
+                    gu_offs[ei + 1]
+                } else {
+                    gu_e.nbytes
+                };
+                let gu_len = gu_end.saturating_sub(gu_offs[ei]);
+                gu_v.push((gu_offs[ei], gu_len));
+                gu_f.push((gu_e.offset + gu_offs[ei], gu_len as usize));
+
+                let dn_end = if ei + 1 < ne {
+                    dn_offs[ei + 1]
+                } else {
+                    dn_e.nbytes
+                };
+                let dn_len = dn_end.saturating_sub(dn_offs[ei]);
+                dn_v.push((dn_offs[ei], dn_len));
+                dn_f.push((dn_e.offset + dn_offs[ei], dn_len as usize));
+            }
+            vmm_specs.push((gu_e.nbytes, gu_v));
+            file_spans.push(gu_f);
+            vmm_specs.push((dn_e.nbytes, dn_v));
+            file_spans.push(dn_f);
+        }
+        let sc = talus_mem::SparseVmmExpertCache::open_variable(expert_cfg.clone(), &vmm_specs)
+            .map_err(invalid)?;
+        let fs = talus_mem::FileExpertSource::open_variable(&resolved, file_spans, expert_cfg.io)
+            .map_err(invalid)?;
+        eprintln!(
+            "fv51: sparse VMM expert cache active (dense={:.1} MiB, {} expert layers, io={})",
+            slab.bytes() as f64 / (1024.0 * 1024.0),
+            meta.n_phys * 2,
+            expert_cfg.io.as_str()
+        );
+        (slab, 0u64, Some(sc), Some(fs))
+    } else {
+        let mut slab_start = u64::MAX;
+        let mut slab_end = 0u64;
+        for (name, e) in &hdr.entries {
+            if is_slab_entry(name) {
+                slab_start = slab_start.min(e.offset);
+                slab_end = slab_end.max(e.offset + e.nbytes);
+            }
+        }
+        if slab_start >= slab_end {
+            return Err(invalid("fv51 header contains no packed GPU entries"));
+        }
+        let slab_len = (slab_end - slab_start) as usize;
+        let slab = upload_slab_chunked(&mut f, slab_start, slab_len)?;
+        for (name, e) in &hdr.entries {
+            if is_slab_entry(name) {
+                dense_offs.insert(name.clone(), (e.offset - slab_start) as usize);
+            }
+        }
+        (slab, slab_start, None, None)
+    };
     let mut total_bytes = slab.bytes();
 
     let slab_off = |name: &str| -> Result<usize> {
-        let e = hdr.require(name)?;
-        if e.offset < slab_start || e.offset + e.nbytes > slab_end {
-            return Err(invalid(format!("fv51 entry {name} outside GPU slab")));
-        }
-        Ok((e.offset - slab_start) as usize)
+        dense_offs
+            .get(name)
+            .copied()
+            .ok_or_else(|| invalid(format!("fv51 entry {name} missing from GPU slab")))
     };
-    let opt_slab_off = |name: &str| -> Option<usize> {
-        let e = hdr.get(name)?;
-        if e.offset < slab_start || e.offset + e.nbytes > slab_end {
-            return None;
-        }
-        Some((e.offset - slab_start) as usize)
-    };
+    let opt_slab_off = |name: &str| -> Option<usize> { dense_offs.get(name).copied() };
 
     // 2. Upload codebooks + invert head.inv_perm -> head_perm (sorted_row -> vocab_tok).
     let upload_raw_entry = |f: &mut File, name: &str| -> Result<DevBuf> {
@@ -856,11 +1017,25 @@ pub fn load_fv51_weights(path: &Path) -> Result<Inkling2Weights> {
             q_eora_b: opt_slab_off(&format!("{lp}attn.q.eora_B")),
             o_eora_a: opt_slab_off(&format!("{lp}attn.o.eora_A")),
             o_eora_b: opt_slab_off(&format!("{lp}attn.o.eora_B")),
-            moe_gu_pay: slab_off(&format!("{lp}moe.gu_pay"))?,
+            moe_gu_pay: if sparse_cache.is_some() {
+                0
+            } else {
+                slab_off(&format!("{lp}moe.gu_pay"))?
+            },
             moe_gu_al: slab_off(&format!("{lp}moe.gu_al"))?,
-            moe_dn_pay: slab_off(&format!("{lp}moe.dn_pay"))?,
+            moe_dn_pay: if sparse_cache.is_some() {
+                0
+            } else {
+                slab_off(&format!("{lp}moe.dn_pay"))?
+            },
             moe_dn_al: slab_off(&format!("{lp}moe.dn_al"))?,
             moe_meta: slab_off(&format!("{lp}moe.meta"))?,
+            moe_gu_pay_ptr: sparse_cache
+                .as_ref()
+                .map_or(0, |sc| sc.layer_base(2 * il) as usize),
+            moe_dn_pay_ptr: sparse_cache
+                .as_ref()
+                .map_or(0, |sc| sc.layer_base(2 * il + 1) as usize),
             router_w_f16,
         };
 
@@ -1069,15 +1244,20 @@ pub fn load_fv51_weights(path: &Path) -> Result<Inkling2Weights> {
         let _ = hip_sys::hipDeviceSynchronize();
     }
 
-    Ok(Inkling2Weights {
-        meta,
-        vocab: Inkling2VocabWeights::Fv51(fv51_global),
-        token_embd_norm,
-        output_norm,
-        output_res_query,
-        layers,
-        total_bytes,
-    })
+    let _ = &mut sparse_cache;
+    Ok((
+        Inkling2Weights {
+            meta,
+            vocab: Inkling2VocabWeights::Fv51(fv51_global),
+            token_embd_norm,
+            output_norm,
+            output_res_query,
+            layers,
+            total_bytes,
+        },
+        sparse_cache,
+        file_source,
+    ))
 }
 
 #[cfg(test)]

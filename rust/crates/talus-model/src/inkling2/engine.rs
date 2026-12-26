@@ -1112,6 +1112,7 @@ pub struct Inkling2Engine {
     pub sessions: Vec<Inkling2Session>,
     pub kv_ledger: KvPoolLedger,
     pub expert_cache: Option<talus_mem::SparseVmmExpertCache>,
+    pub expert_source: Option<talus_mem::FileExpertSource>,
     pub expert_cache_cfg: talus_mem::ExpertCacheConfig,
     pub conv_cache: TieredConvCache<Inkling2ParkedState>,
     pub dspark: Option<Inkling2Drafter>,
@@ -1168,7 +1169,23 @@ impl Inkling2Engine {
                 device: talus_core_api::DeviceId(0),
             },
         )?;
-        let weights = Inkling2Weights::load(&opts.model_path, &backend)?;
+        let expert_cache_cfg = opts
+            .expert_cache_config
+            .clone()
+            .unwrap_or_else(talus_mem::ExpertCacheConfig::from_env);
+        let (weights, expert_cache, expert_source) =
+            if crate::inkling2::fv51::is_fv51_weights(&opts.model_path) {
+                crate::inkling2::fv51::load_fv51_weights_with_expert_cache(
+                    &opts.model_path,
+                    &expert_cache_cfg,
+                )?
+            } else {
+                (
+                    Inkling2Weights::load(&opts.model_path, &backend)?,
+                    None,
+                    None,
+                )
+            };
         let max_t = opts.max_chunk.max(MAX_VERIFY_TOKENS);
         let sc = Inkling2Scratch::alloc(&weights.meta, max_t, weights.is_fv51())?;
         let n_slots = opts.batch_slots.clamp(1, MAX_BATCH_SLOTS);
@@ -1207,7 +1224,6 @@ impl Inkling2Engine {
             ),
             desc: format!("inkling2-{}-kv{}", weights.meta.arch, opts.kv_format),
         };
-        let expert_cache_cfg = opts.expert_cache_config.clone().unwrap_or_default();
         let conv_cache = TieredConvCache::from_cli_config(
             &cc_cfg,
             disk_ident,
@@ -1222,8 +1238,9 @@ impl Inkling2Engine {
         unsafe {
             check_tki((tki.tki_blas_create)(&mut blas_handle), "tki_blas_create")?;
         }
-        let use_graphs = !std::env::var_os("TALUS_INKLING2_GRAPH")
-            .is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off"));
+        let use_graphs = expert_cache.is_none()
+            && !std::env::var_os("TALUS_INKLING2_GRAPH")
+                .is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off"));
         let dspark = if let Some(ref dp) = opts.dspark_path {
             if is_feag3_weights(dp) {
                 if !weights.is_fv51() {
@@ -1266,7 +1283,8 @@ impl Inkling2Engine {
             use_graphs,
             sessions,
             kv_ledger,
-            expert_cache: None,
+            expert_cache,
+            expert_source,
             expert_cache_cfg,
             conv_cache,
             dspark,
@@ -3500,7 +3518,7 @@ impl Inkling2Engine {
         };
 
         // Helper closure-style macro for running one virtual visit
-        let mut run_one_visit = |eng: &Inkling2Engine,
+        let mut run_one_visit = |eng: &mut Inkling2Engine,
                                  ip: usize,
                                  v_idx: usize,
                                  has_msgs: bool,
@@ -5024,6 +5042,37 @@ impl Inkling2Engine {
             let n_ids = n_tok * meta.top_k;
             match &layer.proj {
                 Inkling2LayerProj::Fv51(fl) => {
+                    let mut sparse_pinned = false;
+                    if let (Some(ec), Some(es)) =
+                        (eng.expert_cache.as_mut(), eng.expert_source.as_mut())
+                    {
+                        let mut h_ids = vec![0i32; n_ids];
+                        unsafe {
+                            hip_ok(
+                                hipMemcpyAsync(
+                                    h_ids.as_mut_ptr() as *mut c_void,
+                                    eng.sc.route_ids.as_ptr(),
+                                    n_ids * 4,
+                                    hipMemcpyDeviceToHost,
+                                    s,
+                                ),
+                                "fv51 sparse route_ids D2H",
+                            )?;
+                            hip_ok(hipStreamSynchronize(s), "fv51 sparse route_ids sync")?;
+                        }
+                        h_ids.sort_unstable();
+                        h_ids.dedup();
+                        ec.pin_layer(2 * ip);
+                        ec.pin_layer(2 * ip + 1);
+                        sparse_pinned = true;
+                        let r_gu = ec.ensure_experts(2 * ip, &h_ids, es);
+                        let r_dn = r_gu.and_then(|_| ec.ensure_experts(2 * ip + 1, &h_ids, es));
+                        if let Err(err) = r_dn {
+                            ec.unpin_layer(2 * ip);
+                            ec.unpin_layer(2 * ip + 1);
+                            return Err(invalid(err));
+                        }
+                    }
                     let fv = eng.weights.fv51().unwrap();
                     let x_rot0 = eng.sc.fv51_x_rot.as_ref().unwrap().as_ptr() as *const c_void;
                     let dn_rot = eng.sc.fv51_moe_dn_rot.as_ref().unwrap().as_ptr() as *mut c_void;
@@ -5110,7 +5159,7 @@ impl Inkling2Engine {
                                                 let rc_l = (eng.tki.tki_fv51_npu_moe_stream_launch)(
                                                     npu.ctx,
                                                     1,
-                                                    fv.ptr(fl.moe_gu_pay),
+                                                    fl.gu_pay_ptr(fv),
                                                     fv.ptr(fl.moe_gu_al),
                                                     fv.ptr(fl.moe_meta),
                                                     st.offsets_host.as_ptr(),
@@ -5127,7 +5176,7 @@ impl Inkling2Engine {
                                                     // Concurrently run all remaining experts on GPU!
                                                     check_tki(
                                                         (eng.tki.tki_fv51_moe_gu_wmma_masked)(
-                                                            fv.ptr(fl.moe_gu_pay),
+                                                            fl.gu_pay_ptr(fv),
                                                             fv.ptr(fl.moe_gu_al),
                                                             fv.ptr(fl.moe_meta),
                                                             eng.sc.pf_moe_offsets.as_ptr()
@@ -5166,7 +5215,7 @@ impl Inkling2Engine {
                                 if n_tok >= 192 {
                                     check_tki(
                                         (eng.tki.tki_fv51_moe_gu_wmma)(
-                                            fv.ptr(fl.moe_gu_pay),
+                                            fl.gu_pay_ptr(fv),
                                             fv.ptr(fl.moe_gu_al),
                                             fv.ptr(fl.moe_meta),
                                             eng.sc.pf_moe_offsets.as_ptr() as *const i32,
@@ -5182,7 +5231,7 @@ impl Inkling2Engine {
                                 } else {
                                     check_tki(
                                         (eng.tki.tki_fv51_moe_gu_grouped)(
-                                            fv.ptr(fl.moe_gu_pay),
+                                            fl.gu_pay_ptr(fv),
                                             fv.ptr(fl.moe_gu_al),
                                             fv.ptr(fl.moe_meta),
                                             eng.sc.pf_moe_offsets.as_ptr() as *const i32,
@@ -5240,7 +5289,7 @@ impl Inkling2Engine {
                                             let rc_l = (eng.tki.tki_fv51_npu_moe_stream_launch)(
                                                 npu.ctx,
                                                 0,
-                                                fv.ptr(fl.moe_dn_pay),
+                                                fl.dn_pay_ptr(fv),
                                                 fv.ptr(fl.moe_dn_al),
                                                 fv.ptr(fl.moe_meta),
                                                 st.offsets_host.as_ptr(),
@@ -5256,7 +5305,7 @@ impl Inkling2Engine {
                                             if rc_l == 0 {
                                                 check_tki(
                                                     (eng.tki.tki_fv51_moe_dn_wmma_masked)(
-                                                        fv.ptr(fl.moe_dn_pay),
+                                                        fl.dn_pay_ptr(fv),
                                                         fv.ptr(fl.moe_dn_al),
                                                         fv.ptr(fl.moe_meta),
                                                         eng.sc.pf_moe_offsets.as_ptr()
@@ -5318,7 +5367,7 @@ impl Inkling2Engine {
                                 if n_tok >= 192 {
                                     check_tki(
                                         (eng.tki.tki_fv51_moe_dn_wmma)(
-                                            fv.ptr(fl.moe_dn_pay),
+                                            fl.dn_pay_ptr(fv),
                                             fv.ptr(fl.moe_dn_al),
                                             fv.ptr(fl.moe_meta),
                                             eng.sc.pf_moe_offsets.as_ptr() as *const i32,
@@ -5335,7 +5384,7 @@ impl Inkling2Engine {
                                 } else {
                                     check_tki(
                                         (eng.tki.tki_fv51_moe_dn_grouped)(
-                                            fv.ptr(fl.moe_dn_pay),
+                                            fl.dn_pay_ptr(fv),
                                             fv.ptr(fl.moe_dn_al),
                                             fv.ptr(fl.moe_meta),
                                             eng.sc.pf_moe_offsets.as_ptr() as *const i32,
@@ -5354,7 +5403,7 @@ impl Inkling2Engine {
                         } else {
                             check_tki(
                                 (eng.tki.tki_fv51_moe_gu)(
-                                    fv.ptr(fl.moe_gu_pay),
+                                    fl.gu_pay_ptr(fv),
                                     fv.ptr(fl.moe_gu_al),
                                     fv.ptr(fl.moe_meta),
                                     eng.sc.route_ids.as_ptr() as *const i32,
@@ -5382,7 +5431,7 @@ impl Inkling2Engine {
                             )?;
                             check_tki(
                                 (eng.tki.tki_fv51_moe_dn)(
-                                    fv.ptr(fl.moe_dn_pay),
+                                    fl.dn_pay_ptr(fv),
                                     fv.ptr(fl.moe_dn_al),
                                     fv.ptr(fl.moe_meta),
                                     eng.sc.route_ids.as_ptr() as *const i32,
@@ -5414,6 +5463,15 @@ impl Inkling2Engine {
                                     "tk_moe_combine_multi fv51 failed: {rc}"
                                 )));
                             }
+                        }
+                    }
+                    if sparse_pinned {
+                        unsafe {
+                            let _ = hipStreamSynchronize(s);
+                        }
+                        if let Some(ec) = eng.expert_cache.as_mut() {
+                            ec.unpin_layer(2 * ip);
+                            ec.unpin_layer(2 * ip + 1);
                         }
                     }
                     if prof {

@@ -282,6 +282,9 @@ pub trait ExpertSource: Send {
 
 struct SparseLayer {
     n_experts: usize,
+    /// Per-expert `(byte_offset, byte_len)` inside `vmm` (supports both fixed-stride and
+    /// variable-bitrate payloads such as Neutrino-2 `FV51MAC1` Trellis MoE).
+    spans: Vec<(u64, u64)>,
     stride: usize,
     vmm: VmmRange,
     gran: usize,
@@ -293,10 +296,10 @@ struct SparseLayer {
 }
 
 impl SparseLayer {
+    #[inline]
     fn expert_byte_span(&self, expert: usize) -> (u64, u64) {
-        let b0 = (expert * self.stride) as u64;
-        let b1 = b0 + self.stride as u64;
-        (b0, b1)
+        let (off, len) = self.spans[expert];
+        (off, off + len)
     }
 
     fn mapped_bytes(&self) -> u64 {
@@ -380,9 +383,27 @@ pub struct SparseVmmExpertCache {
 unsafe impl Send for SparseVmmExpertCache {}
 
 impl SparseVmmExpertCache {
-    /// Reserves sparse virtual ranges for `layer_specs = [(n_experts, expert_bytes), ...]`.
+    /// Reserves sparse virtual ranges for fixed-stride layers `[(n_experts, expert_bytes), ...]`.
     /// Returns `Err` if HIP VMM is unavailable on the device.
     pub fn open(config: ExpertCacheConfig, layer_specs: &[(usize, usize)]) -> Result<Self, String> {
+        let var_specs: Vec<(u64, Vec<(u64, u64)>)> = layer_specs
+            .iter()
+            .map(|&(n_exp, eb)| {
+                let spans: Vec<(u64, u64)> =
+                    (0..n_exp).map(|e| ((e * eb) as u64, eb as u64)).collect();
+                ((n_exp * eb) as u64, spans)
+            })
+            .collect();
+        Self::open_variable(config, &var_specs)
+    }
+
+    /// Reserves sparse virtual ranges for variable-span layers (e.g., Neutrino-2 `FV51MAC1`
+    /// variable-bitrate Trellis experts whose offsets/lengths come from `moe.meta`).
+    /// Each entry is `(total_layer_bytes, Vec<(offset, len)>)`.
+    pub fn open_variable(
+        config: ExpertCacheConfig,
+        layer_specs: &[(u64, Vec<(u64, u64)>)],
+    ) -> Result<Self, String> {
         let gran = granularity();
         if gran == 0 {
             return Err("SparseVmmExpertCache: HIP VMM unavailable on this device".into());
@@ -390,22 +411,23 @@ impl SparseVmmExpertCache {
         let now = Instant::now();
         let mut layers = Vec::with_capacity(layer_specs.len());
         let mut max_blob = 0usize;
-        for &(n_experts, expert_bytes) in layer_specs {
-            let stride = expert_bytes;
-            max_blob = max_blob.max(stride);
-            let total_bytes = n_experts
-                .checked_mul(stride)
-                .ok_or("SparseVmmExpertCache: VA size overflow")?;
+        for (total_bytes, spans) in layer_specs {
+            let n_experts = spans.len();
+            let stride = spans.first().map_or(0, |&(_, len)| len as usize);
+            for &(_, len) in spans {
+                max_blob = max_blob.max(len as usize);
+            }
             let mut vmm = VmmRange::default();
-            if !vmm.reserve(total_bytes) {
+            if *total_bytes > 0 && !vmm.reserve(*total_bytes as usize) {
                 return Err(format!(
                     "SparseVmmExpertCache: VMM reserve({:.2} GiB) failed",
-                    total_bytes as f64 / (1u64 << 30) as f64
+                    *total_bytes as f64 / (1u64 << 30) as f64
                 ));
             }
             let n_chunks = vmm.chunks() as usize;
             layers.push(SparseLayer {
                 n_experts,
+                spans: spans.clone(),
                 stride,
                 vmm,
                 gran,
@@ -492,18 +514,20 @@ impl SparseVmmExpertCache {
             }
             source.read_into(layer, e, &mut self.staging[..blob_len])?;
             self.layers[layer].map_expert(e)?;
+            let (exp_off, exp_len) = self.layers[layer].expert_byte_span(e);
+            let copy_len = blob_len.min(exp_len as usize);
             let dst = unsafe {
                 self.layers[layer]
                     .vmm
                     .base()
                     .cast::<u8>()
-                    .add(e * self.layers[layer].stride)
+                    .add(exp_off as usize)
             };
             let rc = unsafe {
                 hipMemcpy(
                     dst.cast::<c_void>(),
                     self.staging.as_ptr().cast::<c_void>(),
-                    blob_len,
+                    copy_len,
                     hipMemcpyHostToDevice,
                 )
             };
@@ -525,7 +549,7 @@ impl SparseVmmExpertCache {
     /// Evicts coldest unpinned experts across all layers in LRU + chunk-grouped order until
     /// `freed >= target_bytes`, never dropping total resident experts below `config.min_slots`.
     pub fn evict_coldest(&mut self, target_bytes: u64) -> EvictReport {
-        if !self.config.evict || target_bytes == 0 {
+        if !self.config.evict {
             return EvictReport::default();
         }
         let before: u64 = self.layers.iter().map(SparseLayer::mapped_bytes).sum();
@@ -554,9 +578,11 @@ impl SparseVmmExpertCache {
             if resident_total <= self.config.min_slots {
                 break;
             }
-            let cur: u64 = self.layers.iter().map(SparseLayer::mapped_bytes).sum();
-            if before.saturating_sub(cur) >= target_bytes {
-                break;
+            if target_bytes > 0 {
+                let cur: u64 = self.layers.iter().map(SparseLayer::mapped_bytes).sum();
+                if before.saturating_sub(cur) >= target_bytes {
+                    break;
+                }
             }
             let unmapped = self.layers[li].unmap_expert(ei);
             resident_total -= 1;
@@ -628,17 +654,41 @@ pub fn fadvise_dontneed(_file: &std::fs::File, _offset: u64, _len: usize) {}
 
 /// Simple file-backed [`ExpertSource`] reading `(layer, expert)` blobs via `pread` +
 /// optional `POSIX_FADV_DONTNEED` (`ExpertIoMode::Auto` / `Pread` / `Direct`).
+/// Supports both fixed-stride and variable-bitrate per-expert spans.
 pub struct FileExpertSource {
     file: std::fs::File,
-    /// Per-layer `(file_offset, n_experts, expert_bytes)`.
-    layout: Vec<(u64, usize, usize)>,
+    /// Per-layer list of `(absolute_file_offset, byte_len)` for each expert.
+    spans: Vec<Vec<(u64, usize)>>,
     drop_page_cache: bool,
 }
 
 impl FileExpertSource {
+    /// Opens a fixed-stride source: `layout = [(base_file_offset, n_experts, expert_bytes), ...]`.
     pub fn open(
         path: &std::path::Path,
         layout: Vec<(u64, usize, usize)>,
+        io: ExpertIoMode,
+    ) -> Result<Self, String> {
+        let spans = layout
+            .into_iter()
+            .map(|(base_off, n_exp, blob_b)| {
+                (0..n_exp)
+                    .map(|e| {
+                        (
+                            base_off.saturating_add((e as u64) * (blob_b as u64)),
+                            blob_b,
+                        )
+                    })
+                    .collect()
+            })
+            .collect();
+        Self::open_variable(path, spans, io)
+    }
+
+    /// Opens a variable-span source where each layer specifies `(abs_file_offset, byte_len)` per expert.
+    pub fn open_variable(
+        path: &std::path::Path,
+        spans: Vec<Vec<(u64, usize)>>,
         io: ExpertIoMode,
     ) -> Result<Self, String> {
         let file = std::fs::File::open(path)
@@ -646,7 +696,7 @@ impl FileExpertSource {
         let drop_page_cache = !matches!(io, ExpertIoMode::Mmap);
         Ok(Self {
             file,
-            layout,
+            spans,
             drop_page_cache,
         })
     }
@@ -654,34 +704,34 @@ impl FileExpertSource {
 
 impl ExpertSource for FileExpertSource {
     fn n_layers(&self) -> usize {
-        self.layout.len()
+        self.spans.len()
     }
 
     fn n_experts(&self) -> usize {
-        self.layout.first().map_or(0, |&(_, n, _)| n)
+        self.spans.first().map_or(0, Vec::len)
     }
 
-    fn blob_bytes(&self, layer: usize, _expert: usize) -> usize {
-        self.layout.get(layer).map_or(0, |&(_, _, b)| b)
+    fn blob_bytes(&self, layer: usize, expert: usize) -> usize {
+        self.spans
+            .get(layer)
+            .and_then(|v| v.get(expert))
+            .map_or(0, |&(_, b)| b)
     }
 
     #[cfg(unix)]
     fn read_into(&mut self, layer: usize, expert: usize, dst: &mut [u8]) -> Result<(), String> {
         use std::os::unix::fs::FileExt;
-        let &(base_off, n_exp, blob_b) = self
-            .layout
+        let &(off, blob_b) = self
+            .spans
             .get(layer)
-            .ok_or_else(|| format!("FileExpertSource: layer {layer} out of range"))?;
-        if expert >= n_exp {
-            return Err(format!("FileExpertSource: expert {expert} >= {n_exp}"));
-        }
+            .and_then(|v| v.get(expert))
+            .ok_or_else(|| format!("FileExpertSource: ({layer}, {expert}) out of range"))?;
         if dst.len() < blob_b {
             return Err(format!(
                 "FileExpertSource: buffer {} < blob {blob_b}",
                 dst.len()
             ));
         }
-        let off = base_off.saturating_add((expert as u64) * (blob_b as u64));
         self.file
             .read_exact_at(&mut dst[..blob_b], off)
             .map_err(|e| format!("FileExpertSource: pread ({layer}, {expert}): {e}"))?;
@@ -762,6 +812,7 @@ mod tests {
         // Two 1 MiB experts share one 2 MiB VMM chunk; unmapping only one keeps refcount=1.
         let mut l = SparseLayer {
             n_experts: 2,
+            spans: vec![(0, 1 << 20), (1 << 20, 1 << 20)],
             stride: 1 << 20,
             vmm: VmmRange::default(),
             gran: 2 << 20,
