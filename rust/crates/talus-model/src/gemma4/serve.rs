@@ -13,7 +13,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use talus_core_api::Result;
-use talus_sched::{write_mem_line, write_pool_line, InputQueue};
+use talus_sched::{
+    write_badm_line, write_bdone_line, write_bevict_line, write_bp_err_line, write_bpadmit_line,
+    write_bpdone_line, write_bpp_line, write_bpresume_line, write_bpt_line, write_bt_line,
+    write_done_line, write_evict_reply, write_mem_line, write_pool_line, write_pp_line,
+    write_resume_line, write_slot_err_line, write_token_line, BatchPrefillDoneStats, DoneStats,
+    FinishReason, InputQueue,
+};
 use talus_spec::adraft::DraftLen;
 use talus_spec::pause::AdaptivePausePolicy;
 use talus_spec::sampling::{sample_from_logits, Mt19937_64, SampCfg};
@@ -645,7 +651,7 @@ fn run_gen_leg(
     // The CONT=0 kill switch below resets and re-prefills everything, so the
     // reported reuse follows the same gate (zero when continuation is off).
     let cont_on = cont_enabled();
-    emit!(out, "RESUME {}", if cont_on { reuse } else { 0 });
+    let _ = write_resume_line(out, if cont_on { reuse } else { 0 });
     let mut finish = "stop";
     let mut pp_ok = true;
     // Engine state == exactly the `cached` token sequence (invariant of
@@ -708,13 +714,7 @@ fn run_gen_leg(
             }
             done += take;
             let ms = t0.elapsed().as_secs_f64().max(1e-3) * 1e3;
-            emit!(
-                out,
-                "PP {done} {} {:.0} {:.1}",
-                tail.len(),
-                ms,
-                f64::from(done as i32) * 1e3 / ms
-            );
+            let _ = write_pp_line(out, done as i64, prompt.len() as i64, ms);
             if stop.swap(false, Ordering::SeqCst) {
                 finish = "cancel";
                 break;
@@ -850,7 +850,7 @@ fn run_gen_leg(
                 },
             };
             if eos_ids.contains(&next) {
-                finish = "eos";
+                finish = FinishReason::Stop.as_str();
                 break;
             }
             if let Some(ref mut m) = matcher {
@@ -859,7 +859,7 @@ fn run_gen_leg(
             think.observe(next);
             cached.push(next);
             gen += 1;
-            emit!(out, "T {next}");
+            let _ = write_token_line(out, next);
             let n_now = engine.n_seen_total();
             if pool_timer.should_emit(engine.take_mem_dirty(), n_now) {
                 emit_mem_report(engine, out);
@@ -992,7 +992,7 @@ fn run_gen_leg(
                 think.observe(drafts[i]);
                 cached.push(drafts[i]);
                 gen += 1;
-                emit!(out, "T {}", drafts[i]);
+                let _ = write_token_line(out, drafts[i]);
             }
             let n_now = engine.n_seen_total();
             if pool_timer.should_emit(engine.take_mem_dirty(), n_now) {
@@ -1015,7 +1015,7 @@ fn run_gen_leg(
                 let _ = pause.observe_round(d as u32, a as u32);
             }
             if eos_at.is_some() {
-                finish = "eos";
+                finish = FinishReason::Stop.as_str();
                 break;
             }
             if gen >= max_new {
@@ -1074,20 +1074,27 @@ fn run_gen_leg(
             finish = "length";
         }
     } else if finish == "stop" {
-        finish = if pp_ok { "eos" } else { "error" };
+        finish = if pp_ok {
+            FinishReason::Stop.as_str()
+        } else {
+            FinishReason::Error.as_str()
+        };
     }
     let decode_ms = d0.elapsed().as_secs_f64() * 1e3;
-    // Field layout (the server's solo DONE parser): f[5]=draft_accepted,
-    // f[6]=draft_n, f[7]=done_reused — at eight fields the done_reused slot
-    // outranks the RESUME census, so it must carry the real reuse count (it
-    // used to be a hard zero, pinning cache_n at 0), and f[1] is the request's
-    // prompt length, not `cached.len()` (prefix + tail + generated — which
-    // overstated prompt_n as the conversation total).
-    emit!(
+    let done_reuse = if cont_on { reuse } else { 0 };
+    let _ = write_done_line(
         out,
-        "DONE {gen} {} {prompt_ms:.1} {decode_ms:.1} {finish} 0 0 {}",
-        prompt.len(),
-        if cont_on { reuse } else { 0 }
+        &DoneStats {
+            produced: gen,
+            prompt_tokens: prompt.len(),
+            prompt_ms,
+            decode_ms,
+            finish,
+            accepted: 0,
+            offered: 0,
+            reuse: done_reuse,
+            fresh: prompt.len().saturating_sub(done_reuse) as i64,
+        },
     );
     Ok(())
 }
@@ -1216,13 +1223,7 @@ fn admit_batch_slot(
             }
             done += take;
             let ms = t0.elapsed().as_secs_f64().max(1e-3) * 1e3;
-            emit!(
-                out,
-                "PP {done} {} {:.0} {:.1}",
-                tail.len(),
-                ms,
-                f64::from(done as i32) * 1e3 / ms
-            );
+            let _ = write_pp_line(out, done as i64, prompt.len() as i64, ms);
             if stop.swap(false, Ordering::SeqCst) || input.take_slot_cancel(slot) {
                 cancelled = true;
                 break;
@@ -1239,9 +1240,20 @@ fn admit_batch_slot(
             prompt.len()
         );
     }
+    let bgen_stats = |produced: i64, reason: FinishReason| DoneStats {
+        produced,
+        prompt_tokens: prompt.len(),
+        prompt_ms,
+        decode_ms: 0.0,
+        finish: reason.as_str(),
+        accepted: 0,
+        offered: 0,
+        reuse,
+        fresh: prompt.len().saturating_sub(reuse) as i64,
+    };
     if cancelled {
-        emit!(out, "DONE {n_read} {prompt_ms:.1} 0.0 cancel 0 0 {reuse}");
-        emit!(out, "BADM {slot} 0");
+        let _ = write_done_line(out, &bgen_stats(0, FinishReason::Cancel));
+        let _ = write_badm_line(out, slot, false);
         return false;
     }
     // Admission token: sample the prefill's last-row logits under the
@@ -1249,9 +1261,9 @@ fn admit_batch_slot(
     let mut logits = engine.last_logits();
     serve_softcap(&mut logits, cap);
     let Some(next) = sample_or_grammar(&logits, &rt.samp, &rt.ids, rng, rt.matcher.as_ref()) else {
-        rt.finish = "stop";
-        emit!(out, "DONE {n_read} {prompt_ms:.1} 0.0 stop 0 0 {reuse}");
-        emit!(out, "BADM {slot} 0");
+        rt.finish = FinishReason::Stop.as_str();
+        let _ = write_done_line(out, &bgen_stats(0, FinishReason::Stop));
+        let _ = write_badm_line(out, slot, false);
         return false;
     };
     if std::env::var_os("TALUS_GEMMA4_BATCH_LOG").is_some() {
@@ -1261,9 +1273,14 @@ fn admit_batch_slot(
         );
     }
     if eos_ids.contains(&next) || max_new <= 0 {
-        rt.finish = "eos";
-        emit!(out, "DONE {n_read} {prompt_ms:.1} 0.0 eos 0 0 {reuse}");
-        emit!(out, "BADM {slot} 0");
+        let reason = if max_new <= 0 {
+            FinishReason::Length
+        } else {
+            FinishReason::Stop
+        };
+        rt.finish = reason.as_str();
+        let _ = write_done_line(out, &bgen_stats(0, reason));
+        let _ = write_badm_line(out, slot, false);
         return false;
     }
     if let Some(ref mut m) = rt.matcher {
@@ -1275,9 +1292,9 @@ fn admit_batch_slot(
     if std::env::var_os("TALUS_GEMMA4_BATCH_LOG").is_some() {
         eprintln!("gemma4 batch: slot {slot} wire: T/DONE/BADM cont=1 tok={next}");
     }
-    emit!(out, "T {next}");
-    emit!(out, "DONE {n_read} {prompt_ms:.1} 0.0 stop 0 0 {reuse}");
-    emit!(out, "BADM {slot} 1");
+    let _ = write_token_line(out, next);
+    let _ = write_done_line(out, &bgen_stats(1, FinishReason::Stop));
+    let _ = write_badm_line(out, slot, true);
     rt.t_dec = std::time::Instant::now();
     true
 }
@@ -1299,25 +1316,25 @@ fn step_batch_slot(
 ) -> bool {
     engine.activate(rt.session);
     let outcome = if rt.cancelled {
-        Ok(Some("cancel"))
+        Ok(Some(FinishReason::Cancel))
     } else {
         step_inner(engine, out, slot, rt, eos_ids, cap, rng)
     };
     match outcome {
         Ok(None) => true, // still decoding
         Ok(Some(finish)) => {
-            rt.finish = finish;
+            rt.finish = finish.as_str();
             let decode_ms = rt.t_dec.elapsed().as_secs_f64() * 1e3;
-            emit!(out, "BDONE {slot} {} {finish} {decode_ms:.1}", rt.emitted);
+            let _ = write_bdone_line(out, slot, rt.emitted, finish, decode_ms, None);
             false
         }
         Err(e) => {
             // A step failure must not take the process down: close the leg
             // with a BDONE so the slot frees (the server sees finish=error).
             eprintln!("gemma4 serve: slot {slot} step failed: {e}");
-            rt.finish = "error";
+            rt.finish = FinishReason::Error.as_str();
             let decode_ms = rt.t_dec.elapsed().as_secs_f64() * 1e3;
-            emit!(out, "BDONE {slot} {} error {decode_ms:.1}", rt.emitted);
+            let _ = write_bdone_line(out, slot, rt.emitted, FinishReason::Error, decode_ms, None);
             false
         }
     }
@@ -1335,12 +1352,12 @@ fn step_inner(
     eos_ids: &[i32],
     cap: f32,
     rng: &mut Mt19937_64,
-) -> Result<Option<&'static str>> {
+) -> Result<Option<FinishReason>> {
     if rt.logits.is_none() {
         // The admission token was emitted but not yet decoded: its position's
         // logits come first.
         if engine.session_n_seen(rt.session) >= engine.session_row_cap(rt.session) {
-            return Ok(Some("length"));
+            return Ok(Some(FinishReason::Length));
         }
         let tok = rt.ids[rt.ids.len() - 1];
         let mut l = engine.decode(tok)?;
@@ -1353,12 +1370,12 @@ fn step_inner(
             let logits = rt.logits.as_ref().expect("logits cached above");
             match sample_or_grammar(logits, &rt.samp, &rt.ids, rng, rt.matcher.as_ref()) {
                 Some(id) => id,
-                None => return Ok(Some("stop")),
+                None => return Ok(Some(FinishReason::Stop)),
             }
         }
     };
     if eos_ids.contains(&next) {
-        return Ok(Some("eos"));
+        return Ok(Some(FinishReason::Stop));
     }
     if let Some(ref mut m) = rt.matcher {
         m.advance(next as u32);
@@ -1366,7 +1383,7 @@ fn step_inner(
     rt.think.observe(next);
     rt.ids.push(next);
     rt.emitted += 1;
-    emit!(out, "BT {slot} {next}");
+    let _ = write_bt_line(out, slot, next);
     if std::env::var_os("TALUS_GEMMA4_BATCH_LOG").is_some() && rt.emitted as i64 >= rt.max_new {
         eprintln!(
             "gemma4 batch: BTSEQ {slot} {:?}",
@@ -1374,10 +1391,10 @@ fn step_inner(
         );
     }
     if rt.emitted as i64 >= rt.max_new {
-        return Ok(Some("length"));
+        return Ok(Some(FinishReason::Length));
     }
     if engine.session_n_seen(rt.session) >= engine.session_row_cap(rt.session) {
-        return Ok(Some("length"));
+        return Ok(Some(FinishReason::Length));
     }
     let mut l = engine.decode(next)?;
     serve_softcap(&mut l, cap);
@@ -1394,7 +1411,7 @@ fn step_inner(
 fn retire(slots: &mut [Option<BatchSlot>], stashed: &mut [Option<Vec<i32>>], s: usize) {
     if let Some(mut rt) = slots[s].take() {
         stashed[s] =
-            (rt.finish == "eos" || rt.finish == "length").then(|| std::mem::take(&mut rt.ids));
+            (rt.finish == "stop" || rt.finish == "length").then(|| std::mem::take(&mut rt.ids));
     }
 }
 
@@ -1433,9 +1450,9 @@ fn window_pass(
         let sess = slots[s].as_ref().unwrap().session;
         if engine.session_n_seen(sess) >= engine.session_row_cap(sess) {
             if let Some(rt) = slots[s].as_mut() {
-                rt.finish = "length";
+                rt.finish = FinishReason::Length.as_str();
                 let ms = rt.t_dec.elapsed().as_secs_f64() * 1e3;
-                emit!(out, "BDONE {s} {} length {ms:.1}", rt.emitted);
+                let _ = write_bdone_line(out, s, rt.emitted, FinishReason::Length, ms, None);
             }
             retire(slots, stashed, s);
         } else {
@@ -1473,9 +1490,9 @@ fn window_pass(
         eprintln!("gemma4 serve: decode window failed: {e}");
         for &s in actives {
             if let Some(rt) = slots[s].as_mut() {
-                rt.finish = "error";
+                rt.finish = FinishReason::Error.as_str();
                 let ms = rt.t_dec.elapsed().as_secs_f64() * 1e3;
-                emit!(out, "BDONE {s} {} error {ms:.1}", rt.emitted);
+                let _ = write_bdone_line(out, s, rt.emitted, FinishReason::Error, ms, None);
             }
         }
         for &s in actives {
@@ -1501,11 +1518,11 @@ fn window_pass(
             rt.think.observe(xn);
             rt.ids.push(xn);
             rt.emitted += 1;
-            emit!(out, "BT {s} {xn}");
+            let _ = write_bt_line(out, s, xn);
             if rt.emitted as i64 >= rt.max_new {
-                rt.finish = "length";
+                rt.finish = FinishReason::Length.as_str();
                 let ms = rt.t_dec.elapsed().as_secs_f64() * 1e3;
-                emit!(out, "BDONE {s} {} length {ms:.1}", rt.emitted);
+                let _ = write_bdone_line(out, s, rt.emitted, FinishReason::Length, ms, None);
                 retire(slots, stashed, s);
                 continue;
             }
@@ -1518,18 +1535,18 @@ fn window_pass(
             None => match sample_or_grammar(scratch, &rt.samp, &rt.ids, rng, rt.matcher.as_ref()) {
                 Some(id) => id,
                 None => {
-                    rt.finish = "stop";
+                    rt.finish = FinishReason::Stop.as_str();
                     let ms = rt.t_dec.elapsed().as_secs_f64() * 1e3;
-                    emit!(out, "BDONE {s} {} stop {ms:.1}", rt.emitted);
+                    let _ = write_bdone_line(out, s, rt.emitted, FinishReason::Stop, ms, None);
                     retire(slots, stashed, s);
                     continue;
                 }
             },
         };
         if eos_ids.contains(&next) {
-            rt.finish = "eos";
+            rt.finish = FinishReason::Stop.as_str();
             let ms = rt.t_dec.elapsed().as_secs_f64() * 1e3;
-            emit!(out, "BDONE {s} {} eos {ms:.1}", rt.emitted);
+            let _ = write_bdone_line(out, s, rt.emitted, FinishReason::Stop, ms, None);
             retire(slots, stashed, s);
             continue;
         }
@@ -1539,13 +1556,13 @@ fn window_pass(
         rt.think.observe(next);
         rt.ids.push(next);
         rt.emitted += 1;
-        emit!(out, "BT {s} {next}");
+        let _ = write_bt_line(out, s, next);
         rt.pending = Some(next);
         rt.seed_emitted = true;
         if rt.emitted as i64 >= rt.max_new {
-            rt.finish = "length";
+            rt.finish = FinishReason::Length.as_str();
             let ms = rt.t_dec.elapsed().as_secs_f64() * 1e3;
-            emit!(out, "BDONE {s} {} length {ms:.1}", rt.emitted);
+            let _ = write_bdone_line(out, s, rt.emitted, FinishReason::Length, ms, None);
             retire(slots, stashed, s);
         }
     }
@@ -1607,27 +1624,27 @@ fn window_pass_mtp(
             continue;
         }
         if eos_ids.contains(&seed) {
-            rt.finish = "eos";
+            rt.finish = FinishReason::Stop.as_str();
             let ms = rt.t_dec.elapsed().as_secs_f64() * 1e3;
-            emit!(out, "BDONE {s} {} eos {ms:.1}", rt.emitted);
+            let _ = write_bdone_line(out, s, rt.emitted, FinishReason::Stop, ms, None);
             retire(slots, stashed, s);
             continue;
         }
         rt.think.observe(seed);
         rt.ids.push(seed);
         rt.emitted += 1;
-        emit!(out, "BT {s} {seed}");
+        let _ = write_bt_line(out, s, seed);
         if rt.emitted as i64 >= rt.max_new {
-            rt.finish = "length";
+            rt.finish = FinishReason::Length.as_str();
             let ms = rt.t_dec.elapsed().as_secs_f64() * 1e3;
-            emit!(out, "BDONE {s} {} length {ms:.1}", rt.emitted);
+            let _ = write_bdone_line(out, s, rt.emitted, FinishReason::Length, ms, None);
             retire(slots, stashed, s);
             continue;
         }
         if engine.session_n_seen(rt.session) >= engine.session_row_cap(rt.session) {
-            rt.finish = "length";
+            rt.finish = FinishReason::Length.as_str();
             let ms = rt.t_dec.elapsed().as_secs_f64() * 1e3;
-            emit!(out, "BDONE {s} {} length {ms:.1}", rt.emitted);
+            let _ = write_bdone_line(out, s, rt.emitted, FinishReason::Length, ms, None);
             retire(slots, stashed, s);
             continue;
         }
@@ -1675,9 +1692,9 @@ fn window_pass_mtp(
             eprintln!("gemma4 serve: draft window failed: {e}");
             for &s in &live {
                 if let Some(rt) = slots[s].as_mut() {
-                    rt.finish = "error";
+                    rt.finish = FinishReason::Error.as_str();
                     let ms = rt.t_dec.elapsed().as_secs_f64() * 1e3;
-                    emit!(out, "BDONE {s} {} error {ms:.1}", rt.emitted);
+                    let _ = write_bdone_line(out, s, rt.emitted, FinishReason::Error, ms, None);
                 }
                 retire(slots, stashed, s);
             }
@@ -1700,9 +1717,9 @@ fn window_pass_mtp(
             eprintln!("gemma4 serve: verify window failed: {e}");
             for &s in &live {
                 if let Some(rt) = slots[s].as_mut() {
-                    rt.finish = "error";
+                    rt.finish = FinishReason::Error.as_str();
                     let ms = rt.t_dec.elapsed().as_secs_f64() * 1e3;
-                    emit!(out, "BDONE {s} {} error {ms:.1}", rt.emitted);
+                    let _ = write_bdone_line(out, s, rt.emitted, FinishReason::Error, ms, None);
                 }
                 retire(slots, stashed, s);
             }
@@ -1781,7 +1798,7 @@ fn window_pass_mtp(
             rt.think.observe(tok);
             rt.ids.push(tok);
             rt.emitted += 1;
-            emit!(out, "BT {s} {tok}");
+            let _ = write_bt_line(out, s, tok);
         }
         if std::env::var_os("TALUS_GEMMA4_BATCH_LOG").is_some() {
             eprintln!(
@@ -1791,16 +1808,16 @@ fn window_pass_mtp(
         }
         if eos_ids.contains(&xn) {
             // The corrected/bonus token is EOS: never emitted, the leg ends.
-            rt.finish = "eos";
+            rt.finish = FinishReason::Stop.as_str();
             let ms = rt.t_dec.elapsed().as_secs_f64() * 1e3;
-            emit!(out, "BDONE {s} {} eos {ms:.1}", rt.emitted);
+            let _ = write_bdone_line(out, s, rt.emitted, FinishReason::Stop, ms, None);
             retire(slots, stashed, s);
             continue;
         }
         if rt.emitted as i64 >= rt.max_new {
-            rt.finish = "length";
+            rt.finish = FinishReason::Length.as_str();
             let ms = rt.t_dec.elapsed().as_secs_f64() * 1e3;
-            emit!(out, "BDONE {s} {} length {ms:.1}", rt.emitted);
+            let _ = write_bdone_line(out, s, rt.emitted, FinishReason::Length, ms, None);
             retire(slots, stashed, s);
             continue;
         }
@@ -1885,7 +1902,7 @@ fn run_gemma4_decode_round(
             if step_batch_slot(engine, &mut *out, s, &mut rt, eos_ids, cap, rng) {
                 slots[s] = Some(rt);
             } else {
-                stashed[s] = (rt.finish == "eos" || rt.finish == "length")
+                stashed[s] = (rt.finish == "stop" || rt.finish == "length")
                     .then(|| std::mem::take(&mut rt.ids));
             }
         }
@@ -2024,13 +2041,20 @@ impl Gemma4ServeBackend<'_> {
             if self.prefills[s].as_ref().is_some_and(|pf| pf.cancelled) {
                 let pf = self.prefills[s].take().expect("checked above");
                 let ms = pf.t_pp.elapsed().as_secs_f64() * 1e3;
-                emit!(
+                let plen = pf.prompt.len();
+                let _ = write_bpdone_line(
                     out,
-                    "BPDONE {s} {} {ms:.1} 0.0 cancel {}",
-                    pf.prompt.len(),
-                    pf.reuse
+                    s,
+                    &BatchPrefillDoneStats {
+                        prompt_tokens: plen,
+                        prefill_ms: ms,
+                        decode_ms: 0.0,
+                        finish: FinishReason::Cancel,
+                        reuse: pf.reuse,
+                        fresh: plen.saturating_sub(pf.reuse),
+                    },
                 );
-                emit!(out, "BPADMIT {s} 0");
+                let _ = write_bpadmit_line(out, s, false);
             }
         }
     }
@@ -2093,7 +2117,7 @@ impl talus_sched::BatchedEngineBackend for Gemma4ServeBackend<'_> {
                 if self.engine.free_session(s) {
                     self.pool_ctl.mark_freed(s);
                     self.stashed[s] = None;
-                    emit!(out, "BEVICT {s}");
+                    let _ = write_bevict_line(out, s);
                     eprintln!("gemma4: idle eviction session {s}");
                 }
             }
@@ -2146,7 +2170,7 @@ impl talus_sched::BatchedEngineBackend for Gemma4ServeBackend<'_> {
                         if self.engine.free_session(s) || had {
                             self.pool_ctl.mark_freed(s);
                             self.stashed[s] = None;
-                            emit!(out, "BEVICT {s}");
+                            let _ = write_bevict_line(out, s);
                         }
                     }
                 }
@@ -2157,7 +2181,7 @@ impl talus_sched::BatchedEngineBackend for Gemma4ServeBackend<'_> {
                     self.solo_cached.clear();
                 }
                 self.engine.clear_conv_cache();
-                emit!(out, "EVICTED");
+                let _ = write_evict_reply(out, false);
                 Ok(true)
             }
             SlotCommand::Shrink {
@@ -2237,7 +2261,7 @@ impl talus_sched::BatchedEngineBackend for Gemma4ServeBackend<'_> {
                                         freed = freed.saturating_add(delta);
                                         self.pool_ctl.mark_freed(s);
                                         self.stashed[s] = None;
-                                        emit!(out, "BEVICT {s}");
+                                        let _ = write_bevict_line(out, s);
                                         pool_changed = true;
                                         mem_changed = true;
                                     }
@@ -2396,7 +2420,7 @@ impl talus_sched::BatchedEngineBackend for Gemma4ServeBackend<'_> {
                 let req = match Self::parse_request_kv(rest, true) {
                     Ok(v) => v,
                     Err(msg) => {
-                        emit!(out, "ERR BPREFILL: {msg}");
+                        let _ = write_slot_err_line(out, 0, false, &format!("BPREFILL: {msg}"));
                         return Ok(true);
                     }
                 };
@@ -2405,11 +2429,11 @@ impl talus_sched::BatchedEngineBackend for Gemma4ServeBackend<'_> {
                     self.interleaver.set_decode_share(share);
                 }
                 if slot >= self.n_slots {
-                    emit!(out, "BPERR {slot} slot out of range");
+                    let _ = write_bp_err_line(out, slot, "slot out of range");
                     return Ok(true);
                 }
                 if self.slots[slot].is_some() || self.prefills[slot].is_some() {
-                    emit!(out, "BPERR {slot} slot busy");
+                    let _ = write_bp_err_line(out, slot, "slot busy");
                     return Ok(true);
                 }
                 let matcher = match GrammarCtx::compile_lazy(
@@ -2421,22 +2445,25 @@ impl talus_sched::BatchedEngineBackend for Gemma4ServeBackend<'_> {
                 ) {
                     Ok(m) => m,
                     Err(e) => {
-                        emit!(out, "BPERR {slot} {e}");
+                        let _ = write_bp_err_line(out, slot, &e);
                         return Ok(true);
                     }
                 };
                 if let Err(e) = self.engine.ensure_session(slot) {
-                    emit!(out, "BPERR {slot} {e}");
+                    let _ = write_bp_err_line(out, slot, &e.to_string());
                     return Ok(true);
                 }
                 self.engine.activate(slot);
                 let row_cap = self.engine.session_row_cap(slot);
                 let prompt = req.prompt;
                 if prompt.len() > row_cap {
-                    emit!(
+                    let _ = write_bp_err_line(
                         out,
-                        "BPERR {slot} KV pool full: slot {slot} prompt ({} tokens) exceeds session cap ({row_cap}); increase --kv-pool-tokens or TALUS_GEMMA4_SLOT_CTX",
-                        prompt.len()
+                        slot,
+                        &format!(
+                            "KV pool full: slot {slot} prompt ({} tokens) exceeds session cap ({row_cap}); increase --kv-pool-tokens or TALUS_GEMMA4_SLOT_CTX",
+                            prompt.len()
+                        ),
                     );
                     return Ok(true);
                 }
@@ -2475,9 +2502,9 @@ impl talus_sched::BatchedEngineBackend for Gemma4ServeBackend<'_> {
                     }
                 };
                 self.input.clear_slot_cancel(slot);
-                emit!(out, "BPRESUME {slot} {start}");
+                let _ = write_bpresume_line(out, slot, start);
                 if start > 0 {
-                    emit!(out, "BPP {slot} {start} {} 0.0 0.0", prompt.len());
+                    let _ = write_bpp_line(out, slot, start, prompt.len(), 0.0, start);
                 }
                 self.prefills[slot] = Some(Gemma4PendingPrefill {
                     prompt,
@@ -2607,7 +2634,7 @@ impl talus_sched::BatchedEngineBackend for Gemma4ServeBackend<'_> {
                 self.engine.clear_vision();
                 if cont {
                     self.slots[slot] = Some(rt);
-                } else if rt.finish == "eos" || rt.finish == "length" {
+                } else if rt.finish == "stop" || rt.finish == "length" {
                     self.stashed[slot] = Some(rt.ids);
                 }
                 Ok(true)
@@ -2749,13 +2776,20 @@ impl talus_sched::BatchedEngineBackend for Gemma4ServeBackend<'_> {
             let mut pf = self.prefills[pick_s].take().unwrap();
             if pf.cancelled || self.input.take_slot_cancel(pick_s) {
                 let ms = pf.t_pp.elapsed().as_secs_f64() * 1e3;
-                emit!(
+                let plen = pf.prompt.len();
+                let _ = write_bpdone_line(
                     out,
-                    "BPDONE {pick_s} {} {ms:.1} 0.0 cancel {}",
-                    pf.prompt.len(),
-                    pf.reuse
+                    pick_s,
+                    &BatchPrefillDoneStats {
+                        prompt_tokens: plen,
+                        prefill_ms: ms,
+                        decode_ms: 0.0,
+                        finish: FinishReason::Cancel,
+                        reuse: pf.reuse,
+                        fresh: plen.saturating_sub(pf.reuse),
+                    },
                 );
-                emit!(out, "BPADMIT {pick_s} 0");
+                let _ = write_bpadmit_line(out, pick_s, false);
                 return Ok(());
             }
             let plen = pf.prompt.len();
@@ -2836,16 +2870,13 @@ impl talus_sched::BatchedEngineBackend for Gemma4ServeBackend<'_> {
                         let step_ms =
                             (t_chunk.elapsed().as_secs_f64() * 1e3 - decode_in_chunk_ms).max(0.0);
                         pf.pf_ms += step_ms;
-                        let tps = if pf.pf_ms > 0.0 {
-                            (pf.tail_off as f64) * 1e3 / pf.pf_ms
-                        } else {
-                            0.0
-                        };
-                        emit!(
+                        let _ = write_bpp_line(
                             out,
-                            "BPP {pick_s} {} {plen} {:.1} {tps:.1}",
+                            pick_s,
                             pf.start + pf.tail_off,
-                            pf.pf_ms
+                            plen,
+                            pf.pf_ms,
+                            pf.start,
                         );
                         let still_dec = self.slots.iter().any(|s| s.is_some());
                         let credit_pf_ms = outcome.unyielded_tail_ms.unwrap_or(step_ms);
@@ -2862,18 +2893,25 @@ impl talus_sched::BatchedEngineBackend for Gemma4ServeBackend<'_> {
 
             if pf.cancelled || self.input.take_slot_cancel(pick_s) {
                 let ms = pf.t_pp.elapsed().as_secs_f64() * 1e3;
-                emit!(
+                let _ = write_bpdone_line(
                     out,
-                    "BPDONE {pick_s} {plen} {ms:.1} 0.0 cancel {}",
-                    pf.reuse
+                    pick_s,
+                    &BatchPrefillDoneStats {
+                        prompt_tokens: plen,
+                        prefill_ms: ms,
+                        decode_ms: 0.0,
+                        finish: FinishReason::Cancel,
+                        reuse: pf.reuse,
+                        fresh: plen.saturating_sub(pf.reuse),
+                    },
                 );
-                emit!(out, "BPADMIT {pick_s} 0");
+                let _ = write_bpadmit_line(out, pick_s, false);
                 return Ok(());
             }
 
             match step_res {
                 Err(e) => {
-                    emit!(out, "BPERR {pick_s} {e}");
+                    let _ = write_bp_err_line(out, pick_s, &e);
                 }
                 Ok(false) => {
                     self.prefills[pick_s] = Some(pf);
@@ -2895,23 +2933,43 @@ impl talus_sched::BatchedEngineBackend for Gemma4ServeBackend<'_> {
                         &mut self.rng,
                         matcher.as_ref(),
                     );
+                    let fresh = plen.saturating_sub(pf.reuse);
                     let Some(next) = picked else {
-                        emit!(
+                        let _ = write_bpdone_line(
                             out,
-                            "BPDONE {pick_s} {plen} {prompt_ms:.1} 0.0 stop {}",
-                            pf.reuse
+                            pick_s,
+                            &BatchPrefillDoneStats {
+                                prompt_tokens: plen,
+                                prefill_ms: prompt_ms,
+                                decode_ms: 0.0,
+                                finish: FinishReason::Stop,
+                                reuse: pf.reuse,
+                                fresh,
+                            },
                         );
-                        emit!(out, "BPADMIT {pick_s} 0");
+                        let _ = write_bpadmit_line(out, pick_s, false);
                         self.stashed[pick_s] = Some(pf.prompt);
                         return Ok(());
                     };
                     if self.eos_ids.contains(&next) || pf.max_new <= 0 {
-                        emit!(
+                        let finish = if pf.max_new <= 0 {
+                            FinishReason::Length
+                        } else {
+                            FinishReason::Stop
+                        };
+                        let _ = write_bpdone_line(
                             out,
-                            "BPDONE {pick_s} {plen} {prompt_ms:.1} 0.0 eos {}",
-                            pf.reuse
+                            pick_s,
+                            &BatchPrefillDoneStats {
+                                prompt_tokens: plen,
+                                prefill_ms: prompt_ms,
+                                decode_ms: 0.0,
+                                finish,
+                                reuse: pf.reuse,
+                                fresh,
+                            },
                         );
-                        emit!(out, "BPADMIT {pick_s} 0");
+                        let _ = write_bpadmit_line(out, pick_s, false);
                         self.stashed[pick_s] = Some(pf.prompt);
                     } else {
                         if let Some(ref mut m) = matcher {
@@ -2921,23 +2979,37 @@ impl talus_sched::BatchedEngineBackend for Gemma4ServeBackend<'_> {
                         think.observe(next);
                         let mut ids = pf.prompt;
                         ids.push(next);
-                        emit!(out, "BPT {pick_s} {next}");
+                        let _ = write_bpt_line(out, pick_s, next);
                         let finished_now = pf.max_new <= 1;
                         if finished_now {
-                            emit!(
+                            let _ = write_bpdone_line(
                                 out,
-                                "BPDONE {pick_s} {plen} {prompt_ms:.1} 0.0 length {}",
-                                pf.reuse
+                                pick_s,
+                                &BatchPrefillDoneStats {
+                                    prompt_tokens: plen,
+                                    prefill_ms: prompt_ms,
+                                    decode_ms: 0.0,
+                                    finish: FinishReason::Length,
+                                    reuse: pf.reuse,
+                                    fresh,
+                                },
                             );
-                            emit!(out, "BPADMIT {pick_s} 0");
+                            let _ = write_bpadmit_line(out, pick_s, false);
                             self.stashed[pick_s] = Some(ids);
                         } else {
-                            emit!(
+                            let _ = write_bpdone_line(
                                 out,
-                                "BPDONE {pick_s} {plen} {prompt_ms:.1} 0.0 stop {}",
-                                pf.reuse
+                                pick_s,
+                                &BatchPrefillDoneStats {
+                                    prompt_tokens: plen,
+                                    prefill_ms: prompt_ms,
+                                    decode_ms: 0.0,
+                                    finish: FinishReason::Stop,
+                                    reuse: pf.reuse,
+                                    fresh,
+                                },
                             );
-                            emit!(out, "BPADMIT {pick_s} 1");
+                            let _ = write_bpadmit_line(out, pick_s, true);
                             self.slots[pick_s] = Some(BatchSlot {
                                 session: pick_s,
                                 ids,
