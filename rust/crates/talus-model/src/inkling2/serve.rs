@@ -11,6 +11,7 @@ use std::time::Instant;
 
 use hip_sys::{hipStreamCreate, hipStreamDestroy, hipStream_t};
 use talus_core_api::KvFormat;
+use talus_mem::kv::{parse_kv_arg, KvConfig};
 use talus_mem::probe::{parse_meminfo, probe_mem_figures};
 use talus_sched::write_mem_line;
 use talus_sched::{
@@ -37,7 +38,7 @@ use crate::inkling2::engine::{
     Inkling2Engine, Inkling2Options, MAX_BATCH_SLOTS, MAX_VERIFY_TOKENS,
 };
 use crate::inkling2::feag3::FEAG3_MAX_DRAFT_K;
-use crate::inkling2::ffi::{Tki, TKI_KV_F16};
+use crate::inkling2::ffi::Tki;
 use crate::inkling2::vision::{Inkling2Vision, Inkling2VisionPic};
 
 #[derive(Debug, Clone)]
@@ -46,10 +47,8 @@ struct Inkling2Cli {
     max_context: usize,
     max_chunk: usize,
     batch: usize,
-    kv_pool_tokens: usize,
-    kv_grow: bool,
+    kv_config: KvConfig,
     kv_format: i32,
-    kv_idle_evict_s: u64,
     conv_cache_mib: usize,
     conv_cache_slots: usize,
     dspark: Option<PathBuf>,
@@ -70,10 +69,7 @@ fn parse_args(argv: &[String]) -> Result<Inkling2Cli, String> {
     let mut max_context: usize = 32768;
     let mut max_chunk: usize = 512;
     let mut batch: usize = 1;
-    let mut kv_pool_tokens: usize = 0;
-    let mut kv_grow: bool = true;
-    let mut kv_format: i32 = TKI_KV_F16;
-    let mut kv_idle_evict_s: u64 = 0;
+    let mut kv_config = KvConfig::default();
     let mut conv_cache_mib: usize = std::env::var("TALUS_CONV_CACHE_MIB")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -138,32 +134,7 @@ fn parse_args(argv: &[String]) -> Result<Inkling2Cli, String> {
                     .map_err(|_| format!("talus-inkling2: invalid {a}: {v}"))?
                     .clamp(1, MAX_BATCH_SLOTS);
             }
-            "--kv-pool-tokens" => {
-                let v = next(&mut i, a)?;
-                kv_pool_tokens = v
-                    .trim()
-                    .parse()
-                    .map_err(|_| format!("talus-inkling2: invalid {a}: {v}"))?;
-            }
-            "--kv-grow" => kv_grow = true,
-            "--no-kv-grow" => kv_grow = false,
-            "--kv" => {
-                let v = next(&mut i, a)?;
-                let parsed = KvFormat::parse(&v).map_err(|e| format!("talus-inkling2: {e}"))?;
-                kv_format = parsed.tki_abi_id().ok_or_else(|| {
-                    format!(
-                        "talus-inkling2: unsupported --kv format '{}' (expected fp16|int8|q4_0|rht_k4v4|rht_k4v2|rht_k2v2)",
-                        parsed.as_str()
-                    )
-                })?;
-            }
-            "--kv-idle-evict" => {
-                let v = next(&mut i, a)?;
-                kv_idle_evict_s = v
-                    .trim()
-                    .parse()
-                    .map_err(|_| format!("talus-inkling2: invalid {a}: {v}"))?;
-            }
+            _ if parse_kv_arg("talus-inkling2", argv, &mut i, &mut kv_config)? => {}
             "--mmproj" => {
                 mmproj = Some(PathBuf::from(next(&mut i, a)?));
             }
@@ -267,15 +238,32 @@ fn parse_args(argv: &[String]) -> Result<Inkling2Cli, String> {
 
     let model =
         model.ok_or_else(|| "talus-inkling2: --model <path.gguf> is required".to_string())?;
+    let kv_fmt_enum = kv_config.format_or(KvFormat::F16);
+    kv_config.validate_format(
+        "talus-inkling2",
+        &[
+            KvFormat::F16,
+            KvFormat::Int8,
+            KvFormat::Q4,
+            KvFormat::RhtK4V4,
+            KvFormat::RhtK4V2,
+            KvFormat::RhtK2V2,
+        ],
+        false,
+    )?;
+    let kv_format = kv_fmt_enum.tki_abi_id().ok_or_else(|| {
+        format!(
+            "talus-inkling2: unsupported --kv format '{}'",
+            kv_fmt_enum.as_str()
+        )
+    })?;
     Ok(Inkling2Cli {
         model,
         max_context,
         max_chunk,
         batch,
-        kv_pool_tokens,
-        kv_grow,
+        kv_config,
         kv_format,
-        kv_idle_evict_s,
         conv_cache_mib,
         conv_cache_slots,
         dspark: if no_spec { None } else { dspark },
@@ -1633,17 +1621,9 @@ impl EngineCore for Inkling2Core {
     }
 
     fn pool_report(&self) -> (u64, u64, u64, Vec<u64>, u64) {
-        let cells = if self.eng.opts.kv_pool_tokens > 0 {
-            self.eng.opts.kv_pool_tokens as u64
-        } else {
-            (self.eng.opts.max_ctx * self.eng.sessions.len()) as u64
-        };
-        let used: u64 = self.eng.sessions.iter().map(|s| s.n_seen as u64).sum();
-        let free = cells.saturating_sub(used);
-        let slots: Vec<u64> = self.eng.sessions.iter().map(|s| s.n_seen as u64).collect();
-        let main = slots.first().copied().unwrap_or(0);
+        let p = self.eng.kv_pool_figures();
         let kv_mib = (self.eng.mem_figures().kv / (1024 * 1024)) as u64;
-        (cells, free, main, slots, kv_mib)
+        (p.cells, p.free, p.main, p.slots, kv_mib)
     }
 
     fn total_tokens(&self) -> usize {
@@ -1651,11 +1631,7 @@ impl EngineCore for Inkling2Core {
     }
 
     fn kv_pool_tokens(&self) -> usize {
-        if self.eng.opts.kv_pool_tokens > 0 {
-            self.eng.opts.kv_pool_tokens
-        } else {
-            self.eng.opts.max_ctx * self.eng.sessions.len()
-        }
+        self.eng.kv_ledger.pool_tokens()
     }
 
     fn slot_kv_tokens(&self, id: SlotId) -> usize {
@@ -2048,44 +2024,71 @@ impl EngineCore for Inkling2Core {
     }
 
     fn evict_now(&mut self, busy: &[bool]) -> (bool, Vec<usize>, Option<String>) {
-        if busy.iter().any(|&b| b) {
-            return (true, Vec::new(), None);
+        let (any_busy, evicted) = self.eng.evict_now_idle(busy);
+        let vrow = if !any_busy {
+            let _ = self.eng.conv_cache.clear();
+            self.vision_worker
+                .as_ref()
+                .map(Inkling2VisionWorker::clear_sync)
+        } else {
+            None
+        };
+        if !evicted.is_empty() || vrow.is_some() {
+            self.mem_dirty = true;
         }
-        let (evicted, _) = self.eng.shrink_idle(0, busy);
-        let _ = self.eng.conv_cache.clear();
-        let vrow = self
-            .vision_worker
-            .as_ref()
-            .map(Inkling2VisionWorker::clear_sync);
-        self.mem_dirty = true;
-        (false, evicted, vrow)
+        (any_busy, evicted, vrow)
     }
 
     fn shrink(
         &mut self,
         target_bytes: u64,
-        _classes: &str,
+        classes: &str,
         busy: &[bool],
     ) -> (u64, u64, Vec<usize>, Option<String>) {
-        self.eng.drop_graphs();
+        use talus_mem::pressure::{resolve_shrink_classes, trim_host_heap, ShedClass};
+
+        let want_classes = resolve_shrink_classes(classes);
         let mut freed = 0usize;
-        let vrow = self.vision_worker.as_ref().and_then(|vw| {
-            let (vf, line) = vw.trim_sync((target_bytes as usize).saturating_sub(freed));
-            freed += vf;
-            (vf > 0).then_some(line)
-        });
-        let rem_cc = (target_bytes as usize).saturating_sub(freed);
-        if target_bytes == 0 || rem_cc > 0 {
-            freed += self.eng.conv_cache.evict_unpinned_bytes(rem_cc);
+        let mut evicted = Vec::new();
+        let mut vrow = None;
+        for cls in want_classes {
+            if target_bytes > 0 && freed as u64 >= target_bytes {
+                break;
+            }
+            let rem = if target_bytes == 0 {
+                0
+            } else {
+                (target_bytes as usize).saturating_sub(freed)
+            };
+            match cls {
+                ShedClass::TransientArenas => {
+                    freed = freed.saturating_add(trim_host_heap() as usize);
+                }
+                ShedClass::DecodeGraphs => {
+                    self.eng.drop_graphs();
+                }
+                ShedClass::VisionCache => {
+                    if !busy.iter().any(|&b| b) {
+                        if let Some(vw) = self.vision_worker.as_ref() {
+                            let (vf, line) = vw.trim_sync(rem);
+                            freed = freed.saturating_add(vf);
+                            if vf > 0 {
+                                vrow = Some(line);
+                            }
+                        }
+                    }
+                }
+                ShedClass::PromptCacheRam => {
+                    freed = freed.saturating_add(self.eng.conv_cache.evict_unpinned_bytes(rem));
+                }
+                ShedClass::KvPoolIdle => {
+                    let (ev, kv_freed) = self.eng.shrink_idle(rem, busy);
+                    freed = freed.saturating_add(kv_freed);
+                    evicted.extend(ev);
+                }
+                ShedClass::ExpertCache | ShedClass::PromptSnapshots => {}
+            }
         }
-        let rem = (target_bytes as usize).saturating_sub(freed);
-        let evicted = if target_bytes == 0 || rem > 0 {
-            let (ev, kv_freed) = self.eng.shrink_idle(rem, busy);
-            freed += kv_freed;
-            ev
-        } else {
-            Vec::new()
-        };
         let avail = std::fs::read_to_string("/proc/meminfo")
             .ok()
             .and_then(|s| parse_meminfo(&s))
@@ -2200,10 +2203,11 @@ pub fn run(argv: &[String], parse_ids: fn(&str) -> std::result::Result<Vec<i32>,
         max_ctx: cli.max_context,
         max_chunk: cli.max_chunk,
         batch_slots: cli.batch,
-        kv_pool_tokens: cli.kv_pool_tokens,
-        kv_grow: cli.kv_grow,
+        kv_pool_tokens: cli.kv_config.pool_tokens,
+        kv_grow: cli.kv_config.elastic_grow(),
         kv_format: cli.kv_format,
-        kv_idle_evict_s: cli.kv_idle_evict_s,
+        kv_idle_evict_s: cli.kv_config.idle_evict_s,
+        kv_config: Some(cli.kv_config.clone()),
         conv_cache_mib: cli.conv_cache_mib,
         conv_cache_slots: cli.conv_cache_slots,
         dspark_path: cli.dspark.clone(),

@@ -24,7 +24,8 @@ use talus_core_api::{CoreError, QuantType, Result, StreamHandle};
 use talus_hip::DevBuf;
 use talus_kernels::{quant_type_to_tk, FfiKernelBackend};
 use talus_kernels_sys::*;
-use talus_mem::kv_pool::SessionPoolController;
+use talus_mem::kv::{KvConfig, KvPoolLedger, KvStorageBackend};
+use talus_mem::kv_pool::PoolFigures;
 use talus_mem::probe::conversation_mem_available;
 use talus_spec::sampling::{Mt19937_64, SampCfg};
 use talus_spec::tree::SpecTree;
@@ -167,6 +168,8 @@ pub struct Inkling2Options {
     pub kv_grow: bool,
     pub kv_format: i32, // TKI_KV_F16 or TKI_KV_INT8
     pub kv_idle_evict_s: u64,
+    /// Optional unified KV config; when `Some`, overrides the legacy scalar KV fields above.
+    pub kv_config: Option<KvConfig>,
     pub conv_cache_mib: usize,
     pub conv_cache_slots: usize,
     pub dspark_path: Option<PathBuf>,
@@ -183,9 +186,27 @@ impl Default for Inkling2Options {
             kv_grow: true,
             kv_format: TKI_KV_F16,
             kv_idle_evict_s: 0,
+            kv_config: None,
             conv_cache_mib: 2048,
             conv_cache_slots: 4,
             dspark_path: None,
+        }
+    }
+}
+
+impl Inkling2Options {
+    /// Returns the unified [`KvConfig`] governing this engine instance.
+    pub fn effective_kv_config(&self) -> KvConfig {
+        if let Some(ref cfg) = self.kv_config {
+            return cfg.clone();
+        }
+        KvConfig {
+            format: Some(KvFormat::from_tki_abi(self.kv_format)),
+            format_explicit: true,
+            pool_tokens: self.kv_pool_tokens,
+            grow: Some(self.kv_grow),
+            idle_evict_s: self.kv_idle_evict_s,
+            ..KvConfig::default()
         }
     }
 }
@@ -382,12 +403,18 @@ impl Inkling2Session {
         }
     }
 
-    fn alloc_base(&mut self, meta: &Inkling2Meta, init_global: usize, kv_fmt: i32) -> Result<bool> {
+    fn alloc_base_exact(
+        &mut self,
+        meta: &Inkling2Meta,
+        init_global_cap: usize,
+        kv_fmt: i32,
+        stream: hipStream_t,
+    ) -> Result<bool> {
         if self.allocated {
             return Ok(false);
         }
         let geom = inkling2_kv_geometry(meta, self.kv.swa_ring, kv_fmt);
-        let _ = self.kv.alloc_base(geom, init_global, INITIAL_KV_ROWS)?;
+        let _ = self.kv.alloc_base_exact(geom, init_global_cap, stream)?;
 
         let kv_dim = meta.kv_dim();
         let d = meta.hidden;
@@ -414,17 +441,18 @@ impl Inkling2Session {
         Ok(true)
     }
 
-    fn ensure_global_cap(
+    fn resize_global_cap(
         &mut self,
         meta: &Inkling2Meta,
-        need: usize,
+        new_cap: usize,
+        copy_rows: usize,
         kv_fmt: i32,
         stream: hipStream_t,
     ) -> Result<bool> {
         let geom = inkling2_kv_geometry(meta, self.kv.swa_ring, kv_fmt);
         let grew = self
             .kv
-            .ensure_global_cap(geom, need, INITIAL_KV_ROWS, stream)?;
+            .resize_global_cap(geom, new_cap, copy_rows, stream)?;
         self.kv_bytes = self.kv.kv_bytes + self.sc_bytes;
         Ok(grew)
     }
@@ -989,6 +1017,70 @@ struct VisitYieldCtx<'a> {
     on_yield: &'a mut dyn FnMut(&mut Inkling2Engine, f64) -> Result<(f64, bool)>,
 }
 
+/// Thin [`KvStorageBackend`] adapter over `Inkling2Session` slices.
+struct Inkling2KvBackend<'a> {
+    sessions: &'a mut [Inkling2Session],
+    meta: &'a Inkling2Meta,
+    kv_format: i32,
+    stream: hipStream_t,
+}
+
+impl KvStorageBackend for Inkling2KvBackend<'_> {
+    fn align_rows(&self) -> usize {
+        256
+    }
+
+    fn slot_count(&self) -> usize {
+        self.sessions.len()
+    }
+
+    fn slot_cap_rows(&self, slot: usize) -> usize {
+        if self.sessions[slot].allocated {
+            self.sessions[slot].kv.global_cap
+        } else {
+            0
+        }
+    }
+
+    fn resize_slot(&mut self, slot: usize, new_cap: usize, copy_rows: usize) -> Result<()> {
+        let sess = &mut self.sessions[slot];
+        if !sess.allocated {
+            let _ = sess.alloc_base_exact(self.meta, new_cap, self.kv_format, self.stream)?;
+        } else {
+            let _ =
+                sess.resize_global_cap(self.meta, new_cap, copy_rows, self.kv_format, self.stream)?;
+        }
+        Ok(())
+    }
+
+    fn shrink_slot(&mut self, slot: usize, keep_rows: usize) -> Result<u64> {
+        if keep_rows == 0 {
+            return Ok(self.sessions[slot].release() as u64);
+        }
+        let before = self.sessions[slot].kv_bytes as u64;
+        let _ = self.sessions[slot].resize_global_cap(
+            self.meta,
+            keep_rows,
+            keep_rows,
+            self.kv_format,
+            self.stream,
+        )?;
+        Ok(before.saturating_sub(self.sessions[slot].kv_bytes as u64))
+    }
+
+    fn swap_slots(&mut self, a: usize, b: usize) -> bool {
+        if a == b || a >= self.sessions.len() || b >= self.sessions.len() {
+            return false;
+        }
+        self.sessions.swap(a, b);
+        true
+    }
+
+    fn resident_bytes(&self) -> u64 {
+        self.sessions.iter().map(|s| s.kv_bytes as u64).sum()
+    }
+}
+
 pub struct Inkling2Engine {
     pub opts: Inkling2Options,
     pub weights: Inkling2Weights,
@@ -1001,7 +1093,7 @@ pub struct Inkling2Engine {
     verify_tree_graphs: HashMap<(usize, usize), hipGraphExec_t>,
     use_graphs: bool,
     pub sessions: Vec<Inkling2Session>,
-    pub pool_ctrl: SessionPoolController,
+    pub kv_ledger: KvPoolLedger,
     pub conv_cache: ConversationCache<Inkling2ParkedState>,
     pub dspark: Option<Inkling2Drafter>,
     fv51_npu: Option<Fv51NpuState>,
@@ -1065,16 +1157,20 @@ impl Inkling2Engine {
         // Size the SWA ring >= swa_win + max_t (next power of two) so a chunked prefill or
         // speculative verify write never overwrites past slots still inside the SWA attention window.
         let swa_ring = (weights.meta.swa_win.max(1024) + max_t).next_power_of_two();
-        let sessions = (0..n_sess)
+        let mut sessions: Vec<Inkling2Session> = (0..n_sess)
             .map(|_| Inkling2Session::empty(swa_ring))
             .collect();
-        let pool_tokens = if opts.kv_pool_tokens > 0 {
-            opts.kv_pool_tokens
-        } else {
-            opts.max_ctx * n_sess
-        };
-        let cap_limits = vec![opts.max_ctx; n_sess];
-        let pool_ctrl = SessionPoolController::new(pool_tokens, opts.kv_idle_evict_s, &cap_limits);
+        let kv_cfg = opts.effective_kv_config();
+        let mut kv_ledger = KvPoolLedger::new(kv_cfg, opts.max_ctx, n_sess);
+        {
+            let mut kv_backend = Inkling2KvBackend {
+                sessions: &mut sessions,
+                meta: &weights.meta,
+                kv_format: opts.kv_format,
+                stream,
+            };
+            kv_ledger.init_alloc(&mut kv_backend)?;
+        }
         let conv_cache = ConversationCache::new(ConvCacheConfig {
             max_bytes: opts.conv_cache_mib.saturating_mul(1024 * 1024),
             max_slots: opts.conv_cache_slots,
@@ -1128,7 +1224,7 @@ impl Inkling2Engine {
             verify_tree_graphs: HashMap::new(),
             use_graphs,
             sessions,
-            pool_ctrl,
+            kv_ledger,
             conv_cache,
             dspark,
             fv51_npu,
@@ -1214,59 +1310,106 @@ impl Inkling2Engine {
         Ok(())
     }
 
-    /// Reclaim idle unpinned sessions' KV + ShortConv GPU memory (`SHRINK` / idle eviction).
+    /// Ensures `slot` can hold at least `needed_rows` via the unified [`KvPoolLedger`].
+    /// Returns `Ok(true)` if buffers were allocated or resized (callers invalidate HIP graphs).
+    pub fn ensure_slot_kv(
+        &mut self,
+        slot: usize,
+        needed_rows: usize,
+        copy_rows: usize,
+        busy: &[bool],
+    ) -> Result<bool> {
+        let mut backend = Inkling2KvBackend {
+            sessions: &mut self.sessions,
+            meta: &self.weights.meta,
+            kv_format: self.opts.kv_format,
+            stream: self.stream,
+        };
+        let out = self.kv_ledger.ensure_capacity(
+            &mut backend,
+            slot,
+            needed_rows,
+            copy_rows,
+            busy,
+            |_, _| {},
+        )?;
+        self.kv_ledger.set_used(slot, needed_rows);
+        if out.resized || !out.evicted.is_empty() {
+            self.drop_graphs();
+        }
+        Ok(out.resized)
+    }
+
+    /// Canonical `POOL` gauge figures in allocated capacity rows.
+    pub fn kv_pool_figures(&self) -> PoolFigures {
+        let backend_caps: Vec<usize> = self
+            .sessions
+            .iter()
+            .map(|s| if s.allocated { s.kv.global_cap } else { 0 })
+            .collect();
+        let cells = self.kv_ledger.pool_tokens() as u64;
+        let slots: Vec<u64> = backend_caps.into_iter().map(|c| c as u64).collect();
+        let used: u64 = slots.iter().copied().sum();
+        PoolFigures {
+            cells,
+            free: cells.saturating_sub(used),
+            main: slots.first().copied().unwrap_or(0),
+            slots,
+        }
+    }
+
+    /// Reclaim idle unpinned sessions' KV + ShortConv GPU memory (`SHRINK` / co-residency).
     pub fn shrink_idle(
         &mut self,
         target_bytes: usize,
         active_mask: &[bool],
     ) -> (Vec<usize>, usize) {
-        let mut order: Vec<(usize, Instant)> = self
-            .sessions
-            .iter()
-            .enumerate()
-            .filter(|(i, s)| {
-                s.allocated && !s.pinned && !active_mask.get(*i).copied().unwrap_or(false)
-            })
-            .map(|(i, s)| (i, s.last_used))
-            .collect();
-        order.sort_by_key(|(_, ts)| *ts);
-
-        let mut evicted = Vec::new();
-        let mut freed = 0usize;
-        for (idx, _) in order {
-            if target_bytes > 0 && freed >= target_bytes {
-                break;
-            }
-            let f = self.sessions[idx].release();
-            if f > 0 {
-                freed += f;
-                evicted.push(idx);
-            }
-        }
+        let (evicted, freed) = {
+            let mut backend = Inkling2KvBackend {
+                sessions: &mut self.sessions,
+                meta: &self.weights.meta,
+                kv_format: self.opts.kv_format,
+                stream: self.stream,
+            };
+            self.kv_ledger
+                .shrink(&mut backend, target_bytes as u64, active_mask, |_, _| {})
+        };
         if !evicted.is_empty() {
             self.drop_graphs();
         }
-        (evicted, freed)
+        (evicted, freed as usize)
+    }
+
+    /// Explicit `EVICT`/`BEVICT`: evicts all idle unpinned sessions even if siblings are busy.
+    pub fn evict_now_idle(&mut self, active_mask: &[bool]) -> (bool, Vec<usize>) {
+        let (any_busy, evicted) = {
+            let mut backend = Inkling2KvBackend {
+                sessions: &mut self.sessions,
+                meta: &self.weights.meta,
+                kv_format: self.opts.kv_format,
+                stream: self.stream,
+            };
+            self.kv_ledger
+                .evict_now(&mut backend, active_mask, |_, _| {})
+        };
+        if !evicted.is_empty() {
+            self.drop_graphs();
+        }
+        (any_busy, evicted)
     }
 
     /// Evict idle sessions older than `idle_evict_s`.
     pub fn evict_expired_idle(&mut self, active_mask: &[bool]) -> Vec<usize> {
-        let secs = self.opts.kv_idle_evict_s;
-        if secs == 0 {
-            return Vec::new();
-        }
-        let now = Instant::now();
-        let mut evicted = Vec::new();
-        for (i, s) in self.sessions.iter_mut().enumerate() {
-            if s.allocated
-                && !s.pinned
-                && !active_mask.get(i).copied().unwrap_or(false)
-                && now.duration_since(s.last_used).as_secs() >= secs
-            {
-                s.release();
-                evicted.push(i);
-            }
-        }
+        let evicted = {
+            let mut backend = Inkling2KvBackend {
+                sessions: &mut self.sessions,
+                meta: &self.weights.meta,
+                kv_format: self.opts.kv_format,
+                stream: self.stream,
+            };
+            self.kv_ledger
+                .evict_idle(&mut backend, Instant::now(), active_mask, |_, _| {})
+        };
         if !evicted.is_empty() {
             self.drop_graphs();
         }
@@ -1347,10 +1490,7 @@ impl Inkling2Engine {
             return Err(invalid(format!("slot {slot} out of range")));
         }
         self.drop_graphs();
-        let meta = &self.weights.meta;
-        let init_g = st.n_seen.max(INITIAL_KV_ROWS);
-        self.sessions[slot].alloc_base(meta, init_g, self.opts.kv_format)?;
-        self.sessions[slot].ensure_global_cap(meta, st.n_seen, self.opts.kv_format, self.stream)?;
+        let _ = self.ensure_slot_kv(slot, st.n_seen.max(1), 0, &[])?;
         let h2d = |dst: &DevBuf, src: &[u8]| -> Result<()> {
             if !src.is_empty() {
                 unsafe {
@@ -1752,22 +1892,7 @@ impl Inkling2Engine {
         let meta = self.weights.meta.clone();
         let pos0 = self.sessions[slot].n_seen;
         let end_pos = pos0 + t_len;
-        if end_pos > self.opts.max_ctx {
-            return Err(invalid(format!(
-                "KV pool full: pos {end_pos} exceeds max_ctx {}",
-                self.opts.max_ctx
-            )));
-        }
-        let alloced = self.sessions[slot].alloc_base(&meta, end_pos, self.opts.kv_format)?;
-        let grew = self.sessions[slot].ensure_global_cap(
-            &meta,
-            end_pos,
-            self.opts.kv_format,
-            self.stream,
-        )?;
-        if alloced || grew {
-            self.drop_graphs();
-        }
+        let _ = self.ensure_slot_kv(slot, end_pos, pos0, &[])?;
         self.sessions[slot].last_used = Instant::now();
 
         let pos_host: Vec<i32> = (0..t_len).map(|i| (pos0 + i) as i32).collect();
@@ -2080,34 +2205,20 @@ impl Inkling2Engine {
         if b_len == 0 || b_len != tokens.len() || b_len > MAX_BATCH_SLOTS {
             return Err(invalid("invalid decode_slots batch"));
         }
-        let meta = self.weights.meta.clone();
         let mut pos_host = Vec::with_capacity(b_len);
-        let mut grew = false;
+        let mut busy_mask = vec![false; self.sessions.len()];
+        for &s in slot_ids {
+            if s < busy_mask.len() {
+                busy_mask[s] = true;
+            }
+        }
         for &s in slot_ids {
             let pos = self.sessions[s].n_seen;
-            if pos + 1 > self.opts.max_ctx {
-                return Err(invalid(format!(
-                    "KV pool full: slot {s} pos {} exceeds max_ctx {}",
-                    pos + 1,
-                    self.opts.max_ctx
-                )));
-            }
-            if self.sessions[s].alloc_base(&meta, pos + 1, self.opts.kv_format)?
-                || self.sessions[s].ensure_global_cap(
-                    &meta,
-                    pos + 1,
-                    self.opts.kv_format,
-                    self.stream,
-                )?
-            {
-                grew = true;
-            }
+            let _ = self.ensure_slot_kv(s, pos + 1, pos, &busy_mask)?;
             self.sessions[s].last_used = Instant::now();
             pos_host.push(pos as i32);
         }
-        if grew {
-            self.drop_graphs();
-        }
+        let meta = self.weights.meta.clone();
 
         unsafe {
             hip_ok(
@@ -2813,22 +2924,7 @@ impl Inkling2Engine {
         let meta = self.weights.meta.clone();
         let pos0 = self.sessions[slot].n_seen;
         let end_pos = pos0 + m;
-        if end_pos > self.opts.max_ctx {
-            return Err(invalid(format!(
-                "KV pool full: verify pos {end_pos} exceeds max_ctx {}",
-                self.opts.max_ctx
-            )));
-        }
-        let alloced = self.sessions[slot].alloc_base(&meta, end_pos, self.opts.kv_format)?;
-        let grew = self.sessions[slot].ensure_global_cap(
-            &meta,
-            end_pos,
-            self.opts.kv_format,
-            self.stream,
-        )?;
-        if alloced || grew {
-            self.drop_graphs();
-        }
+        let _ = self.ensure_slot_kv(slot, end_pos, pos0, &[])?;
         self.sessions[slot].last_used = Instant::now();
 
         let pos_host: Vec<i32> = (0..m).map(|i| (pos0 + i) as i32).collect();
