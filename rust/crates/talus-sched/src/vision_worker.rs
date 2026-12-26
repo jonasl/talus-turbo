@@ -110,6 +110,73 @@ impl<J, R> Drop for AsyncVisionWorker<J, R> {
     }
 }
 
+/// Default engine-side vision row cache budget (MiB) shared across Tier-1 VLM engines.
+pub const DEFAULT_VISION_ROWS_MIB: usize = 256;
+
+/// Unified CLI/config struct for engine-side vision row caching (`--vision-rows-mib`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VisionCacheConfig {
+    /// Host LRU row-cache cap in MiB (`0` disables caching completely).
+    pub row_cache_mib: usize,
+}
+
+impl Default for VisionCacheConfig {
+    fn default() -> Self {
+        Self {
+            row_cache_mib: DEFAULT_VISION_ROWS_MIB,
+        }
+    }
+}
+
+impl VisionCacheConfig {
+    /// Reads optional `TALUS_VISION_ROWS_MIB` over the default budget (`256 MiB`).
+    pub fn from_env() -> Self {
+        let mut cfg = Self::default();
+        if let Some(v) = std::env::var("TALUS_VISION_ROWS_MIB")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+        {
+            cfg.row_cache_mib = v;
+        }
+        cfg
+    }
+
+    #[inline]
+    pub fn row_cache_bytes(&self) -> usize {
+        self.row_cache_mib.saturating_mul(1 << 20)
+    }
+
+    /// Serializes canonical CLI flags matching [`parse_vision_cache_arg`].
+    pub fn to_cli_args(&self) -> Vec<String> {
+        vec![
+            "--vision-rows-mib".to_string(),
+            self.row_cache_mib.to_string(),
+        ]
+    }
+}
+
+/// Attempts to parse `--vision-rows-mib <MiB>` at `args[*idx]`.
+pub fn parse_vision_cache_arg(
+    engine_tag: &str,
+    args: &[String],
+    idx: &mut usize,
+    cfg: &mut VisionCacheConfig,
+) -> Result<bool, String> {
+    if args[*idx] != "--vision-rows-mib" {
+        return Ok(false);
+    }
+    let next = *idx + 1;
+    if next >= args.len() {
+        return Err(format!("{engine_tag}: missing value for --vision-rows-mib"));
+    }
+    *idx = next;
+    cfg.row_cache_mib = args[next]
+        .trim()
+        .parse::<usize>()
+        .map_err(|_| format!("{engine_tag}: invalid --vision-rows-mib '{}'", args[next]))?;
+    Ok(true)
+}
+
 /// A cached vision-tower row buffer whose resident byte size the cache accounts for.
 pub trait RowBuf {
     /// Resident bytes this row buffer contributes to the cache's `bytes` total.
@@ -413,6 +480,32 @@ mod tests {
         assert_eq!(c.entries(), 0);
         assert_eq!(c.bytes(), 0);
         assert_eq!(c.hits(), 1);
+    }
+
+    #[test]
+    fn vision_cache_config_parses_and_round_trips() {
+        let mut cfg = VisionCacheConfig::default();
+        assert_eq!(cfg.row_cache_mib, DEFAULT_VISION_ROWS_MIB);
+        let raw = vec!["--model".to_string(), "--vision-rows-mib".to_string(), "128".to_string()];
+        let mut i = 0;
+        assert!(!parse_vision_cache_arg("t", &raw, &mut i, &mut cfg).unwrap());
+        i = 1;
+        assert!(parse_vision_cache_arg("t", &raw, &mut i, &mut cfg).unwrap());
+        assert_eq!(i, 2);
+        assert_eq!(cfg.row_cache_mib, 128);
+        assert_eq!(cfg.row_cache_bytes(), 128 << 20);
+        let mut cfg2 = VisionCacheConfig::default();
+        let ser = cfg.to_cli_args();
+        let mut j = 0;
+        assert!(parse_vision_cache_arg("t", &ser, &mut j, &mut cfg2).unwrap());
+        assert_eq!(cfg, cfg2);
+        assert!(parse_vision_cache_arg(
+            "t",
+            &["--vision-rows-mib".to_string()],
+            &mut 0,
+            &mut cfg2
+        )
+        .is_err());
     }
 
     #[test]

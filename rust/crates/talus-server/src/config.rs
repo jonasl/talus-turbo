@@ -827,9 +827,14 @@ impl ServerConfig {
                     }
                 }
             }
-            // row_cache_mib: qwen4exp --vision-rows-mib; the other engines' row caches land with
-            // S2.2's LruRowCache migration.
-            if v.row_cache_mib > 0 && self.engine_kind == EngineKind::Qwen4Exp {
+            // row_cache_mib: unified --vision-rows-mib across all four Tier-1 VLM engines.
+            if matches!(
+                self.engine_kind,
+                EngineKind::Qwen4Exp
+                    | EngineKind::NemoChonk
+                    | EngineKind::Gemma4
+                    | EngineKind::Inkling2
+            ) {
                 push_engine_flag(
                     &mut self.engine_args,
                     "--vision-rows-mib",

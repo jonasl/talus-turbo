@@ -1563,6 +1563,7 @@ pub fn serve_main(args: impl Iterator<Item = String>) -> Result<i32> {
     let mut kv_cfg = talus_mem::KvConfig::default();
     let mut conv_cfg = talus_state::ConvCacheCliConfig::from_env();
     let mut exp_cfg = talus_mem::ExpertCacheConfig::from_env();
+    let mut vis_cfg = talus_sched::VisionCacheConfig::from_env();
     let mut i = 0;
     while i < argv.len() {
         if talus_mem::parse_kv_arg("talus-gemma4", &argv, &mut i, &mut kv_cfg)
@@ -1570,6 +1571,8 @@ pub fn serve_main(args: impl Iterator<Item = String>) -> Result<i32> {
             || talus_state::parse_conv_cache_arg("talus-gemma4", &argv, &mut i, &mut conv_cfg)
                 .map_err(|reason| talus_core_api::CoreError::InvalidArgument { reason })?
             || talus_mem::parse_expert_cache_arg("talus-gemma4", &argv, &mut i, &mut exp_cfg)
+                .map_err(|reason| talus_core_api::CoreError::InvalidArgument { reason })?
+            || talus_sched::parse_vision_cache_arg("talus-gemma4", &argv, &mut i, &mut vis_cfg)
                 .map_err(|reason| talus_core_api::CoreError::InvalidArgument { reason })?
         {
             i += 1;
@@ -1622,6 +1625,7 @@ pub fn serve_main(args: impl Iterator<Item = String>) -> Result<i32> {
     opts.kv_config = Some(kv_cfg);
     opts.conv_cache_config = Some(conv_cfg);
     opts.expert_cache_config = Some(exp_cfg);
+    opts.vision_rows_mib = Some(vis_cfg.row_cache_mib);
     let mut engine = Gemma4Engine::new(opts)?;
     serve(&mut engine, &[1])?;
     Ok(0)

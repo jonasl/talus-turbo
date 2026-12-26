@@ -51,6 +51,7 @@ struct Inkling2Cli {
     kv_format: i32,
     conv_cache_config: talus_state::ConvCacheCliConfig,
     expert_cache_config: talus_mem::ExpertCacheConfig,
+    vision_cache_config: talus_sched::VisionCacheConfig,
     dspark: Option<PathBuf>,
     mmproj: Option<PathBuf>,
     serve: bool,
@@ -72,6 +73,7 @@ fn parse_args(argv: &[String]) -> Result<Inkling2Cli, String> {
     let mut kv_config = KvConfig::default();
     let mut conv_cache_config = talus_state::ConvCacheCliConfig::from_env();
     let mut expert_cache_config = talus_mem::ExpertCacheConfig::from_env();
+    let mut vision_cache_config = talus_sched::VisionCacheConfig::from_env();
     let mut dspark: Option<PathBuf> = std::env::var_os("TALUS_DSPARK_GGUF")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
@@ -200,6 +202,12 @@ fn parse_args(argv: &[String]) -> Result<Inkling2Cli, String> {
                 &mut i,
                 &mut expert_cache_config,
             )? => {}
+            _ if talus_sched::parse_vision_cache_arg(
+                "talus-inkling2",
+                argv,
+                &mut i,
+                &mut vision_cache_config,
+            )? => {}
             "--dspark" | "--dspark-gguf" | "--draft" | "--drafter-weights" => {
                 dspark = Some(PathBuf::from(next(&mut i, a)?));
             }
@@ -261,6 +269,7 @@ fn parse_args(argv: &[String]) -> Result<Inkling2Cli, String> {
         kv_format,
         conv_cache_config,
         expert_cache_config,
+        vision_cache_config,
         dspark: if no_spec { None } else { dspark },
         mmproj,
         serve,
@@ -2231,7 +2240,7 @@ pub fn run(argv: &[String], parse_ids: fn(&str) -> std::result::Result<Vec<i32>,
         let vision = cli
             .mmproj
             .as_deref()
-            .and_then(|p| Inkling2Vision::open(p, 512 * 1024 * 1024).ok());
+            .and_then(|p| Inkling2Vision::open(p, cli.vision_cache_config.row_cache_bytes()).ok());
         let vrow = vision.as_ref().map(Inkling2Vision::vrow_line);
         let vision_worker = vision.map(Inkling2VisionWorker::spawn);
         let kv_str = KvFormat::from_tki_abi(cli.kv_format).as_str();

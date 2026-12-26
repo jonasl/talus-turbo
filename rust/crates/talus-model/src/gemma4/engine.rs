@@ -478,6 +478,7 @@ pub struct Gemma4Options {
     pub conv_cache_config: Option<talus_state::ConvCacheCliConfig>,
     /// Optional unified MoE expert cache config (`--expert-cache auto|off|SLOTS`).
     pub expert_cache_config: Option<talus_mem::ExpertCacheConfig>,
+    pub vision_rows_mib: Option<usize>,
     /// Prefill chunk size (≤ [`MAX_CHUNK`]).
     pub chunk: usize,
     /// HIP device ordinal.
@@ -500,6 +501,7 @@ impl Default for Gemma4Options {
             kv_config: None,
             conv_cache_config: None,
             expert_cache_config: None,
+            vision_rows_mib: None,
             chunk: 1024,
             device: 0,
         }
@@ -1425,11 +1427,17 @@ impl Gemma4Engine {
                 .map(std::path::PathBuf::from)
         });
         if let Some(path) = mmproj {
+            let cap_bytes = eng
+                .opts
+                .vision_rows_mib
+                .map_or(2 * 256 * eng.model.meta.n_embd * std::mem::size_of::<f32>(), |mib| {
+                    mib.saturating_mul(1 << 20)
+                });
             let vision = super::vision::Gemma4Vision::open(
                 &eng.tk,
                 &path,
                 eng.model.meta.n_embd,
-                2 * 256 * eng.model.meta.n_embd * std::mem::size_of::<f32>(),
+                cap_bytes,
             )
             .map_err(invalid)?;
             eprintln!(

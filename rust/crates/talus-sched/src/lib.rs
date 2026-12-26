@@ -49,7 +49,10 @@ pub use telemetry::{
     write_pool_line, write_shrunk_line, write_slot_err_line, write_vms_line, write_vrow_line,
     BatchDraftStats, BatchPrefillDoneStats, FinishReason,
 };
-pub use vision_worker::{AsyncVisionWorker, LruRowCache, RowBuf};
+pub use vision_worker::{
+    parse_vision_cache_arg, AsyncVisionWorker, LruRowCache, RowBuf, VisionCacheConfig,
+    DEFAULT_VISION_ROWS_MIB,
+};
 
 pub const CRATE_NAME: &str = "talus-sched";
 

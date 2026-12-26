@@ -52,6 +52,7 @@ struct NemochonkCli {
     kv_config: talus_mem::KvConfig,
     conv_cache_config: talus_state::ConvCacheCliConfig,
     expert_cache_config: talus_mem::ExpertCacheConfig,
+    vision_cache_config: talus_sched::VisionCacheConfig,
     kv_format: u32,
     mtp_gguf: Option<PathBuf>,
     mtp_depth: usize,
@@ -87,6 +88,7 @@ fn parse_args(argv: &[String]) -> Result<NemochonkCli, String> {
     let mut kv_config = talus_mem::KvConfig::default();
     let mut conv_cache_config = talus_state::ConvCacheCliConfig::from_env();
     let mut expert_cache_config = talus_mem::ExpertCacheConfig::from_env();
+    let mut vision_cache_config = talus_sched::VisionCacheConfig::from_env();
     let mut mtp_gguf: Option<PathBuf> = None;
     let mut mtp_depth: Option<usize> = None;
     let mut mtp_draft_vocab: usize = 49152;
@@ -176,6 +178,12 @@ fn parse_args(argv: &[String]) -> Result<NemochonkCli, String> {
                 argv,
                 &mut i,
                 &mut expert_cache_config,
+            )? => {}
+            _ if talus_sched::parse_vision_cache_arg(
+                "talus-nemochonk",
+                argv,
+                &mut i,
+                &mut vision_cache_config,
             )? => {}
             "--mtp-gguf" => {
                 mtp_gguf = Some(PathBuf::from(next(&mut i, a)?));
@@ -397,6 +405,7 @@ fn parse_args(argv: &[String]) -> Result<NemochonkCli, String> {
         kv_config,
         conv_cache_config,
         expert_cache_config,
+        vision_cache_config,
         kv_format,
         mtp_gguf,
         mtp_depth,
@@ -3753,7 +3762,12 @@ pub fn run(argv: &[String], parse_ids: fn(&str) -> Result<Vec<i32>, String>) -> 
         found.into_iter().next()
     });
     let vision = if let Some(ref mp) = mmproj_path {
-        match NemochonkVision::load(eng.tkn(), mp, eng.hp().n_embd, 256 * 1024 * 1024) {
+        match NemochonkVision::load(
+            eng.tkn(),
+            mp,
+            eng.hp().n_embd,
+            cfg.vision_cache_config.row_cache_bytes(),
+        ) {
             Ok(v) => {
                 eprintln!(
                     "talus-nemochonk: loaded vision {} (align={}, longest={}, max_tok={}, {:.2} GiB)",

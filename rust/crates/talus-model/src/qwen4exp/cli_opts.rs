@@ -751,7 +751,19 @@ impl Q4CliOptions {
                 }
                 "--vision" => o.vision = true,
                 "--vision-rows-mib" => {
-                    o.vision_rows_mib = (c_atoll(&next(&mut i, "--vision-rows-mib")?) as i32).max(0)
+                    let pair = [a.to_string(), next(&mut i, "--vision-rows-mib")?];
+                    let mut vcfg = talus_sched::VisionCacheConfig {
+                        row_cache_mib: o.vision_rows_mib.max(0) as usize,
+                    };
+                    let mut j = 0usize;
+                    talus_sched::parse_vision_cache_arg(
+                        "talus-qwen4exp",
+                        &pair,
+                        &mut j,
+                        &mut vcfg,
+                    )
+                    .map_err(|e| (1, e))?;
+                    o.vision_rows_mib = vcfg.row_cache_mib.min(i32::MAX as usize) as i32;
                 }
                 "--session-save-reclaim" => o.session_save_reclaim = true,
                 "--prompt-cache" => {
