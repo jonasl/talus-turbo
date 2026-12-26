@@ -29,7 +29,8 @@ use talus_mem::kv_pool::PoolFigures;
 use talus_mem::probe::conversation_mem_available;
 use talus_spec::sampling::{Mt19937_64, SampCfg};
 use talus_spec::tree::SpecTree;
-use talus_state::{AdmitOutcome, ConvCacheConfig, ConversationCache, ParkedEntry};
+use talus_state::disk::DiskIdentity;
+use talus_state::{AdmitOutcome, ConvCacheCliConfig, ParkedEntry, TieredConvCache};
 use talus_text::json_grammar::Matcher;
 
 use crate::dspark::{DSparkRuntime, DSparkTargetVocab};
@@ -172,6 +173,8 @@ pub struct Inkling2Options {
     pub kv_config: Option<KvConfig>,
     pub conv_cache_mib: usize,
     pub conv_cache_slots: usize,
+    /// Optional unified RAM+disk+async conversation cache config (overrides legacy fields above).
+    pub conv_cache_config: Option<ConvCacheCliConfig>,
     pub dspark_path: Option<PathBuf>,
 }
 
@@ -187,14 +190,25 @@ impl Default for Inkling2Options {
             kv_format: TKI_KV_F16,
             kv_idle_evict_s: 0,
             kv_config: None,
-            conv_cache_mib: 2048,
-            conv_cache_slots: 4,
+            conv_cache_mib: talus_state::DEFAULT_CONV_CACHE_MIB,
+            conv_cache_slots: talus_state::DEFAULT_CONV_CACHE_SLOTS,
+            conv_cache_config: None,
             dspark_path: None,
         }
     }
 }
 
 impl Inkling2Options {
+    /// Returns the unified [`ConvCacheCliConfig`] governing this engine instance.
+    pub fn effective_conv_cache_config(&self) -> ConvCacheCliConfig {
+        if let Some(ref cfg) = self.conv_cache_config {
+            return cfg.clone();
+        }
+        let mut cfg = ConvCacheCliConfig::from_env();
+        cfg.ram_mib = self.conv_cache_mib;
+        cfg.max_slots = self.conv_cache_slots;
+        cfg
+    }
     /// Returns the unified [`KvConfig`] governing this engine instance.
     pub fn effective_kv_config(&self) -> KvConfig {
         if let Some(ref cfg) = self.kv_config {
@@ -1094,7 +1108,7 @@ pub struct Inkling2Engine {
     use_graphs: bool,
     pub sessions: Vec<Inkling2Session>,
     pub kv_ledger: KvPoolLedger,
-    pub conv_cache: ConversationCache<Inkling2ParkedState>,
+    pub conv_cache: TieredConvCache<Inkling2ParkedState>,
     pub dspark: Option<Inkling2Drafter>,
     fv51_npu: Option<Fv51NpuState>,
     sc: Inkling2Scratch,
@@ -1171,12 +1185,33 @@ impl Inkling2Engine {
             };
             kv_ledger.init_alloc(&mut kv_backend)?;
         }
-        let conv_cache = ConversationCache::new(ConvCacheConfig {
-            max_bytes: opts.conv_cache_mib.saturating_mul(1024 * 1024),
-            max_slots: opts.conv_cache_slots,
-            min_tokens: 256,
-            ..ConvCacheConfig::default()
-        });
+        let cc_cfg = opts.effective_conv_cache_config();
+        let disk_ident = DiskIdentity {
+            hash: talus_state::fnv64(
+                format!(
+                    "inkling2:{}:{}:{}:{}:{}:{}:{}",
+                    weights.meta.arch,
+                    weights.meta.n_phys,
+                    weights.meta.n_visits,
+                    weights.meta.hidden,
+                    weights.meta.n_kv,
+                    weights.meta.head_dim,
+                    opts.kv_format
+                )
+                .as_bytes(),
+            ),
+            desc: format!("inkling2-{}-kv{}", weights.meta.arch, opts.kv_format),
+        };
+        let conv_cache = TieredConvCache::from_cli_config(
+            &cc_cfg,
+            disk_ident,
+            std::sync::Arc::new(|p: &Inkling2ParkedState| Ok(encode_session_payload(&[], p))),
+            std::sync::Arc::new(|b: &[u8]| {
+                decode_session_payload(b)
+                    .map(|(_, st)| st)
+                    .map_err(|e| e.to_string())
+            }),
+        );
         let mut blas_handle: *mut c_void = std::ptr::null_mut();
         unsafe {
             check_tki((tki.tki_blas_create)(&mut blas_handle), "tki_blas_create")?;
@@ -1573,20 +1608,15 @@ impl Inkling2Engine {
                     .count()
             })
             .unwrap_or(0);
-        let Some(hit) = self
-            .conv_cache
-            .find_best_prefix(&prompt[..prefix_limit], None, |_| true)
+        let Some((tokens, _keys, payload, _from_disk)) =
+            self.conv_cache
+                .find_and_restore_tiered(&prompt[..prefix_limit], None, |n| n > live_match)
         else {
             return Ok(0);
         };
-        if hit.matched_tokens <= live_match {
-            return Ok(0);
-        }
-        let Some(entry) = self.conv_cache.touch(hit.index).cloned() else {
-            return Ok(0);
-        };
-        self.restore_state_into_slot(slot, entry.tokens, &entry.payload)?;
-        Ok(hit.matched_tokens)
+        let matched = tokens.len();
+        self.restore_state_into_slot(slot, tokens, &payload)?;
+        Ok(matched)
     }
 
     fn session_fingerprints(&self) -> (u64, u64) {

@@ -49,8 +49,7 @@ struct Inkling2Cli {
     batch: usize,
     kv_config: KvConfig,
     kv_format: i32,
-    conv_cache_mib: usize,
-    conv_cache_slots: usize,
+    conv_cache_config: talus_state::ConvCacheCliConfig,
     dspark: Option<PathBuf>,
     mmproj: Option<PathBuf>,
     serve: bool,
@@ -70,11 +69,7 @@ fn parse_args(argv: &[String]) -> Result<Inkling2Cli, String> {
     let mut max_chunk: usize = 512;
     let mut batch: usize = 1;
     let mut kv_config = KvConfig::default();
-    let mut conv_cache_mib: usize = std::env::var("TALUS_CONV_CACHE_MIB")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(2048);
-    let mut conv_cache_slots: usize = 4;
+    let mut conv_cache_config = talus_state::ConvCacheCliConfig::from_env();
     let mut dspark: Option<PathBuf> = std::env::var_os("TALUS_DSPARK_GGUF")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
@@ -191,20 +186,12 @@ fn parse_args(argv: &[String]) -> Result<Inkling2Cli, String> {
                     .parse()
                     .map_err(|_| format!("talus-inkling2: invalid {a}: {v}"))?;
             }
-            "--conversation-cache-mib" => {
-                let v = next(&mut i, a)?;
-                conv_cache_mib = v
-                    .trim()
-                    .parse()
-                    .map_err(|_| format!("talus-inkling2: invalid {a}: {v}"))?;
-            }
-            "--conversation-cache-slots" => {
-                let v = next(&mut i, a)?;
-                conv_cache_slots = v
-                    .trim()
-                    .parse()
-                    .map_err(|_| format!("talus-inkling2: invalid {a}: {v}"))?;
-            }
+            _ if talus_state::parse_conv_cache_arg(
+                "talus-inkling2",
+                argv,
+                &mut i,
+                &mut conv_cache_config,
+            )? => {}
             "--dspark" | "--dspark-gguf" | "--draft" | "--drafter-weights" => {
                 dspark = Some(PathBuf::from(next(&mut i, a)?));
             }
@@ -264,8 +251,7 @@ fn parse_args(argv: &[String]) -> Result<Inkling2Cli, String> {
         batch,
         kv_config,
         kv_format,
-        conv_cache_mib,
-        conv_cache_slots,
+        conv_cache_config,
         dspark: if no_spec { None } else { dspark },
         mmproj,
         serve,
@@ -2026,7 +2012,7 @@ impl EngineCore for Inkling2Core {
     fn evict_now(&mut self, busy: &[bool]) -> (bool, Vec<usize>, Option<String>) {
         let (any_busy, evicted) = self.eng.evict_now_idle(busy);
         let vrow = if !any_busy {
-            let _ = self.eng.conv_cache.clear();
+            let _ = self.eng.conv_cache.evict_unpinned_bytes(0, true);
             self.vision_worker
                 .as_ref()
                 .map(Inkling2VisionWorker::clear_sync)
@@ -2079,7 +2065,8 @@ impl EngineCore for Inkling2Core {
                     }
                 }
                 ShedClass::PromptCacheRam => {
-                    freed = freed.saturating_add(self.eng.conv_cache.evict_unpinned_bytes(rem));
+                    freed =
+                        freed.saturating_add(self.eng.conv_cache.evict_unpinned_bytes(rem, true));
                 }
                 ShedClass::KvPoolIdle => {
                     let (ev, kv_freed) = self.eng.shrink_idle(rem, busy);
@@ -2208,8 +2195,9 @@ pub fn run(argv: &[String], parse_ids: fn(&str) -> std::result::Result<Vec<i32>,
         kv_format: cli.kv_format,
         kv_idle_evict_s: cli.kv_config.idle_evict_s,
         kv_config: Some(cli.kv_config.clone()),
-        conv_cache_mib: cli.conv_cache_mib,
-        conv_cache_slots: cli.conv_cache_slots,
+        conv_cache_mib: cli.conv_cache_config.ram_mib,
+        conv_cache_slots: cli.conv_cache_config.max_slots,
+        conv_cache_config: Some(cli.conv_cache_config.clone()),
         dspark_path: cli.dspark.clone(),
     };
     let eng = match Inkling2Engine::open(opts) {
