@@ -17,6 +17,7 @@ pub mod prefix_cache;
 pub mod q36_cache;
 pub mod q36_disk;
 pub mod session_file;
+pub mod tiered_conv_cache;
 
 pub use async_park::AsyncParkWorker;
 pub use conv_cache::{AdmitOutcome, ConvCacheConfig, ConversationCache, ParkedEntry, PrefixMatch};
@@ -24,6 +25,12 @@ pub use session_file::{
     fnv64, format_restored_line, format_saved_line, format_serr_line, read_session_container,
     write_session_container, Fnv64, SessionError, SessionHeader, SessionStatus, SESSION_END,
     SESSION_HEADER_BYTES, SESSION_MAGIC, SESSION_TRAILER_BYTES, SESSION_VERSION,
+};
+pub use tiered_conv_cache::{
+    parse_conv_cache_arg, ConvCacheCliConfig, DecodePayloadFn, EncodePayloadFn, TieredConvCache,
+    DEFAULT_CONV_CACHE_DISK_GIB, DEFAULT_CONV_CACHE_DISK_MIN_TOKENS, DEFAULT_CONV_CACHE_MIB,
+    DEFAULT_CONV_CACHE_MIN_FREE_MIB, DEFAULT_CONV_CACHE_MIN_TOKENS, DEFAULT_CONV_CACHE_SLOTS,
+    TAG_CONV_PAYLOAD,
 };
 
 pub use pcache::{
