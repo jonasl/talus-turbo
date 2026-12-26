@@ -594,6 +594,7 @@ impl StandaloneRuntime {
             ),
             desc: format!("qwen4exp-L{}-kv{}", plan.model_cfg.n_layers, plan.opts.kv),
         };
+        let vision_rows_bytes = (plan.opts.vision_rows_mib.max(0) as usize) << 20;
         let conv_cache = talus_state::TieredConvCache::from_cli_config(
             &plan.opts.conv_cache_config,
             cc_ident,
@@ -627,7 +628,7 @@ impl StandaloneRuntime {
             mtp_weights,
             mtp_drafter,
             vision_encoder: None,
-            vision_cache: super::vision::VisionRowCache::new(512 << 20),
+            vision_cache: super::vision::VisionRowCache::new(vision_rows_bytes),
             main_lane: StandaloneLaneState::default(),
             batch_lanes: vec![StandaloneLaneState::default(); n_batch],
             batch_graphs: std::collections::BTreeMap::new(),
@@ -9075,6 +9076,7 @@ impl talus_sched::EngineCore for Qwen4Core<'_> {
         let want_classes = resolve_shrink_classes(classes);
         let mut freed = 0u64;
         let mut evicted_slots = Vec::new();
+        let mut vrow = None;
         let remaining = |freed: u64| -> u64 {
             if target_bytes == 0 {
                 0
@@ -9101,15 +9103,10 @@ impl talus_sched::EngineCore for Qwen4Core<'_> {
                     freed = freed.saturating_add(trim_host_heap());
                 }
                 ShedClass::VisionCache => {
-                    let cur = self.rt.vision_cache.stats().0;
-                    let target_keep = if rem == 0 {
-                        0
-                    } else {
-                        cur.saturating_sub(rem as usize)
-                    };
-                    let rel = self.rt.vision_cache.trim_to(target_keep) as u64;
+                    let rel = self.rt.vision_cache.reclaim_bytes(rem as usize) as u64;
                     if rel > 0 {
                         freed = freed.saturating_add(rel);
+                        vrow = Some(self.rt.vision_cache.vrow_line());
                     }
                 }
                 ShedClass::PromptCacheRam => {
@@ -9199,7 +9196,7 @@ impl talus_sched::EngineCore for Qwen4Core<'_> {
         let avail = talus_mem::probe::LinuxProcMemProbe::new()
             .mem_available_bytes()
             .unwrap_or(0) as u64;
-        (freed, avail, evicted_slots, None)
+        (freed, avail, evicted_slots, vrow)
     }
 
     fn clear_all(&mut self) -> talus_sched::ClearOutcome {

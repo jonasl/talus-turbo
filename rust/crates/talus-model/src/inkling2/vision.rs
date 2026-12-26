@@ -700,11 +700,14 @@ impl Inkling2Vision {
     }
 
     /// Trims cached vision rows to reclaim up to `target_bytes`, returning exact freed bytes.
+    /// Passing `0` empties the cache completely (matching `SHRINK 0 vision_cache`).
     pub fn trim_cache(&mut self, target_bytes: usize) -> usize {
-        let before = self.cache.bytes();
-        let keep = before.saturating_sub(target_bytes);
-        self.cache.trim_to(keep);
-        before.saturating_sub(self.cache.bytes())
+        self.cache.reclaim_bytes(target_bytes)
+    }
+
+    /// Reclaims `target_bytes` (`0` = all) of cached vision rows, returning exact freed bytes.
+    pub fn reclaim_cache(&mut self, target_bytes: usize) -> usize {
+        self.cache.reclaim_bytes(target_bytes)
     }
 }
 

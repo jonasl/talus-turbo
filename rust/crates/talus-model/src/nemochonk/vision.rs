@@ -139,6 +139,11 @@ impl NemochonkVision {
         self.cache.trim_to(target_bytes)
     }
 
+    /// Reclaims `target_bytes` (`0` = all) of cached picture embeddings, returning bytes freed.
+    pub fn reclaim_cache(&mut self, target_bytes: usize) -> usize {
+        self.cache.reclaim_bytes(target_bytes)
+    }
+
     /// Drop every cached picture embedding while keeping the loaded vision tower and its weights.
     ///
     /// The cache is owned by this object, so callers must serialize this with encoding (the serve

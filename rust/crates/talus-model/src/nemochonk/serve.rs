@@ -1578,6 +1578,7 @@ fn decode_error_events(actives: &[usize]) -> Vec<DecodeStepEvent> {
 
 type VisionEncodeResult = Result<(Vec<f32>, f64, f64, String), String>;
 type VisionClearReply = Arc<(Mutex<Option<String>>, Condvar)>;
+type VisionTrimReply = Arc<(Mutex<Option<(usize, String)>>, Condvar)>;
 
 struct VisionJob {
     slot: Option<usize>,
@@ -1588,6 +1589,8 @@ struct VisionJob {
     reply: Option<Arc<(Mutex<Option<VisionEncodeResult>>, Condvar)>>,
     /// A clear job carries no image. Its reply is the post-clear `VROW` telemetry line.
     clear_reply: Option<VisionClearReply>,
+    /// A trim job reclaims `target_bytes` (`0` = all), replying `(freed, vrow_line)`.
+    trim_req: Option<(usize, VisionTrimReply)>,
 }
 
 struct VisionDone {
@@ -1610,6 +1613,12 @@ impl VisionWorker {
             "talus-nemochonk-vision",
             || {},
             move |mut job: VisionJob| {
+                if let Some((target_bytes, reply)) = job.trim_req.take() {
+                    let freed = vis.reclaim_cache(target_bytes);
+                    *reply.0.lock().unwrap() = Some((freed, vis.vrow_line()));
+                    reply.1.notify_one();
+                    return None;
+                }
                 if let Some(reply) = job.clear_reply.take() {
                     // The clear runs on this same FIFO worker thread as encoding, so it cannot
                     // race a tower encode or discard a picture while another job is using it.
@@ -1655,6 +1664,7 @@ impl VisionWorker {
             prompt_ids,
             reply: None,
             clear_reply: None,
+            trim_req: None,
         });
     }
 
@@ -1678,6 +1688,7 @@ impl VisionWorker {
             prompt_ids,
             reply: Some(Arc::clone(&reply)),
             clear_reply: None,
+            trim_req: None,
         });
         let (rmu, rcv) = &*reply;
         let mut g = rmu.lock().unwrap();
@@ -1699,6 +1710,29 @@ impl VisionWorker {
             prompt_ids: Vec::new(),
             reply: None,
             clear_reply: Some(Arc::clone(&reply)),
+            trim_req: None,
+        });
+        let (rmu, rcv) = &*reply;
+        let mut g = rmu.lock().unwrap();
+        while g.is_none() {
+            g = rcv.wait(g).unwrap();
+        }
+        g.take().unwrap()
+    }
+
+    /// Reclaim `target_bytes` (`0` = all) of cached picture rows on the vision worker and return
+    /// `(freed_bytes, vrow_line)`.
+    fn trim_sync(&self, target_bytes: usize) -> (usize, String) {
+        let reply: VisionTrimReply = Arc::new((Mutex::new(None), Condvar::new()));
+        self.inner.submit(VisionJob {
+            slot: None,
+            img_keys: None,
+            img_bytes: None,
+            frame: None,
+            prompt_ids: Vec::new(),
+            reply: None,
+            clear_reply: None,
+            trim_req: Some((target_bytes, Arc::clone(&reply))),
         });
         let (rmu, rcv) = &*reply;
         let mut g = rmu.lock().unwrap();
@@ -3071,9 +3105,15 @@ impl EngineCore for NemochonkCore<'_> {
                 ShedClass::VisionCache => {
                     if !self.vision_meta.iter().any(Option::is_some) {
                         if let Some(vw) = self.vision_worker.as_ref() {
-                            vrow = Some(vw.clear_sync());
+                            let (vf, line) = vw.trim_sync(rem as usize);
+                            freed = freed.saturating_add(vf as u64);
+                            if vf > 0 {
+                                vrow = Some(line);
+                            }
                         }
-                        self.eng.evict_vision_rows();
+                        if rem == 0 {
+                            self.eng.evict_vision_rows();
+                        }
                     }
                 }
                 ShedClass::PromptCacheRam => {

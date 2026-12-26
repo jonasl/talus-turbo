@@ -195,6 +195,11 @@ impl Gemma4Vision {
         self.cache.trim_to(target_bytes)
     }
 
+    /// Reclaims `target_bytes` (`0` = all) of cached picture embeddings, returning bytes freed.
+    pub fn reclaim_cache(&mut self, target_bytes: usize) -> usize {
+        self.cache.reclaim_bytes(target_bytes)
+    }
+
     /// Drops every cached picture embedding while keeping the loaded tower weights resident.
     pub fn clear_cache(&mut self) -> usize {
         self.cache.clear()

@@ -262,7 +262,7 @@ impl NativeVisionTower {
             encode_raw_dev_bounded,
             encode_pair_dev,
             destroy,
-            cache: LruRowCache::new(cache_bytes.max(1)),
+            cache: LruRowCache::new(cache_bytes),
         })
     }
 
@@ -272,6 +272,14 @@ impl NativeVisionTower {
 
     pub fn clear_cache(&mut self) -> usize {
         self.cache.clear()
+    }
+
+    pub fn cache_bytes(&self) -> usize {
+        self.cache.bytes()
+    }
+
+    pub fn reclaim_cache(&mut self, target_bytes: usize) -> usize {
+        self.cache.reclaim_bytes(target_bytes)
     }
 
     /// Encode a raw compressed still image (JPEG/PNG/BMP/GIF) with custom `(min_tokens, max_tokens)`

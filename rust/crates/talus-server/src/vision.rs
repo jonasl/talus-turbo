@@ -296,6 +296,8 @@ pub struct VisionConfig {
     pub cache_dir: Option<PathBuf>,
     /// cached pictures before the least-recently-used one is dropped (and its `.sve` deleted)
     pub cache_entries: usize,
+    /// Optional byte budget (MiB) for the in-RAM video frame cache (`0` = count cap only).
+    pub video_cache_mib: usize,
     /// the `"video"` sub-object: video input support (docs/VIDEO.md).  `None` =
     /// video parts are refused.  Video works in native mode only: the server
     /// extracts the video's frames with ffmpeg and each frame rides the `@raw`
@@ -321,6 +323,7 @@ impl Default for VisionConfig {
             lib_dirs: Vec::new(),
             cache_dir: None,
             cache_entries: 64,
+            video_cache_mib: 0,
             video: None,
         }
     }
@@ -390,6 +393,9 @@ impl VisionConfig {
         }
         if let Some(n) = v.get("cache_entries").and_then(|x| x.as_i64()) {
             c.cache_entries = n.max(1) as usize;
+        }
+        if let Some(n) = v.get("video_cache_mib").and_then(|x| x.as_i64()) {
+            c.video_cache_mib = n.max(0) as usize;
         }
         if let Some(arr) = v.get("lib_dirs").and_then(|x| x.as_array()) {
             c.lib_dirs = arr
@@ -839,35 +845,55 @@ impl VisionEncoder {
     /// re-reference; the per-frame grid/row caches hit anyway, but extraction
     /// is the expensive part.
     pub fn video_frames(&self, key: &str) -> Option<Vec<Vec<u8>>> {
-        let st = self.state.lock().unwrap();
-        let k = key.to_string();
-        if st.videos.contains_key(&k) {
-            let held: Vec<Vec<u8>> = st.videos[&k].clone();
-            Some(held)
-        } else {
-            None
-        }
+        let mut st = self.state.lock().unwrap();
+        let held = st.videos.get(key)?.clone();
+        st.vorder.retain(|k| k != key);
+        st.vorder.push_front(key.to_string());
+        Some(held)
     }
 
-    /// Register the frames of a video this request extracted, LRU-bounded to
-    /// the same cap as the picture cache (a video entry holds its whole frame
-    /// list, so its byte footprint is larger than a geometry entry's).
+    /// Register the frames of a video this request extracted, LRU-bounded by both
+    /// `cache_entries` and (when non-zero) `video_cache_mib`.
     pub fn store_video_frames(&self, key: &str, frames: Vec<Vec<u8>>) {
         let mut st = self.state.lock().unwrap();
         let nbytes: i64 = frames.iter().map(|f| f.len() as i64).sum();
-        st.videos.insert(key.to_string(), frames);
-        st.vbytes += nbytes;
+        if let Some(prev) = st.videos.insert(key.to_string(), frames) {
+            let prev_bytes: i64 = prev.iter().map(|f| f.len() as i64).sum();
+            st.vbytes = st.vbytes.saturating_sub(prev_bytes);
+        }
+        st.vbytes = st.vbytes.saturating_add(nbytes);
         st.vorder.retain(|k| k != key);
         st.vorder.push_front(key.to_string());
-        while st.vorder.len() > self.cfg.cache_entries {
+        let cap_bytes = (self.cfg.video_cache_mib as i64).saturating_mul(1 << 20);
+        while st.vorder.len() > self.cfg.cache_entries
+            || (cap_bytes > 0 && st.vbytes > cap_bytes && st.vorder.len() > 1)
+        {
             let Some(old) = st.vorder.pop_back() else {
                 break;
             };
             if let Some(old_frames) = st.videos.remove(&old) {
                 let evicted: i64 = old_frames.iter().map(|f| f.len() as i64).sum();
-                st.vbytes -= evicted;
+                st.vbytes = st.vbytes.saturating_sub(evicted);
             }
         }
+    }
+
+    /// Reclaims up to `target_bytes` (`0` = all) from the in-RAM video frame cache in LRU order,
+    /// returning the bytes freed.
+    pub fn shrink_video_cache(&self, target_bytes: u64) -> u64 {
+        let mut st = self.state.lock().unwrap();
+        let mut freed = 0u64;
+        while !st.vorder.is_empty() && (target_bytes == 0 || freed < target_bytes) {
+            let Some(old) = st.vorder.pop_back() else {
+                break;
+            };
+            if let Some(old_frames) = st.videos.remove(&old) {
+                let evicted: i64 = old_frames.iter().map(|f| f.len() as i64).sum();
+                st.vbytes = st.vbytes.saturating_sub(evicted);
+                freed = freed.saturating_add(evicted.max(0) as u64);
+            }
+        }
+        freed
     }
 
     /// What the picture cache's entries physically are: `files` when a
@@ -1517,6 +1543,37 @@ for line in sys.stdin:
         // the evicted video's bytes left the footprint (8 bytes remain)
         let vbytes2 = enc.video_cache_bytes().unwrap_or(0i64);
         assert_eq!(vbytes2, 8);
+        // overwriting an existing key replaces its byte count without leaking
+        enc.store_video_frames("vid-two", vec![vec![4u8; 5]]);
+        assert_eq!(enc.video_cache_bytes().unwrap_or(0), 5);
+        // shrink_video_cache(0) drains everything and reports exact freed bytes
+        assert_eq!(enc.shrink_video_cache(0), 5);
+        assert_eq!(enc.video_cache_stats().0, 0);
+        assert_eq!(enc.video_cache_bytes(), None);
+    }
+
+    #[test]
+    fn video_cache_hit_updates_lru_order_and_partial_shrink() {
+        let dir = PathBuf::from("/tmp/opencode").join(format!("talus_vid_lru_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg = VisionConfig {
+            cache_dir: Some(dir.clone()),
+            cache_entries: 2,
+            ..VisionConfig::default()
+        };
+        let enc = VisionEncoder::new(cfg).unwrap();
+        enc.store_video_frames("a", vec![vec![1u8; 4]]);
+        enc.store_video_frames("b", vec![vec![2u8; 6]]);
+        // Touch "a" so "b" becomes LRU and gets evicted on insert of "c".
+        assert!(enc.video_frames("a").is_some());
+        enc.store_video_frames("c", vec![vec![3u8; 8]]);
+        assert!(enc.video_frames("b").is_none());
+        assert!(enc.video_frames("a").is_some());
+        assert!(enc.video_frames("c").is_some());
+        // Partial shrink evicts LRU ("a" is oldest after checking "c" last).
+        assert_eq!(enc.shrink_video_cache(4), 4);
+        assert_eq!(enc.video_cache_bytes().unwrap_or(0), 8);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

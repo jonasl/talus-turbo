@@ -424,6 +424,28 @@ impl VisionRowCache {
         );
     }
 
+    /// `VROW <row_bytes> <row_cap> <entries> <hits> <tower_bytes> <floor_bytes>` (without newline).
+    pub fn vrow_line(&self) -> String {
+        talus_sched::telemetry::format_vrow_line(
+            self.held.bytes() as u64,
+            self.held.cap() as u64,
+            self.held.entries(),
+            self.held.hits(),
+            self.tower_bytes,
+            self.held.floor_bytes(),
+        )
+    }
+
+    /// Reclaims `target_bytes` (`0` = all) of cached image rows, returning bytes freed and
+    /// emitting an updated `VROW` line when anything changed.
+    pub fn reclaim_bytes(&mut self, target_bytes: usize) -> usize {
+        let freed = self.held.reclaim_bytes(target_bytes);
+        if freed > 0 {
+            self.emit();
+        }
+        freed
+    }
+
     /// Evicts oldest cached image rows until resident bytes <= `target_bytes`, returning freed bytes.
     pub fn trim_to(&mut self, target_bytes: usize) -> usize {
         let freed = self.held.trim_to(target_bytes);

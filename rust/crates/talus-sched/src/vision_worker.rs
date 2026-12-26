@@ -310,6 +310,16 @@ where
         }
         before.saturating_sub(self.bytes)
     }
+
+    /// Reclaims at least `target_bytes` by evicting least-recently-used entries, returning bytes
+    /// freed. Passing `0` empties the cache completely (matching `SHRINK 0 vision_cache`).
+    pub fn reclaim_bytes(&mut self, target_bytes: usize) -> usize {
+        if target_bytes == 0 {
+            return self.clear();
+        }
+        let keep = self.bytes.saturating_sub(target_bytes);
+        self.trim_to(keep)
+    }
 }
 
 #[cfg(test)]
@@ -403,6 +413,21 @@ mod tests {
         assert_eq!(c.entries(), 0);
         assert_eq!(c.bytes(), 0);
         assert_eq!(c.hits(), 1);
+    }
+
+    #[test]
+    fn lru_row_cache_reclaim_bytes_zero_clears_all() {
+        let mut c: LruRowCache<u64, Vec<f32>> = LruRowCache::new(1024);
+        c.put(1, rows(64)); // 256 B
+        c.put(2, rows(64)); // 256 B
+        c.put(3, rows(64)); // 256 B
+        assert_eq!(c.reclaim_bytes(256), 256);
+        assert!(c.peek(&1).is_none());
+        assert_eq!(c.bytes(), 512);
+        // 0 means "reclaim everything", matching SHRINK 0 vision_cache.
+        assert_eq!(c.reclaim_bytes(0), 512);
+        assert_eq!(c.entries(), 0);
+        assert_eq!(c.bytes(), 0);
     }
 
     #[test]

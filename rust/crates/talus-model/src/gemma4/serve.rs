@@ -1332,18 +1332,7 @@ impl EngineCore for Gemma4Core<'_> {
                 }
                 ShedClass::VisionCache => {
                     if let Some(v) = self.engine.vision_mut() {
-                        let target_keep = if rem == 0 {
-                            0
-                        } else {
-                            let cur = v
-                                .vrow_line()
-                                .split_whitespace()
-                                .nth(1)
-                                .and_then(|s| s.parse::<usize>().ok())
-                                .unwrap_or(0);
-                            cur.saturating_sub(rem as usize)
-                        };
-                        let f = v.trim_cache(target_keep) as u64;
+                        let f = v.reclaim_cache(rem as usize) as u64;
                         if f > 0 {
                             freed = freed.saturating_add(f);
                             vrow = Some(v.vrow_line());
