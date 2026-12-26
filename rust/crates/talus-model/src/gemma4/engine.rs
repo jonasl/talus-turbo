@@ -352,6 +352,62 @@ impl Gemma4ParkedPayload {
     }
 }
 
+fn encode_gemma4_parked_payload(p: &Gemma4ParkedPayload) -> std::result::Result<Vec<u8>, String> {
+    let mut raw = Vec::with_capacity(p.payload_bytes() + 16 + p.layers.len() * 40);
+    let push_u64 = |b: &mut Vec<u8>, v: u64| b.extend_from_slice(&v.to_le_bytes());
+    push_u64(&mut raw, p.n_seen as u64);
+    push_u64(&mut raw, p.layers.len() as u64);
+    for l in &p.layers {
+        push_u64(&mut raw, l.rows as u64);
+        push_u64(&mut raw, l.next as u64);
+        push_u64(&mut raw, l.stored as u64);
+        push_u64(&mut raw, l.k_bytes.len() as u64);
+        raw.extend_from_slice(&l.k_bytes);
+        push_u64(&mut raw, l.v_bytes.len() as u64);
+        raw.extend_from_slice(&l.v_bytes);
+    }
+    Ok(raw)
+}
+
+fn decode_gemma4_parked_payload(raw: &[u8]) -> std::result::Result<Gemma4ParkedPayload, String> {
+    let mut cur = 0usize;
+    let take = |cur: &mut usize, n: usize| -> std::result::Result<&[u8], String> {
+        if *cur + n > raw.len() {
+            return Err("truncated gemma4 parked payload".into());
+        }
+        let s = &raw[*cur..*cur + n];
+        *cur += n;
+        Ok(s)
+    };
+    let take_u64 = |cur: &mut usize| -> std::result::Result<u64, String> {
+        let b = take(cur, 8)?;
+        Ok(u64::from_le_bytes(b.try_into().unwrap()))
+    };
+    let n_seen = take_u64(&mut cur)? as usize;
+    let n_layers = take_u64(&mut cur)? as usize;
+    let mut layers = Vec::with_capacity(n_layers.min(256));
+    for _ in 0..n_layers {
+        let rows = take_u64(&mut cur)? as usize;
+        let next = take_u64(&mut cur)? as usize;
+        let stored = take_u64(&mut cur)? as usize;
+        let k_len = take_u64(&mut cur)? as usize;
+        let k_bytes = take(&mut cur, k_len)?.to_vec();
+        let v_len = take_u64(&mut cur)? as usize;
+        let v_bytes = take(&mut cur, v_len)?.to_vec();
+        layers.push(Gemma4ParkedLayer {
+            rows,
+            next,
+            stored,
+            k_bytes,
+            v_bytes,
+        });
+    }
+    if cur != raw.len() {
+        return Err("trailing bytes in gemma4 parked payload".into());
+    }
+    Ok(Gemma4ParkedPayload { n_seen, layers })
+}
+
 /// P25: one conversation's KV state.  The engine keeps N of these (slot 0 =
 /// the single-session serve path, bit-identical to the pre-P25 fields); the
 /// batched serve scheduler activates a slot per step and packs multi-slot
@@ -418,6 +474,8 @@ pub struct Gemma4Options {
     pub kv_format: Option<talus_core_api::KvFormat>,
     /// Optional unified KV config (`talus_mem::kv::KvConfig`); governs shared budget & growth rule.
     pub kv_config: Option<talus_mem::KvConfig>,
+    /// Optional unified RAM+disk+async conversation cache config.
+    pub conv_cache_config: Option<talus_state::ConvCacheCliConfig>,
     /// Prefill chunk size (≤ [`MAX_CHUNK`]).
     pub chunk: usize,
     /// HIP device ordinal.
@@ -438,6 +496,7 @@ impl Default for Gemma4Options {
             kv_idle_evict_s: 0,
             kv_format: None,
             kv_config: None,
+            conv_cache_config: None,
             chunk: 1024,
             device: 0,
         }
@@ -890,7 +949,7 @@ pub struct Gemma4Engine {
     /// Set when a KV pool grew since the last MEM/POOL report.
     mem_dirty: bool,
     /// Shared host-RAM LRU conversation parking cache (`talus-state`).
-    conv_cache: talus_state::ConversationCache<Gemma4ParkedPayload>,
+    conv_cache: talus_state::TieredConvCache<Gemma4ParkedPayload>,
     /// Drafter scratch + verify-window capture buffers.
     msc: Option<MtpScratch>,
     /// Set around the verify forward: capture per-row post-norm hidden rows,
@@ -1209,6 +1268,30 @@ impl Gemma4Engine {
             max_ctx,
             1,
         );
+        let cc_cfg = opts
+            .conv_cache_config
+            .clone()
+            .unwrap_or_else(talus_state::ConvCacheCliConfig::from_env);
+        let disk_ident = talus_state::disk::DiskIdentity {
+            hash: talus_state::fnv64(
+                format!(
+                    "gemma4:{}:{}:{}:kv={}",
+                    model.meta.n_layer,
+                    model.meta.n_embd,
+                    model.meta.n_vocab,
+                    opts.kv_format
+                        .map_or("fp32", talus_core_api::KvFormat::as_str)
+                )
+                .as_bytes(),
+            ),
+            desc: format!("gemma4-L{}", model.meta.n_layer),
+        };
+        let conv_cache = talus_state::TieredConvCache::from_cli_config(
+            &cc_cfg,
+            disk_ident,
+            std::sync::Arc::new(encode_gemma4_parked_payload),
+            std::sync::Arc::new(decode_gemma4_parked_payload),
+        );
         let mut eng = Self {
             attn_layer_t: 0.0,
             mlp_layer_t: 0.0,
@@ -1275,23 +1358,7 @@ impl Gemma4Engine {
             mmq_ok: mmq_fits,
             mtp: None,
             mem_dirty: false,
-            conv_cache: talus_state::ConversationCache::new(talus_state::ConvCacheConfig {
-                max_bytes: std::env::var("TALUS_CONV_CACHE_MIB")
-                    .ok()
-                    .and_then(|v| v.parse::<usize>().ok())
-                    .unwrap_or(0)
-                    .saturating_mul(1024 * 1024),
-                max_slots: std::env::var("TALUS_CONV_CACHE_SLOTS")
-                    .ok()
-                    .and_then(|v| v.parse::<usize>().ok())
-                    .unwrap_or(4),
-                min_tokens: 256,
-                min_free_bytes: std::env::var("TALUS_CONV_CACHE_MIN_FREE_MIB")
-                    .ok()
-                    .and_then(|v| v.parse::<u64>().ok())
-                    .unwrap_or(2560)
-                    .saturating_mul(1024 * 1024),
-            }),
+            conv_cache,
             msc: None,
             capture_all: false,
             mtp_verify_base: 0,
@@ -1851,7 +1918,7 @@ impl Gemma4Engine {
     /// Evicts oldest unpinned parked conversations until at least `target_bytes` are freed
     /// (`0` = all unpinned). Returns exact bytes freed.
     pub fn shrink_conv_cache(&mut self, target_bytes: usize) -> usize {
-        let freed = self.conv_cache.evict_unpinned_bytes(target_bytes);
+        let freed = self.conv_cache.evict_unpinned_bytes(target_bytes, true);
         if freed > 0 {
             self.mem_dirty = true;
         }
@@ -2027,16 +2094,21 @@ impl Gemma4Engine {
         s: usize,
         prompt: &[i32],
     ) -> Result<Option<Vec<i32>>> {
-        let Some(m) = self.conv_cache.find_best_prefix(prompt, None, |_| true) else {
+        let Some((tokens, keys, payload, _from_disk)) =
+            self.conv_cache
+                .find_and_restore_tiered(prompt, None, |n| n < prompt.len())
+        else {
             return Ok(None);
         };
-        if m.matched_tokens >= prompt.len() {
-            return Ok(None);
-        }
-        let Some(entry) = self.conv_cache.take(m.index) else {
-            return Ok(None);
+        let payload_bytes = payload.payload_bytes();
+        let entry = talus_state::ParkedEntry {
+            tokens: tokens.clone(),
+            img_keys: keys,
+            payload,
+            payload_bytes,
+            pinned: false,
+            last_used: 0,
         };
-        let tokens = entry.tokens.clone();
         self.restore_parked_into_session(s, &entry)?;
         let _ = self.conv_cache.insert_with_admission(entry, None, true);
         Ok(Some(tokens))

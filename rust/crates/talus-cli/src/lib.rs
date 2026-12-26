@@ -189,6 +189,8 @@ pub struct CliConfig {
     pub kv_format: Option<talus_core_api::KvFormat>,
     /// Unified KV configuration parsed via `talus_mem::parse_kv_arg`.
     pub kv_config: talus_mem::KvConfig,
+    /// Unified RAM+disk+async conversation cache config parsed via `talus_state::parse_conv_cache_arg`.
+    pub conv_cache_config: talus_state::ConvCacheCliConfig,
     /// Laguna: teacher-forced decode tokens at end of prompt (`--force-decode <F>`, default `0`).
     pub force_decode: i32,
     /// Laguna: dump only forced-decode rows to `--dump-logits` (`--dump-decode-only`).
@@ -305,6 +307,7 @@ impl Default for CliConfig {
             kv_explicit: false,
             kv_format: None,
             kv_config: talus_mem::KvConfig::default(),
+            conv_cache_config: talus_state::ConvCacheCliConfig::from_env(),
             force_decode: 0,
             dump_decode_only: false,
             verify_test: 0,
@@ -449,6 +452,15 @@ where
     };
 
     while i < argv.len() {
+        if talus_state::parse_conv_cache_arg(
+            "talus-cli",
+            &argv,
+            &mut i,
+            &mut cfg.conv_cache_config,
+        )? {
+            i += 1;
+            continue;
+        }
         if talus_mem::parse_kv_arg("talus-cli", &argv, &mut i, &mut cfg.kv_config)? {
             cfg.kv_pool_tokens = cfg.kv_config.pool_tokens as i32;
             cfg.kv_idle_evict_s = cfg.kv_config.idle_evict_s as i32;
@@ -2392,6 +2404,7 @@ pub fn run_gemma4_cli(cfg: &CliConfig, model_path: &Path) -> i32 {
         idle_evict_s: cfg.kv_idle_evict_s.max(0) as u64,
         resident_tokens: cfg.kv_config.resident_tokens,
     });
+    opts.conv_cache_config = Some(cfg.conv_cache_config.clone());
     if cfg.chunk > 0 {
         opts.chunk = cfg.chunk as usize;
     }

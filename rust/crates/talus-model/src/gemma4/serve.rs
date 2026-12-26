@@ -1293,7 +1293,7 @@ impl EngineCore for Gemma4Core<'_> {
                 self.solo_cached.clear();
             }
         }
-        self.engine.clear_conv_cache();
+        let _ = self.engine.shrink_conv_cache(0);
         (any_busy, evicted, None)
     }
 
@@ -1566,10 +1566,13 @@ pub fn serve_main(args: impl Iterator<Item = String>) -> Result<i32> {
     let argv: Vec<String> = args.collect();
     let mut opts = Gemma4Options::default();
     let mut kv_cfg = talus_mem::KvConfig::default();
+    let mut conv_cfg = talus_state::ConvCacheCliConfig::from_env();
     let mut i = 0;
     while i < argv.len() {
         if talus_mem::parse_kv_arg("talus-gemma4", &argv, &mut i, &mut kv_cfg)
             .map_err(|reason| talus_core_api::CoreError::InvalidArgument { reason })?
+            || talus_state::parse_conv_cache_arg("talus-gemma4", &argv, &mut i, &mut conv_cfg)
+                .map_err(|reason| talus_core_api::CoreError::InvalidArgument { reason })?
         {
             i += 1;
             continue;
@@ -1619,6 +1622,7 @@ pub fn serve_main(args: impl Iterator<Item = String>) -> Result<i32> {
         opts.kv_pool_rows = opts.max_ctx;
     }
     opts.kv_config = Some(kv_cfg);
+    opts.conv_cache_config = Some(conv_cfg);
     let mut engine = Gemma4Engine::new(opts)?;
     serve(&mut engine, &[1])?;
     Ok(0)
