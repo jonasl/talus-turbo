@@ -488,6 +488,14 @@ impl KvVmmPool {
         (self.page_size as i64) << CHUNK_SHIFT
     }
 
+    /// Configures warm-reuse retention cap from a logical row count (matching `KvGrowthPolicy::retain_rows`).
+    pub fn set_retain_rows(&mut self, retain_rows: usize) {
+        let chunk = self.chunk_cells().max(1) as usize;
+        let chunks = retain_rows.div_ceil(chunk);
+        self.retain_limit = chunks;
+        self.map.set_retain_limit(chunks);
+    }
+
     /// Bytes the pool has reserved virtually (mapped VRAM is less under grow).
     #[inline]
     pub fn virtual_bytes(&self) -> u64 {
@@ -1111,6 +1119,61 @@ impl KvVmmPool {
         self.find(ss_ptr).map_or(0, |i| {
             self.map.held(self.lanes[i].id) as i64 * self.chunk_cells()
         })
+    }
+}
+
+impl crate::kv::KvStorageBackend for KvVmmPool {
+    fn align_rows(&self) -> usize {
+        self.chunk_cells().max(1) as usize
+    }
+
+    fn slot_count(&self) -> usize {
+        self.lanes.len()
+    }
+
+    fn slot_cap_rows(&self, slot: usize) -> usize {
+        self.lane_held_cells(slot) as usize
+    }
+
+    fn resize_slot(
+        &mut self,
+        slot: usize,
+        new_cap: usize,
+        _copy_rows: usize,
+    ) -> Result<(), talus_core_api::CoreError> {
+        let ok = self
+            .reserve_lane(slot, new_cap as i64)
+            .map_err(|reason| talus_core_api::CoreError::InvalidArgument { reason })?;
+        if !ok {
+            return Err(talus_core_api::CoreError::InvalidArgument {
+                reason: format!(
+                    "KV pool full: lane {slot} could not reserve {new_cap} cells (pool {})",
+                    self.pool_stats(0).0
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    fn shrink_slot(
+        &mut self,
+        slot: usize,
+        keep_rows: usize,
+    ) -> Result<u64, talus_core_api::CoreError> {
+        let before = self.vram_bytes();
+        self.shrink_lane(slot, keep_rows as i64)
+            .map_err(|reason| talus_core_api::CoreError::InvalidArgument { reason })?;
+        Ok(before.saturating_sub(self.vram_bytes()))
+    }
+
+    fn flush_retained(&mut self) -> u64 {
+        let before = self.vram_bytes();
+        KvVmmPool::flush_retained(self);
+        before.saturating_sub(self.vram_bytes())
+    }
+
+    fn resident_bytes(&self) -> u64 {
+        self.vram_bytes()
     }
 }
 

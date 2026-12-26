@@ -7,6 +7,7 @@ pub mod budget;
 pub mod error;
 pub mod expert_cache;
 pub mod kfd;
+pub mod kv;
 pub mod kv_pool;
 pub mod kv_vmm;
 pub mod placement;
@@ -22,6 +23,11 @@ pub use budget::{
     ReservationId, DEFAULT_FLOOR_BYTES, GIB, KIB, MIB, MIMO_FLOOR_BYTES,
 };
 pub use error::{MemError, Result};
+pub use kv::{
+    align_up_rows, extract_kv_args, parse_kv_arg, plan_kv_growth, GrowOutcome, KvConfig,
+    KvGrowthMode, KvGrowthPolicy, KvPoolLedger, KvPoolManager, KvSlotMeta, KvStorageBackend,
+    DEFAULT_KV_GROW_STEP, DEFAULT_KV_INITIAL_ROWS,
+};
 pub use kv_pool::{
     check_shared_kv_pool_fit, kv_pool_cap_warning, kv_pool_eviction_plan, kv_pool_pressure_victims,
     per_session_kv_cap, shared_session_kv_caps, KvChunkMap, KvHostPools, KvPoolLane, LaneId,

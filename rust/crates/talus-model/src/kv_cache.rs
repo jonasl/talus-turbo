@@ -135,11 +135,11 @@ impl GpuKvBuffers {
 
     /// Allocate SWA rings and initial global buffers if not yet allocated.
     /// Returns `Ok(true)` if freshly allocated (so callers can invalidate captured HIP graphs).
-    pub fn alloc_base(
+    pub fn alloc_base_exact(
         &mut self,
         geom: KvGeometry,
-        init_global: usize,
-        initial_rows: usize,
+        init_global_cap: usize,
+        stream: hipStream_t,
     ) -> Result<bool> {
         if self.allocated {
             return Ok(false);
@@ -159,35 +159,37 @@ impl GpuKvBuffers {
         self.kv_bytes = bytes;
         self.global_cap = 0;
         self.allocated = true;
-        let _ = self.ensure_global_cap(geom, init_global, initial_rows, std::ptr::null_mut())?;
+        if init_global_cap > 0 {
+            let _ = self.resize_global_cap(geom, init_global_cap, 0, stream)?;
+        }
         Ok(true)
     }
 
-    /// Grow global K/V (+ split scale) buffers to at least `need` rows, copying existing rows
-    /// via D2D `hipMemcpyAsync`. Returns `Ok(true)` if buffers were reallocated (so callers can
-    /// invalidate captured HIP graphs).
-    pub fn ensure_global_cap(
+    /// Resize global K/V (+ split scale) buffers to **exactly** `new_cap` rows, copying
+    /// `0..copy_rows` via D2D `hipMemcpyAsync`. Failure-atomic: old buffers remain untouched if
+    /// allocation fails.
+    ///
+    /// Growth sizing policy lives in `talus_mem::kv::plan_kv_growth` — never inside this buffer
+    /// owner.
+    pub fn resize_global_cap(
         &mut self,
         geom: KvGeometry,
-        need: usize,
-        initial_rows: usize,
+        new_cap: usize,
+        copy_rows: usize,
         stream: hipStream_t,
     ) -> Result<bool> {
-        if need <= self.global_cap {
+        if new_cap == self.global_cap {
             return Ok(false);
         }
-        let mut new_cap = if self.global_cap == 0 {
-            initial_rows.max(need)
-        } else {
-            (self.global_cap * 2).max(need)
-        };
-        new_cap = (new_cap + 255) & !255;
-
+        if new_cap == 0 {
+            let _ = self.release();
+            return Ok(true);
+        }
         let k_row_b = geom.global_row_bytes(false);
         let v_row_b = geom.global_row_bytes(true);
         let s_row_b = geom.global_scale_row_bytes();
         let has_scales = geom.format.has_split_scales();
-        let old_cap = self.global_cap;
+        let copy_n = copy_rows.min(self.global_cap).min(new_cap);
 
         let mut new_k = Vec::with_capacity(geom.n_global);
         let mut new_v = Vec::with_capacity(geom.n_global);
@@ -197,27 +199,27 @@ impl GpuKvBuffers {
         for g in 0..geom.n_global {
             let kb = DevBuf::alloc(new_cap * k_row_b)?;
             let vb = DevBuf::alloc(new_cap * v_row_b)?;
-            if old_cap > 0 && g < self.k_glob.len() {
+            if copy_n > 0 && g < self.k_glob.len() {
                 unsafe {
                     hip_err(
                         hipMemcpyAsync(
                             kb.as_mut_ptr(),
                             self.k_glob[g].as_ptr(),
-                            old_cap * k_row_b,
+                            copy_n * k_row_b,
                             hipMemcpyDeviceToDevice,
                             stream,
                         ),
-                        "grow k_glob",
+                        "resize k_glob",
                     )?;
                     hip_err(
                         hipMemcpyAsync(
                             vb.as_mut_ptr(),
                             self.v_glob[g].as_ptr(),
-                            old_cap * v_row_b,
+                            copy_n * v_row_b,
                             hipMemcpyDeviceToDevice,
                             stream,
                         ),
-                        "grow v_glob",
+                        "resize v_glob",
                     )?;
                 }
             }
@@ -227,8 +229,8 @@ impl GpuKvBuffers {
             if has_scales {
                 let ksb = DevBuf::alloc(new_cap * s_row_b)?;
                 let vsb = DevBuf::alloc(new_cap * s_row_b)?;
-                if old_cap > 0 && g < self.ks_glob.len() {
-                    let copy_sb = old_cap * s_row_b;
+                if copy_n > 0 && g < self.ks_glob.len() {
+                    let copy_sb = copy_n * s_row_b;
                     unsafe {
                         hip_err(
                             hipMemcpyAsync(
@@ -238,7 +240,7 @@ impl GpuKvBuffers {
                                 hipMemcpyDeviceToDevice,
                                 stream,
                             ),
-                            "grow ks_glob",
+                            "resize ks_glob",
                         )?;
                         hip_err(
                             hipMemcpyAsync(
@@ -248,7 +250,7 @@ impl GpuKvBuffers {
                                 hipMemcpyDeviceToDevice,
                                 stream,
                             ),
-                            "grow vs_glob",
+                            "resize vs_glob",
                         )?;
                     }
                 }
@@ -256,9 +258,9 @@ impl GpuKvBuffers {
                 new_vs.push(vsb);
             }
         }
-        if old_cap > 0 {
+        if copy_n > 0 {
             unsafe {
-                hip_err(hipStreamSynchronize(stream), "sync grow kv")?;
+                hip_err(hipStreamSynchronize(stream), "sync resize kv")?;
             }
         }
         let old_glob_b: usize = self.k_glob.iter().map(DevBuf::bytes).sum::<usize>()
@@ -276,6 +278,52 @@ impl GpuKvBuffers {
         self.vs_glob = new_vs;
         self.global_cap = new_cap;
         Ok(true)
+    }
+
+    /// Allocate SWA rings and initial global buffers if not yet allocated.
+    /// Returns `Ok(true)` if freshly allocated (so callers can invalidate captured HIP graphs).
+    pub fn alloc_base(
+        &mut self,
+        geom: KvGeometry,
+        init_global: usize,
+        initial_rows: usize,
+    ) -> Result<bool> {
+        let cap = talus_mem::plan_kv_growth(
+            talus_mem::KvGrowthPolicy {
+                initial_rows,
+                ..talus_mem::KvGrowthPolicy::default()
+            },
+            0,
+            init_global.max(initial_rows),
+            usize::MAX,
+            256,
+        );
+        self.alloc_base_exact(geom, cap, std::ptr::null_mut())
+    }
+
+    /// Grow global K/V (+ split scale) buffers to at least `need` rows using the unified
+    /// [`talus_mem::plan_kv_growth`] rule.
+    pub fn ensure_global_cap(
+        &mut self,
+        geom: KvGeometry,
+        need: usize,
+        initial_rows: usize,
+        stream: hipStream_t,
+    ) -> Result<bool> {
+        if need <= self.global_cap {
+            return Ok(false);
+        }
+        let new_cap = talus_mem::plan_kv_growth(
+            talus_mem::KvGrowthPolicy {
+                initial_rows,
+                ..talus_mem::KvGrowthPolicy::default()
+            },
+            self.global_cap,
+            need,
+            usize::MAX,
+            256,
+        );
+        self.resize_global_cap(geom, new_cap, self.global_cap, stream)
     }
 
     /// Snapshot live GPU KV buffers (`n_seen` populated tokens) to host RAM.
