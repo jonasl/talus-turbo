@@ -718,6 +718,23 @@ int tki_feag_shortlist_top2(const float* logits, const int32_t* vocab_ids,
                             int n_vocab, float softcap,
                             int32_t* out_tok2, float* out_conf2, void* stream);
 
+/* Exact sparse softmax shortlist extraction for lossless sampled speculative drafting.
+ * Output buffer layout (1032 bytes): { int32_t count; float max_p; int32_t ids[128]; float probs[128]; }.
+ * If <= 128 shortlist entries have (scaled_logit - max) > log_thresh, writes count = N (1..128),
+ * exact full-vocab max_p = 1/sum_exp, and their mapped vocab_ids + exact softmax probs.
+ * Otherwise writes count = -1 and exact max_p so the host can skip or fall back to full logits. */
+typedef struct {
+    int32_t count;
+    float max_p;
+    int32_t ids[128];
+    float probs[128];
+} tki_feag_sparse_out_t;
+
+int tki_feag_shortlist_sparse(const float* logits, const int32_t* vocab_ids,
+                              int n_vocab, float softcap, float inv_temp,
+                              float log_thresh, tki_feag_sparse_out_t* out,
+                              void* stream);
+
 /* Fused single-row RMSNorm -> optional FP16 and/or F32 outputs (eliminates D2D copy + f32_to_f16). */
 int tki_feag_rms_norm_out(const float* src, const float* w,
                           void* dst_f16, float* dst_f32,

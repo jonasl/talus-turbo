@@ -75,6 +75,26 @@ impl Default for TkiAttnSlotDesc {
     }
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct TkiFeagSparseOut {
+    pub count: i32,
+    pub max_p: f32,
+    pub ids: [i32; 128],
+    pub probs: [f32; 128],
+}
+
+impl Default for TkiFeagSparseOut {
+    fn default() -> Self {
+        Self {
+            count: 0,
+            max_p: 0.0,
+            ids: [0; 128],
+            probs: [0.0; 128],
+        }
+    }
+}
+
 #[allow(non_snake_case)]
 pub struct Tki {
     _lib: *mut c_void,
@@ -1218,6 +1238,16 @@ pub struct Tki {
         *mut f32,
         *mut c_void,
     ) -> c_int,
+    pub tki_feag_shortlist_sparse: unsafe extern "C" fn(
+        *const f32,
+        *const i32,
+        c_int,
+        f32,
+        f32,
+        f32,
+        *mut TkiFeagSparseOut,
+        *mut c_void,
+    ) -> c_int,
     pub tki_feag_rms_norm_out: unsafe extern "C" fn(
         *const f32,
         *const f32,
@@ -1623,6 +1653,7 @@ impl Tki {
                 tki_feag_attn_step: dlsym_fn(lib, "tki_feag_attn_step")?,
                 tki_feag_shortlist_top1: dlsym_fn(lib, "tki_feag_shortlist_top1")?,
                 tki_feag_shortlist_top2: dlsym_fn(lib, "tki_feag_shortlist_top2")?,
+                tki_feag_shortlist_sparse: dlsym_fn(lib, "tki_feag_shortlist_sparse")?,
                 tki_feag_rms_norm_out: dlsym_fn(lib, "tki_feag_rms_norm_out")?,
                 tki_feag_qkv_nf4: dlsym_fn(lib, "tki_feag_qkv_nf4")?,
                 tki_feag_qk_rope: dlsym_fn(lib, "tki_feag_qk_rope")?,

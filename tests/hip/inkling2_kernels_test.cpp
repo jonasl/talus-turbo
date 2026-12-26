@@ -2189,6 +2189,380 @@ static void test_fv51_verify_and_bench() {
     CHECK_HIP(hipFree(d_meta)); CHECK_HIP(hipFree(d_cb)); CHECK_HIP(hipFree(d_dnr));
 }
 
+static void test_v11_aux_and_sparse() {
+    auto alloc_cp = [](const auto& v) {
+        void* p = nullptr;
+        CHECK_HIP(hipMalloc(&p, v.size() * sizeof(v[0])));
+        CHECK_HIP(hipMemcpy(p, v.data(), v.size() * sizeof(v[0]), hipMemcpyHostToDevice));
+        return p;
+    };
+    auto to_bf16_vec = [](const std::vector<float>& f) {
+        std::vector<uint16_t> out(f.size());
+        for (size_t i = 0; i < f.size(); ++i) {
+            uint32_t u;
+            std::memcpy(&u, &f[i], 4);
+            out[i] = static_cast<uint16_t>((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+        }
+        return out;
+    };
+    auto bf16_to_f = [](uint16_t b) {
+        uint32_t u = static_cast<uint32_t>(b) << 16;
+        float f;
+        std::memcpy(&f, &u, 4);
+        return f;
+    };
+    auto to_half_vec = [](const std::vector<float>& f) {
+        std::vector<__half> out(f.size());
+        for (size_t i = 0; i < f.size(); ++i) out[i] = __float2half(f[i]);
+        return out;
+    };
+
+    // 1. Loop controller BF16 rank=64 coalesced + 8-row-tiled parity (M = 1, 2, 7, 8, 12, 17)
+    {
+        const int D = 2304, rank = 64, max_m = 17;
+        const float eps = 1e-6f;
+        auto cur0 = make_vec(max_m * D, 1101, 0.4f);
+        auto cur1 = make_vec(max_m * D, 1102, 0.4f);
+        auto cur2 = make_vec(max_m * D, 1103, 0.4f);
+        auto msg = make_vec(max_m * 4 * D, 1104, 0.4f);
+        std::vector<std::vector<uint16_t>> wd(3), wg(3), wf(3);
+        for (int ch = 0; ch < 3; ++ch) {
+            wd[ch] = to_bf16_vec(make_vec(rank * 2 * D, 1110 + ch * 3, 0.05f));
+            wg[ch] = to_bf16_vec(make_vec(D * rank, 1111 + ch * 3, 0.15f));
+            wf[ch] = to_bf16_vec(make_vec(D * rank, 1112 + ch * 3, 0.15f));
+        }
+        float *dc0 = static_cast<float*>(alloc_cp(cur0));
+        float *dc1 = static_cast<float*>(alloc_cp(cur1));
+        float *dc2 = static_cast<float*>(alloc_cp(cur2));
+        float *dmsg = static_cast<float*>(alloc_cp(msg));
+        void *dwd[3], *dwg[3], *dwf[3];
+        for (int ch = 0; ch < 3; ++ch) {
+            dwd[ch] = alloc_cp(wd[ch]);
+            dwg[ch] = alloc_cp(wg[ch]);
+            dwf[ch] = alloc_cp(wf[ch]);
+        }
+        float *dinv, *dgate, *do0, *do1, *do2;
+        CHECK_HIP(hipMalloc(&dinv, 6 * max_m * 4));
+        CHECK_HIP(hipMalloc(&dgate, 3 * max_m * rank * 4));
+        CHECK_HIP(hipMalloc(&do0, max_m * D * 4));
+        CHECK_HIP(hipMalloc(&do1, max_m * D * 4));
+        CHECK_HIP(hipMalloc(&do2, max_m * D * 4));
+
+        // CPU reference for all max_m rows
+        std::vector<std::vector<float>> ref(3, std::vector<float>(max_m * D));
+        const std::vector<float>* curs[3] = {&cur0, &cur1, &cur2};
+        for (int ch = 0; ch < 3; ++ch) {
+            for (int m = 0; m < max_m; ++m) {
+                double ssc = 0.0, ssm = 0.0;
+                for (int i = 0; i < D; ++i) {
+                    float c = (*curs[ch])[m * D + i];
+                    float mv = msg[(m * 4 + ch) * D + i];
+                    ssc += double(c) * c;
+                    ssm += double(mv) * mv;
+                }
+                float inv_c = 1.0f / std::sqrt(float(ssc / D) + eps);
+                float inv_m = 1.0f / std::sqrt(float(ssm / D) + eps);
+                std::vector<float> gvec(rank, 0.0f);
+                for (int r = 0; r < rank; ++r) {
+                    double dc = 0.0, dm = 0.0;
+                    for (int i = 0; i < D; ++i) {
+                        dc += double(bf16_to_f(wd[ch][r * 2 * D + i])) * (*curs[ch])[m * D + i];
+                        dm += double(bf16_to_f(wd[ch][r * 2 * D + D + i])) * msg[(m * 4 + ch) * D + i];
+                    }
+                    gvec[r] = float(dc * inv_c + dm * inv_m);
+                }
+                for (int i = 0; i < D; ++i) {
+                    double ga = 0.0, fa = 0.0;
+                    for (int r = 0; r < rank; ++r) {
+                        ga += double(bf16_to_f(wg[ch][i * rank + r])) * gvec[r];
+                        fa += double(bf16_to_f(wf[ch][i * rank + r])) * gvec[r];
+                    }
+                    float c = (*curs[ch])[m * D + i];
+                    float mv = msg[(m * 4 + ch) * D + i];
+                    ref[ch][m * D + i] = (1.0f - std::tanh(float(fa))) * c + std::tanh(float(ga)) * mv;
+                }
+            }
+        }
+
+        float worst1 = 0.0f, worst3 = 0.0f;
+        for (int m : {1, 2, 7, 8, 12, 17}) {
+            CHECK_HIP(hipError_t(tki_loop_ctrl_step(
+                dc0, dmsg, 4, 0, dwd[0], dwg[0], dwf[0], 1, dinv, dgate, do0, m, D, rank, eps, nullptr)));
+            CHECK_HIP(hipDeviceSynchronize());
+            std::vector<float> got0(m * D);
+            CHECK_HIP(hipMemcpy(got0.data(), do0, m * D * 4, hipMemcpyDeviceToHost));
+            for (int i = 0; i < m * D; ++i) worst1 = std::max(worst1, std::fabs(got0[i] - ref[0][i]));
+
+            tki_fptr3_t cp = {{dc0, dc1, dc2}};
+            tki_ptr3_t wp_d = {{dwd[0], dwd[1], dwd[2]}};
+            tki_ptr3_t wp_g = {{dwg[0], dwg[1], dwg[2]}};
+            tki_ptr3_t wp_f = {{dwf[0], dwf[1], dwf[2]}};
+            tki_mut_fptr3_t op = {{do0, do1, do2}};
+            CHECK_HIP(hipError_t(tki_loop_ctrl_step3(
+                cp, dmsg, wp_d, wp_g, wp_f, 1, dinv, dgate, op, m, D, rank, eps, nullptr)));
+            CHECK_HIP(hipDeviceSynchronize());
+            float* dos[3] = {do0, do1, do2};
+            for (int ch = 0; ch < 3; ++ch) {
+                CHECK_HIP(hipMemcpy(got0.data(), dos[ch], m * D * 4, hipMemcpyDeviceToHost));
+                for (int i = 0; i < m * D; ++i) worst3 = std::max(worst3, std::fabs(got0[i] - ref[ch][i]));
+            }
+        }
+        std::printf("loop_ctrl_bf16_r64(1..17): step1=%.3e  step3=%.3e\n", worst1, worst3);
+        if (worst1 > 5e-4f || worst3 > 5e-4f) std::exit(37);
+
+        CHECK_HIP(hipFree(dc0)); CHECK_HIP(hipFree(dc1)); CHECK_HIP(hipFree(dc2)); CHECK_HIP(hipFree(dmsg));
+        for (int ch = 0; ch < 3; ++ch) {
+            CHECK_HIP(hipFree(dwd[ch])); CHECK_HIP(hipFree(dwg[ch])); CHECK_HIP(hipFree(dwf[ch]));
+        }
+        CHECK_HIP(hipFree(dinv)); CHECK_HIP(hipFree(dgate));
+        CHECK_HIP(hipFree(do0)); CHECK_HIP(hipFree(do1)); CHECK_HIP(hipFree(do2));
+    }
+
+    // 2. Wave32-parallel k_route_sigmoid_bias_topk with exact tie-breaking
+    {
+        const int T = 8, n_exp = 128, top_k = 8;
+        auto logits = make_vec(T * n_exp, 1130, 2.0f);
+        auto bias = make_vec(n_exp, 1131, 0.25f);
+        // Inject exact score ties in row 0 to verify smaller-index tie-breaking!
+        logits[3] = logits[35] = logits[67] = logits[99] = 4.0f;
+        bias[3] = bias[35] = bias[67] = bias[99] = 0.5f;
+        float *dl = static_cast<float*>(alloc_cp(logits));
+        float *db = static_cast<float*>(alloc_cp(bias));
+        int32_t *dids; float *dw;
+        CHECK_HIP(hipMalloc(&dids, T * top_k * 4));
+        CHECK_HIP(hipMalloc(&dw, T * top_k * 4));
+        CHECK_HIP(hipError_t(tki_route_sigmoid_bias_topk(dl, db, dids, dw, T, n_exp, top_k, 1.5f, nullptr)));
+        CHECK_HIP(hipDeviceSynchronize());
+        std::vector<int32_t> gids(T * top_k);
+        std::vector<float> gw(T * top_k);
+        CHECK_HIP(hipMemcpy(gids.data(), dids, T * top_k * 4, hipMemcpyDeviceToHost));
+        CHECK_HIP(hipMemcpy(gw.data(), dw, T * top_k * 4, hipMemcpyDeviceToHost));
+        float wdiff = 0.0f;
+        for (int t = 0; t < T; ++t) {
+            std::vector<float> ps(n_exp), sc(n_exp);
+            for (int e = 0; e < n_exp; ++e) {
+                ps[e] = 1.0f / (1.0f + std::exp(-logits[t * n_exp + e]));
+                sc[e] = ps[e] + bias[e];
+            }
+            std::vector<int32_t> rids(top_k);
+            std::vector<float> rps(top_k);
+            float wsum = 0.0f;
+            for (int k = 0; k < top_k; ++k) {
+                int be = -1; float bs = -1e38f;
+                for (int e = 0; e < n_exp; ++e) {
+                    if (sc[e] > bs) { bs = sc[e]; be = e; }
+                }
+                rids[k] = be; rps[k] = ps[be]; wsum += ps[be]; sc[be] = -1e38f;
+            }
+            for (int k = 0; k < top_k; ++k) {
+                if (gids[t * top_k + k] != rids[k]) {
+                    std::fprintf(stderr, "route_topk tie/id mismatch t=%d k=%d got=%d ref=%d\n",
+                                 t, k, gids[t * top_k + k], rids[k]);
+                    std::exit(38);
+                }
+                wdiff = std::max(wdiff, std::fabs(gw[t * top_k + k] - rps[k] * (1.5f / (wsum + 1e-20f))));
+            }
+        }
+        std::printf("route_topk_wave32(128e):   id_exact=1  w_diff=%.3e\n", wdiff);
+        if (wdiff > 1e-5f) std::exit(38);
+        CHECK_HIP(hipFree(dl)); CHECK_HIP(hipFree(db)); CHECK_HIP(hipFree(dids)); CHECK_HIP(hipFree(dw));
+    }
+
+    // 3. 8-row-batched R51+router, R51+QKV+eora+sink, R51_3072+eora parity vs 1-row ground truth
+    {
+        const int max_m = 20;
+        auto x0 = make_vec(max_m * 2304, 1140, 0.5f);
+        auto x1 = make_vec(max_m * 2304, 1141, 0.5f);
+        auto x2 = make_vec(max_m * 2304, 1142, 0.5f);
+        auto x3 = make_vec(max_m * 3072, 1143, 0.5f);
+        auto sg2 = make_vec(2304, 1144, 1.0f);
+        auto q9 = make_vec(81, 1145, 0.3f);
+        auto sg3 = make_vec(3072, 1146, 1.0f);
+        auto q3 = make_vec(9, 1147, 0.3f);
+        auto rw = to_half_vec(make_vec(128 * 2304, 1148, 0.1f));
+        auto eb2 = to_half_vec(make_vec(32 * 2304, 1149, 0.1f));
+        auto eb3 = to_half_vec(make_vec(32 * 3072, 1150, 0.1f));
+        auto skw = to_bf16_vec(make_vec(24 * 2304, 1151, 0.1f));
+
+        float *dx0 = static_cast<float*>(alloc_cp(x0));
+        float *dx1 = static_cast<float*>(alloc_cp(x1));
+        float *dx2 = static_cast<float*>(alloc_cp(x2));
+        float *dx3 = static_cast<float*>(alloc_cp(x3));
+        float *dsg2 = static_cast<float*>(alloc_cp(sg2));
+        float *dq9 = static_cast<float*>(alloc_cp(q9));
+        float *dsg3 = static_cast<float*>(alloc_cp(sg3));
+        float *dq3 = static_cast<float*>(alloc_cp(q3));
+        void *drw = alloc_cp(rw), *deb2 = alloc_cp(eb2), *deb3 = alloc_cp(eb3);
+        uint16_t *dskw = static_cast<uint16_t*>(alloc_cp(skw));
+
+        void *dxr_ref, *dxr_bat;
+        float *drl_ref, *drl_bat, *det_ref, *det_bat, *dsk_ref, *dsk_bat;
+        CHECK_HIP(hipMalloc(&dxr_ref, 3 * max_m * 3072 * 2));
+        CHECK_HIP(hipMalloc(&dxr_bat, 3 * max_m * 3072 * 2));
+        CHECK_HIP(hipMalloc(&drl_ref, max_m * 128 * 4));
+        CHECK_HIP(hipMalloc(&drl_bat, max_m * 128 * 4));
+        CHECK_HIP(hipMalloc(&det_ref, max_m * 32 * 4));
+        CHECK_HIP(hipMalloc(&det_bat, max_m * 32 * 4));
+        CHECK_HIP(hipMalloc(&dsk_ref, max_m * 24 * 4));
+        CHECK_HIP(hipMalloc(&dsk_bat, max_m * 24 * 4));
+
+        // 1-row ground truth for all max_m rows
+        for (int r = 0; r < max_m; ++r) {
+            CHECK_HIP(hipError_t(tki_fv51_moe_r51_router(
+                dx0 + r * 2304, dsg2, dq9, static_cast<__half*>(dxr_ref) + r * 2304,
+                drw, drl_ref + r * 128, 1, nullptr)));
+        }
+        CHECK_HIP(hipDeviceSynchronize());
+        std::vector<float> rl_ref(max_m * 128), rl_bat(max_m * 128);
+        std::vector<__half> xr_ref(max_m * 2304), xr_bat(max_m * 2304);
+        CHECK_HIP(hipMemcpy(rl_ref.data(), drl_ref, rl_ref.size() * 4, hipMemcpyDeviceToHost));
+        CHECK_HIP(hipMemcpy(xr_ref.data(), dxr_ref, xr_ref.size() * 2, hipMemcpyDeviceToHost));
+
+        float d_router = 0.0f, d_qkv = 0.0f, d_3072 = 0.0f;
+        for (int m : {2, 7, 8, 12, 13}) {
+            CHECK_HIP(hipError_t(tki_fv51_moe_r51_router(dx0, dsg2, dq9, dxr_bat, drw, drl_bat, m, nullptr)));
+            CHECK_HIP(hipDeviceSynchronize());
+            CHECK_HIP(hipMemcpy(rl_bat.data(), drl_bat, m * 128 * 4, hipMemcpyDeviceToHost));
+            CHECK_HIP(hipMemcpy(xr_bat.data(), dxr_bat, m * 2304 * 2, hipMemcpyDeviceToHost));
+            for (int i = 0; i < m * 128; ++i) d_router = std::max(d_router, std::fabs(rl_bat[i] - rl_ref[i]));
+            for (int i = 0; i < m * 2304; ++i)
+                d_router = std::max(d_router, std::fabs(__half2float(xr_bat[i]) - __half2float(xr_ref[i])));
+        }
+
+        // QKV R51 + eora_b + sink_proj
+        std::vector<float> et_ref(max_m * 32), et_bat(max_m * 32), sk_ref(max_m * 24), sk_bat(max_m * 24);
+        for (int r = 0; r < max_m; ++r) {
+            CHECK_HIP(hipError_t(tki_fv51_r51_qkv_2304(
+                dx0 + r * 2304, dx1 + r * 2304, dx2 + r * 2304, dsg2, dq9, dxr_ref,
+                deb2, det_ref + r * 32, dskw, dsk_ref + r * 24, 1, 3, nullptr)));
+        }
+        CHECK_HIP(hipDeviceSynchronize());
+        CHECK_HIP(hipMemcpy(et_ref.data(), det_ref, et_ref.size() * 4, hipMemcpyDeviceToHost));
+        CHECK_HIP(hipMemcpy(sk_ref.data(), dsk_ref, sk_ref.size() * 4, hipMemcpyDeviceToHost));
+        for (int m : {2, 7, 8, 12, 13}) {
+            CHECK_HIP(hipError_t(tki_fv51_r51_qkv_2304(
+                dx0, dx1, dx2, dsg2, dq9, dxr_bat, deb2, det_bat, dskw, dsk_bat, m, 3, nullptr)));
+            CHECK_HIP(hipDeviceSynchronize());
+            CHECK_HIP(hipMemcpy(et_bat.data(), det_bat, m * 32 * 4, hipMemcpyDeviceToHost));
+            CHECK_HIP(hipMemcpy(sk_bat.data(), dsk_bat, m * 24 * 4, hipMemcpyDeviceToHost));
+            for (int i = 0; i < m * 32; ++i) d_qkv = std::max(d_qkv, std::fabs(et_bat[i] - et_ref[i]));
+            for (int i = 0; i < m * 24; ++i) d_qkv = std::max(d_qkv, std::fabs(sk_bat[i] - sk_ref[i]));
+        }
+
+        // R51-3072 + eora_b
+        for (int r = 0; r < max_m; ++r) {
+            CHECK_HIP(hipError_t(tki_fv51_r51_3072(
+                dx3 + r * 3072, dsg3, dq3, dxr_ref, deb3, det_ref + r * 32, 1, nullptr)));
+        }
+        CHECK_HIP(hipDeviceSynchronize());
+        CHECK_HIP(hipMemcpy(et_ref.data(), det_ref, et_ref.size() * 4, hipMemcpyDeviceToHost));
+        for (int m : {2, 7, 8, 12, 17, 20}) {
+            CHECK_HIP(hipError_t(tki_fv51_r51_3072(dx3, dsg3, dq3, dxr_bat, deb3, det_bat, m, nullptr)));
+            CHECK_HIP(hipDeviceSynchronize());
+            CHECK_HIP(hipMemcpy(et_bat.data(), det_bat, m * 32 * 4, hipMemcpyDeviceToHost));
+            for (int i = 0; i < m * 32; ++i) d_3072 = std::max(d_3072, std::fabs(et_bat[i] - et_ref[i]));
+        }
+        std::printf("fv51_r51_8r(2..20):        router=%.3e  qkv=%.3e  r3072=%.3e\n", d_router, d_qkv, d_3072);
+        if (d_router > 1e-4f || d_qkv > 1e-4f || d_3072 > 1e-4f) std::exit(39);
+
+        CHECK_HIP(hipFree(dx0)); CHECK_HIP(hipFree(dx1)); CHECK_HIP(hipFree(dx2)); CHECK_HIP(hipFree(dx3));
+        CHECK_HIP(hipFree(dsg2)); CHECK_HIP(hipFree(dq9)); CHECK_HIP(hipFree(dsg3)); CHECK_HIP(hipFree(dq3));
+        CHECK_HIP(hipFree(drw)); CHECK_HIP(hipFree(deb2)); CHECK_HIP(hipFree(deb3)); CHECK_HIP(hipFree(dskw));
+        CHECK_HIP(hipFree(dxr_ref)); CHECK_HIP(hipFree(dxr_bat));
+        CHECK_HIP(hipFree(drl_ref)); CHECK_HIP(hipFree(drl_bat));
+        CHECK_HIP(hipFree(det_ref)); CHECK_HIP(hipFree(det_bat));
+        CHECK_HIP(hipFree(dsk_ref)); CHECK_HIP(hipFree(dsk_bat));
+    }
+
+    // 4. GPU k_feag_shortlist_sparse (sharp count <= 128 + flat overflow count == -1)
+    {
+        const int n_vocab = 32826;
+        std::vector<int32_t> vids(n_vocab);
+        for (int i = 0; i < n_vocab; ++i) vids[i] = i * 3 + 7;
+        std::vector<float> sharp(n_vocab, -15.0f);
+        sharp[1234] = 10.0f;
+        sharp[5678] = 9.0f;
+        sharp[9999] = 7.5f;
+        sharp[20001] = 5.0f;
+        std::vector<float> flat(n_vocab, 0.0f);
+        for (int i = 0; i < 300; ++i) flat[i * 17] = 5.0f - 0.005f * i;
+
+        int32_t *dvids = static_cast<int32_t*>(alloc_cp(vids));
+        float *dsharp = static_cast<float*>(alloc_cp(sharp));
+        float *dflat = static_cast<float*>(alloc_cp(flat));
+        tki_feag_sparse_out_t *dout;
+        CHECK_HIP(hipMalloc(&dout, sizeof(tki_feag_sparse_out_t)));
+
+        CHECK_HIP(hipError_t(tki_feag_shortlist_sparse(dsharp, dvids, n_vocab, 0.0f, 1.0f, -8.0f, dout, nullptr)));
+        CHECK_HIP(hipDeviceSynchronize());
+        tki_feag_sparse_out_t hsharp{};
+        CHECK_HIP(hipMemcpy(&hsharp, dout, sizeof(hsharp), hipMemcpyDeviceToHost));
+        double sum_ref = 0.0;
+        for (float v : sharp) if (v - 10.0f > -20.0f) sum_ref += std::exp(double(v - 10.0f));
+        float max_p_ref = float(1.0 / sum_ref);
+        if (hsharp.count != 4 || std::fabs(hsharp.max_p - max_p_ref) > 1e-5f || hsharp.ids[0] != vids[1234]) {
+            std::fprintf(stderr, "feag_shortlist_sparse sharp FAIL: cnt=%d max_p=%.6f ref=%.6f id0=%d\n",
+                         hsharp.count, hsharp.max_p, max_p_ref, hsharp.ids[0]);
+            std::exit(40);
+        }
+
+        CHECK_HIP(hipError_t(tki_feag_shortlist_sparse(dflat, dvids, n_vocab, 0.0f, 1.0f, -8.0f, dout, nullptr)));
+        CHECK_HIP(hipDeviceSynchronize());
+        tki_feag_sparse_out_t hflat{};
+        CHECK_HIP(hipMemcpy(&hflat, dout, sizeof(hflat), hipMemcpyDeviceToHost));
+        if (hflat.count != -1 || hflat.max_p <= 0.0f || hflat.max_p > 0.05f) {
+            std::fprintf(stderr, "feag_shortlist_sparse flat FAIL: cnt=%d max_p=%.6f\n", hflat.count, hflat.max_p);
+            std::exit(40);
+        }
+        std::printf("feag_shortlist_sparse:     sharp_cnt=%d max_p_diff=%.3e flat_overflow=%d\n",
+                    hsharp.count, std::fabs(hsharp.max_p - max_p_ref), hflat.count);
+        CHECK_HIP(hipFree(dvids)); CHECK_HIP(hipFree(dsharp)); CHECK_HIP(hipFree(dflat)); CHECK_HIP(hipFree(dout));
+    }
+
+    // 5. Fused WMMA NF5-g64 Attention K/V parity (m = 1, 4, 8, 9, 12, 16, 25, 32)
+    {
+        const int max_m = 32, d = 2304, kv_dim = 1024, groups = d / 64;
+        std::vector<uint8_t> kpay((kv_dim / 32) * groups * 1280), vpay((kv_dim / 32) * groups * 1280);
+        uint32_t st = 0x9E3779B9u;
+        for (size_t i = 0; i < kpay.size(); ++i) { st = st * 1664525u + 1013904223u; kpay[i] = static_cast<uint8_t>(st >> 24); }
+        for (size_t i = 0; i < vpay.size(); ++i) { st = st * 1664525u + 1013904223u; vpay[i] = static_cast<uint8_t>(st >> 24); }
+        auto ksc = to_half_vec(make_vec((kv_dim / 32) * groups * 32, 1180, 0.2f));
+        auto vsc = to_half_vec(make_vec((kv_dim / 32) * groups * 32, 1181, 0.2f));
+        auto x3 = to_half_vec(make_vec(3 * max_m * d, 1182, 0.35f));
+
+        void *dkp = alloc_cp(kpay), *dvp = alloc_cp(vpay), *dksc = alloc_cp(ksc), *dvsc = alloc_cp(vsc), *dx3 = alloc_cp(x3);
+        float *dk, *dv, *dk_ref, *dv_ref;
+        CHECK_HIP(hipMalloc(&dk, max_m * kv_dim * 4));
+        CHECK_HIP(hipMalloc(&dv, max_m * kv_dim * 4));
+        CHECK_HIP(hipMalloc(&dk_ref, max_m * kv_dim * 4));
+        CHECK_HIP(hipMalloc(&dv_ref, max_m * kv_dim * 4));
+
+        float worst_kv5 = 0.0f;
+        for (int m : {1, 4, 8, 9, 12, 16, 25, 32}) {
+            CHECK_HIP(hipError_t(tki_fv51_attn_kv_nf5(dkp, dksc, dvp, dvsc, dx3, dk, dv, m, 1, 1, 1, 2, nullptr)));
+            CHECK_HIP(hipError_t(tki_fv51_nf5_g64(
+                dkp, dksc, static_cast<const __half*>(dx3) + size_t(m) * d, dk_ref, m, d, kv_dim, kv_dim, nullptr)));
+            CHECK_HIP(hipError_t(tki_fv51_nf5_g64(
+                dvp, dvsc, static_cast<const __half*>(dx3) + size_t(2 * m) * d, dv_ref, m, d, kv_dim, kv_dim, nullptr)));
+            CHECK_HIP(hipDeviceSynchronize());
+            std::vector<float> hk(m * kv_dim), hkr(m * kv_dim), hv(m * kv_dim), hvr(m * kv_dim);
+            CHECK_HIP(hipMemcpy(hk.data(), dk, m * kv_dim * 4, hipMemcpyDeviceToHost));
+            CHECK_HIP(hipMemcpy(hkr.data(), dk_ref, m * kv_dim * 4, hipMemcpyDeviceToHost));
+            CHECK_HIP(hipMemcpy(hv.data(), dv, m * kv_dim * 4, hipMemcpyDeviceToHost));
+            CHECK_HIP(hipMemcpy(hvr.data(), dv_ref, m * kv_dim * 4, hipMemcpyDeviceToHost));
+            for (int i = 0; i < m * kv_dim; ++i) {
+                worst_kv5 = std::max(worst_kv5, std::fabs(hk[i] - hkr[i]));
+                worst_kv5 = std::max(worst_kv5, std::fabs(hv[i] - hvr[i]));
+            }
+        }
+        std::printf("fv51_attn_kv_nf5_wmma(1..32): max_diff=%.3e\n", worst_kv5);
+        if (worst_kv5 > 2e-2f) std::exit(41);
+        CHECK_HIP(hipFree(dkp)); CHECK_HIP(hipFree(dvp)); CHECK_HIP(hipFree(dksc)); CHECK_HIP(hipFree(dvsc));
+        CHECK_HIP(hipFree(dx3)); CHECK_HIP(hipFree(dk)); CHECK_HIP(hipFree(dv));
+        CHECK_HIP(hipFree(dk_ref)); CHECK_HIP(hipFree(dv_ref));
+    }
+}
+
 int main() {
     if (tki_abi_version() != TKI_ABI_VERSION) {
         std::fprintf(stderr, "ABI mismatch\n");
@@ -2200,6 +2574,7 @@ int main() {
     test_fv51_kernels();
     test_tree_spec_kernels();
     test_fv51_verify_and_bench();
+    test_v11_aux_and_sparse();
     std::printf("inkling2_kernels_test: ALL PASS\n");
     return 0;
 }

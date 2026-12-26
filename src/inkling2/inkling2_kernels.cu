@@ -624,6 +624,153 @@ __global__ void __launch_bounds__(256) k_loop_ctrl_down_hiocc(
     }
 }
 
+// Fast 8-token-tiled Loop Controller Down Projection (single channel, M >= 2):
+// Reads w_down [rank, 2*D] ONCE per 8 tokens -> up to 8x less weight bandwidth!
+// Grid: (rank, (M + 7) / 8), Block: 256
+template <bool BF16_W>
+__global__ void __launch_bounds__(256) k_loop_ctrl_down_tiled(
+    const float* __restrict__ cur,
+    const float* __restrict__ msg_base,
+    int msg_stride_ch, int msg_ch,
+    const float* __restrict__ inv_c_in,
+    const float* __restrict__ inv_m_in,
+    const void* __restrict__ w_down,
+    float* __restrict__ gate_out,
+    int M, int D, int rank) {
+    const int r = blockIdx.x;
+    const int m0 = blockIdx.y * 8;
+    if (r >= rank || m0 >= M) return;
+    const int mc = (M - m0) < 8 ? (M - m0) : 8;
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int d4 = D >> 2;
+
+    float dc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    float dm[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    if constexpr (BF16_W) {
+        const uint16_t* wd = static_cast<const uint16_t*>(w_down) + static_cast<size_t>(r) * (2 * D);
+        const uint2* wc2 = reinterpret_cast<const uint2*>(wd);
+        const uint2* wm2 = reinterpret_cast<const uint2*>(wd + D);
+        for (int i = tid; i < d4; i += 256) {
+            const uint2 wc = wc2[i];
+            const uint2 wm = wm2[i];
+            const float c0 = bf16_to_f32(wc.x & 0xFFFFu), c1 = bf16_to_f32(wc.x >> 16);
+            const float c2 = bf16_to_f32(wc.y & 0xFFFFu), c3 = bf16_to_f32(wc.y >> 16);
+            const float m_0 = bf16_to_f32(wm.x & 0xFFFFu), m_1 = bf16_to_f32(wm.x >> 16);
+            const float m_2 = bf16_to_f32(wm.y & 0xFFFFu), m_3 = bf16_to_f32(wm.y >> 16);
+            for (int j = 0; j < mc; ++j) {
+                const int m = m0 + j;
+                const float4 xc = reinterpret_cast<const float4*>(cur + static_cast<size_t>(m) * D)[i];
+                const float4 xm = reinterpret_cast<const float4*>(
+                    msg_base + (static_cast<size_t>(m) * msg_stride_ch + msg_ch) * D)[i];
+                dc[j] = fmaf(c0, xc.x, fmaf(c1, xc.y, fmaf(c2, xc.z, fmaf(c3, xc.w, dc[j]))));
+                dm[j] = fmaf(m_0, xm.x, fmaf(m_1, xm.y, fmaf(m_2, xm.z, fmaf(m_3, xm.w, dm[j]))));
+            }
+        }
+    } else {
+        const float* wd = static_cast<const float*>(w_down) + static_cast<size_t>(r) * (2 * D);
+        const float4* wc4 = reinterpret_cast<const float4*>(wd);
+        const float4* wm4 = reinterpret_cast<const float4*>(wd + D);
+        for (int i = tid; i < d4; i += 256) {
+            const float4 wc = wc4[i];
+            const float4 wm = wm4[i];
+            for (int j = 0; j < mc; ++j) {
+                const int m = m0 + j;
+                const float4 xc = reinterpret_cast<const float4*>(cur + static_cast<size_t>(m) * D)[i];
+                const float4 xm = reinterpret_cast<const float4*>(
+                    msg_base + (static_cast<size_t>(m) * msg_stride_ch + msg_ch) * D)[i];
+                dc[j] = fmaf(wc.x, xc.x, fmaf(wc.y, xc.y, fmaf(wc.z, xc.z, fmaf(wc.w, xc.w, dc[j]))));
+                dm[j] = fmaf(wm.x, xm.x, fmaf(wm.y, xm.y, fmaf(wm.z, xm.z, fmaf(wm.w, xm.w, dm[j]))));
+            }
+        }
+    }
+    __shared__ float s_w[8][8];
+    for (int j = 0; j < mc; ++j) {
+        const int m = m0 + j;
+        const float v = wave32_sum(dc[j] * inv_c_in[m] + dm[j] * inv_m_in[m]);
+        if (lane == 0) s_w[j][wave] = v;
+    }
+    __syncthreads();
+    if (tid < mc) {
+        const int m = m0 + tid;
+        gate_out[static_cast<size_t>(m) * rank + r] =
+            s_w[tid][0] + s_w[tid][1] + s_w[tid][2] + s_w[tid][3] +
+            s_w[tid][4] + s_w[tid][5] + s_w[tid][6] + s_w[tid][7];
+    }
+}
+
+// Coalesced 128-byte uint4 + multi-token-tiled Loop Controller Up Projection (BF16, rank == 64):
+// 8 lanes/row x 4 rows/wave x 8 waves/WG = 32 output rows per WG.
+// Each wave issues ONE 512-byte coalesced global_load_b128 for w_gain and w_forget, reused across
+// up to MAX_M (1 or 8) tokens! Eliminates 16x uncoalesced stride-128B loads and 8x redundant reads.
+// Grid: ((D + 31) / 32, (M + MAX_M - 1) / MAX_M), Block: 256
+template <int MAX_M>
+__global__ void __launch_bounds__(256) k_loop_ctrl_up_bf16_r64(
+    const float* __restrict__ cur,
+    const float* __restrict__ msg_base,
+    int msg_stride_ch, int msg_ch,
+    const float* __restrict__ gate_in,
+    const void* __restrict__ w_gain,
+    const void* __restrict__ w_forget,
+    float* __restrict__ out,
+    int M, int D) {
+    const int m0 = blockIdx.y * MAX_M;
+    if (m0 >= M) return;
+    const int mc = (M - m0) < MAX_M ? (M - m0) : MAX_M;
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+
+    __shared__ float s_gate[MAX_M][64];
+    for (int i = tid; i < mc * 64; i += 256) {
+        const int j = i >> 6;
+        const int r = i & 63;
+        s_gate[j][r] = gate_in[static_cast<size_t>(m0 + j) * 64 + r];
+    }
+    __syncthreads();
+
+    const int sub_row = lane >> 3;  // 0..3
+    const int sub_lane = lane & 7;  // 0..7 (each handles 8 consecutive BF16s = 16 bytes)
+    const int d = blockIdx.x * 32 + wave * 4 + sub_row;
+    if (d >= D) return;
+
+    const uint4 g8 = reinterpret_cast<const uint4*>(w_gain)[static_cast<size_t>(d) * 8u + sub_lane];
+    const uint4 f8 = reinterpret_cast<const uint4*>(w_forget)[static_cast<size_t>(d) * 8u + sub_lane];
+    const float gv0 = bf16_to_f32(g8.x & 0xFFFFu), gv1 = bf16_to_f32(g8.x >> 16);
+    const float gv2 = bf16_to_f32(g8.y & 0xFFFFu), gv3 = bf16_to_f32(g8.y >> 16);
+    const float gv4 = bf16_to_f32(g8.z & 0xFFFFu), gv5 = bf16_to_f32(g8.z >> 16);
+    const float gv6 = bf16_to_f32(g8.w & 0xFFFFu), gv7 = bf16_to_f32(g8.w >> 16);
+    const float fv0 = bf16_to_f32(f8.x & 0xFFFFu), fv1 = bf16_to_f32(f8.x >> 16);
+    const float fv2 = bf16_to_f32(f8.y & 0xFFFFu), fv3 = bf16_to_f32(f8.y >> 16);
+    const float fv4 = bf16_to_f32(f8.z & 0xFFFFu), fv5 = bf16_to_f32(f8.z >> 16);
+    const float fv6 = bf16_to_f32(f8.w & 0xFFFFu), fv7 = bf16_to_f32(f8.w >> 16);
+    const int r0 = sub_lane << 3;
+
+    float ga[MAX_M];
+    float fa[MAX_M];
+    for (int j = 0; j < mc; ++j) {
+        const float4 s0 = *reinterpret_cast<const float4*>(&s_gate[j][r0]);
+        const float4 s1 = *reinterpret_cast<const float4*>(&s_gate[j][r0 + 4]);
+        float g = fmaf(gv0, s0.x, fmaf(gv1, s0.y, fmaf(gv2, s0.z, gv3 * s0.w)));
+        g = fmaf(gv4, s1.x, fmaf(gv5, s1.y, fmaf(gv6, s1.z, fmaf(gv7, s1.w, g))));
+        float f = fmaf(fv0, s0.x, fmaf(fv1, s0.y, fmaf(fv2, s0.z, fv3 * s0.w)));
+        f = fmaf(fv4, s1.x, fmaf(fv5, s1.y, fmaf(fv6, s1.z, fmaf(fv7, s1.w, f))));
+        g += __shfl_xor(g, 4, 32); g += __shfl_xor(g, 2, 32); g += __shfl_xor(g, 1, 32);
+        f += __shfl_xor(f, 4, 32); f += __shfl_xor(f, 2, 32); f += __shfl_xor(f, 1, 32);
+        ga[j] = g;
+        fa[j] = f;
+    }
+    if (sub_lane == 0) {
+        for (int j = 0; j < mc; ++j) {
+            const int m = m0 + j;
+            const float c = cur[static_cast<size_t>(m) * D + d];
+            const float mv = msg_base[(static_cast<size_t>(m) * msg_stride_ch + msg_ch) * D + d];
+            out[static_cast<size_t>(m) * D + d] = fmaf(1.0f - tanhf(fa[j]), c, tanhf(ga[j]) * mv);
+        }
+    }
+}
+
 template <bool BF16_W>
 __global__ void __launch_bounds__(256) k_loop_ctrl_up(
     const float* __restrict__ cur,
@@ -894,6 +1041,75 @@ __global__ void __launch_bounds__(64) k_loop_ctrl_up3(
     const float c = cur_in.p[ch][static_cast<size_t>(m) * D + d];
     const float mv = msg_base[(static_cast<size_t>(m) * 4 + ch) * D + d];
     out_ptrs.p[ch][static_cast<size_t>(m) * D + d] = fmaf(1.0f - tanhf(f_acc), c, tanhf(g_acc) * mv);
+}
+
+// Coalesced 128-byte uint4 + multi-token-tiled 3-channel Loop Controller Up Projection (BF16, rank == 64):
+// Grid: ((D + 31) / 32, (M + MAX_M - 1) / MAX_M, 3), Block: 256
+template <int MAX_M>
+__global__ void __launch_bounds__(256) k_loop_ctrl_up3_bf16_r64(
+    tki_fptr3_t cur_in,
+    const float* __restrict__ msg_base,
+    const float* __restrict__ gate_in,
+    tki_ptr3_t w_gain,
+    tki_ptr3_t w_forget,
+    tki_mut_fptr3_t out_ptrs,
+    int M, int D) {
+    const int m0 = blockIdx.y * MAX_M;
+    const int ch = blockIdx.z;
+    if (m0 >= M || ch >= 3) return;
+    const int mc = (M - m0) < MAX_M ? (M - m0) : MAX_M;
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+
+    __shared__ float s_gate[MAX_M][64];
+    for (int i = tid; i < mc * 64; i += 256) {
+        const int j = i >> 6;
+        const int r = i & 63;
+        s_gate[j][r] = gate_in[(static_cast<size_t>(ch) * M + m0 + j) * 64 + r];
+    }
+    __syncthreads();
+
+    const int sub_row = lane >> 3;
+    const int sub_lane = lane & 7;
+    const int d = blockIdx.x * 32 + wave * 4 + sub_row;
+    if (d >= D) return;
+
+    const uint4 g8 = reinterpret_cast<const uint4*>(w_gain.p[ch])[static_cast<size_t>(d) * 8u + sub_lane];
+    const uint4 f8 = reinterpret_cast<const uint4*>(w_forget.p[ch])[static_cast<size_t>(d) * 8u + sub_lane];
+    const float gv0 = bf16_to_f32(g8.x & 0xFFFFu), gv1 = bf16_to_f32(g8.x >> 16);
+    const float gv2 = bf16_to_f32(g8.y & 0xFFFFu), gv3 = bf16_to_f32(g8.y >> 16);
+    const float gv4 = bf16_to_f32(g8.z & 0xFFFFu), gv5 = bf16_to_f32(g8.z >> 16);
+    const float gv6 = bf16_to_f32(g8.w & 0xFFFFu), gv7 = bf16_to_f32(g8.w >> 16);
+    const float fv0 = bf16_to_f32(f8.x & 0xFFFFu), fv1 = bf16_to_f32(f8.x >> 16);
+    const float fv2 = bf16_to_f32(f8.y & 0xFFFFu), fv3 = bf16_to_f32(f8.y >> 16);
+    const float fv4 = bf16_to_f32(f8.z & 0xFFFFu), fv5 = bf16_to_f32(f8.z >> 16);
+    const float fv6 = bf16_to_f32(f8.w & 0xFFFFu), fv7 = bf16_to_f32(f8.w >> 16);
+    const int r0 = sub_lane << 3;
+
+    float ga[MAX_M];
+    float fa[MAX_M];
+    for (int j = 0; j < mc; ++j) {
+        const float4 s0 = *reinterpret_cast<const float4*>(&s_gate[j][r0]);
+        const float4 s1 = *reinterpret_cast<const float4*>(&s_gate[j][r0 + 4]);
+        float g = fmaf(gv0, s0.x, fmaf(gv1, s0.y, fmaf(gv2, s0.z, gv3 * s0.w)));
+        g = fmaf(gv4, s1.x, fmaf(gv5, s1.y, fmaf(gv6, s1.z, fmaf(gv7, s1.w, g))));
+        float f = fmaf(fv0, s0.x, fmaf(fv1, s0.y, fmaf(fv2, s0.z, fv3 * s0.w)));
+        f = fmaf(fv4, s1.x, fmaf(fv5, s1.y, fmaf(fv6, s1.z, fmaf(fv7, s1.w, f))));
+        g += __shfl_xor(g, 4, 32); g += __shfl_xor(g, 2, 32); g += __shfl_xor(g, 1, 32);
+        f += __shfl_xor(f, 4, 32); f += __shfl_xor(f, 2, 32); f += __shfl_xor(f, 1, 32);
+        ga[j] = g;
+        fa[j] = f;
+    }
+    if (sub_lane == 0) {
+        for (int j = 0; j < mc; ++j) {
+            const int m = m0 + j;
+            const float c = cur_in.p[ch][static_cast<size_t>(m) * D + d];
+            const float mv = msg_base[(static_cast<size_t>(m) * 4 + ch) * D + d];
+            out_ptrs.p[ch][static_cast<size_t>(m) * D + d] =
+                fmaf(1.0f - tanhf(fa[j]), c, tanhf(ga[j]) * mv);
+        }
+    }
 }
 
 // ============================================================================
@@ -1275,7 +1491,7 @@ __global__ void __launch_bounds__(32) k_qkvr_prep(
 // 6. MoE Sigmoid + Bias Top-K Routing & SITU Activation
 // ============================================================================
 
-// Grid: (T,), Block: 32 (1 wave per token, supports n_experts <= 256, top_k <= 16)
+// Grid: (T,), Block: 32 (1 wave per token, wave32 register top-K, supports n_experts <= 256, top_k <= 16)
 __global__ void __launch_bounds__(32) k_route_sigmoid_bias_topk(
     const float* __restrict__ logits,
     const float* __restrict__ bias,
@@ -1286,36 +1502,63 @@ __global__ void __launch_bounds__(32) k_route_sigmoid_bias_topk(
     if (t >= T) return;
     const int lane = threadIdx.x;
     const float* lrow = logits + static_cast<size_t>(t) * n_experts;
+    const int n_slots = (n_experts + 31) >> 5;
 
-    __shared__ float s_probs[256];
-    __shared__ float s_scores[256];
-    for (int e = lane; e < n_experts; e += 32) {
-        const float p = 1.0f / (1.0f + expf(-lrow[e]));
-        s_probs[e] = p;
-        s_scores[e] = p + (bias ? bias[e] : 0.0f);
-    }
-    __syncthreads();
-
-    if (lane == 0) {
-        int32_t ids[16];
-        float ps[16];
-        float wsum = 0.0f;
-        for (int k = 0; k < top_k; ++k) {
-            int best_e = -1;
-            float best_s = -1e38f;
-            for (int e = 0; e < n_experts; ++e) {
-                const float sc = s_scores[e];
-                if (sc > best_s) {
-                    best_s = sc;
-                    best_e = e;
-                }
-            }
-            if (best_e < 0) best_e = 0;
-            ids[k] = best_e;
-            ps[k] = s_probs[best_e];
-            wsum += ps[k];
-            s_scores[best_e] = -1e38f;
+    float probs[8];
+    float scores[8];
+    for (int s = 0; s < n_slots; ++s) {
+        const int e = s * 32 + lane;
+        if (e < n_experts) {
+            const float p = 1.0f / (1.0f + expf(-lrow[e]));
+            probs[s] = p;
+            scores[s] = p + (bias ? bias[e] : 0.0f);
+        } else {
+            probs[s] = 0.0f;
+            scores[s] = -1e38f;
         }
+    }
+
+    int32_t ids[16];
+    float ps[16];
+    float wsum = 0.0f;
+    const float p0_lane0 = __shfl(probs[0], 0, 32);
+    for (int k = 0; k < top_k; ++k) {
+        float lv = -1e38f;
+        float lp = 0.0f;
+        int le = -1;
+        for (int s = 0; s < n_slots; ++s) {
+            const float sc = scores[s];
+            if (sc > lv) {
+                lv = sc;
+                lp = probs[s];
+                le = s * 32 + lane;
+            }
+        }
+#pragma unroll
+        for (int off = 16; off >= 1; off >>= 1) {
+            const float ov = __shfl_xor(lv, off, 32);
+            const float op = __shfl_xor(lp, off, 32);
+            const int oe = __shfl_xor(le, off, 32);
+            if (ov > lv || (ov == lv && oe >= 0 && (le < 0 || oe < le))) {
+                lv = ov;
+                lp = op;
+                le = oe;
+            }
+        }
+        if (le < 0) {
+            le = 0;
+            lp = p0_lane0;
+        }
+        if ((le & 31) == lane) {
+            scores[le >> 5] = -1e38f;
+        }
+        if (lane == 0) {
+            ids[k] = le;
+            ps[k] = lp;
+            wsum += lp;
+        }
+    }
+    if (lane == 0) {
         const float inv_w = route_scale / (wsum + 1e-20f);
         int32_t* id_dst = out_ids + static_cast<size_t>(t) * top_k;
         float* w_dst = out_weights + static_cast<size_t>(t) * top_k;
@@ -2376,16 +2619,40 @@ int tki_loop_ctrl_step(const float* cur, const float* msg_base,
     float* inv_m = scratch_inv + M;
     hipLaunchKernelGGL(k_loop_ctrl_rms, dim3(static_cast<unsigned>(M)), dim3(256), 0, s,
                        cur, msg_base, msg_stride_ch, msg_ch, inv_c, inv_m, M, D, rms_eps);
-    dim3 g_dn(static_cast<unsigned>(rank), static_cast<unsigned>(M));
-    dim3 g_up(static_cast<unsigned>((D + 255) / 256), static_cast<unsigned>(M));
+    dim3 g_dn(static_cast<unsigned>(rank), static_cast<unsigned>(M >= 2 ? ((M + 7) / 8) : M));
     if (bf16_weights) {
-        hipLaunchKernelGGL((k_loop_ctrl_down_hiocc<true>), g_dn, dim3(256), 0, s,
-                           cur, msg_base, msg_stride_ch, msg_ch, inv_c, inv_m, w_down, scratch_gate, M, D, rank);
-        hipLaunchKernelGGL((k_loop_ctrl_up<true>), g_up, dim3(256), 0, s,
-                           cur, msg_base, msg_stride_ch, msg_ch, scratch_gate, w_gain, w_forget, out, M, D, rank);
+        if (M >= 2) {
+            hipLaunchKernelGGL((k_loop_ctrl_down_tiled<true>), g_dn, dim3(256), 0, s,
+                               cur, msg_base, msg_stride_ch, msg_ch, inv_c, inv_m, w_down, scratch_gate, M, D, rank);
+        } else {
+            hipLaunchKernelGGL((k_loop_ctrl_down_hiocc<true>), g_dn, dim3(256), 0, s,
+                               cur, msg_base, msg_stride_ch, msg_ch, inv_c, inv_m, w_down, scratch_gate, M, D, rank);
+        }
+        if (rank == 64) {
+            if (M == 1) {
+                hipLaunchKernelGGL((k_loop_ctrl_up_bf16_r64<1>), dim3(static_cast<unsigned>((D + 31) / 32), 1),
+                                   dim3(256), 0, s,
+                                   cur, msg_base, msg_stride_ch, msg_ch, scratch_gate, w_gain, w_forget, out, M, D);
+            } else {
+                hipLaunchKernelGGL((k_loop_ctrl_up_bf16_r64<8>),
+                                   dim3(static_cast<unsigned>((D + 31) / 32), static_cast<unsigned>((M + 7) / 8)),
+                                   dim3(256), 0, s,
+                                   cur, msg_base, msg_stride_ch, msg_ch, scratch_gate, w_gain, w_forget, out, M, D);
+            }
+        } else {
+            dim3 g_up(static_cast<unsigned>((D + 255) / 256), static_cast<unsigned>(M));
+            hipLaunchKernelGGL((k_loop_ctrl_up<true>), g_up, dim3(256), 0, s,
+                               cur, msg_base, msg_stride_ch, msg_ch, scratch_gate, w_gain, w_forget, out, M, D, rank);
+        }
     } else {
-        hipLaunchKernelGGL((k_loop_ctrl_down_hiocc<false>), g_dn, dim3(256), 0, s,
-                           cur, msg_base, msg_stride_ch, msg_ch, inv_c, inv_m, w_down, scratch_gate, M, D, rank);
+        if (M >= 2) {
+            hipLaunchKernelGGL((k_loop_ctrl_down_tiled<false>), g_dn, dim3(256), 0, s,
+                               cur, msg_base, msg_stride_ch, msg_ch, inv_c, inv_m, w_down, scratch_gate, M, D, rank);
+        } else {
+            hipLaunchKernelGGL((k_loop_ctrl_down_hiocc<false>), g_dn, dim3(256), 0, s,
+                               cur, msg_base, msg_stride_ch, msg_ch, inv_c, inv_m, w_down, scratch_gate, M, D, rank);
+        }
+        dim3 g_up(static_cast<unsigned>((D + 255) / 256), static_cast<unsigned>(M));
         hipLaunchKernelGGL((k_loop_ctrl_up<false>), g_up, dim3(256), 0, s,
                            cur, msg_base, msg_stride_ch, msg_ch, scratch_gate, w_gain, w_forget, out, M, D, rank);
     }
@@ -2404,26 +2671,40 @@ int tki_loop_ctrl_step3(tki_fptr3_t cur_in, const float* msg_base,
     float* inv_m = scratch_inv + 3 * M;
     hipLaunchKernelGGL(k_loop_ctrl_rms3, dim3(3, static_cast<unsigned>(M)), dim3(256), 0, s,
                        cur_in, msg_base, inv_c, inv_m, M, D, rms_eps);
-    dim3 g_dn(static_cast<unsigned>(rank), static_cast<unsigned>(M >= 16 ? ((M + 7) / 8) : M), 3);
-    dim3 g_up(static_cast<unsigned>((D + 63) / 64), static_cast<unsigned>(M), 3);
+    dim3 g_dn(static_cast<unsigned>(rank), static_cast<unsigned>(M >= 2 ? ((M + 7) / 8) : M), 3);
     if (bf16_weights) {
-        if (M >= 16) {
+        if (M >= 2) {
             hipLaunchKernelGGL((k_loop_ctrl_down_tiled3<true>), g_dn, dim3(256), 0, s,
                                cur_in, msg_base, inv_c, inv_m, w_down, scratch_gate, M, D, rank);
         } else {
             hipLaunchKernelGGL((k_loop_ctrl_down_hiocc3<true>), g_dn, dim3(256), 0, s,
                                cur_in, msg_base, inv_c, inv_m, w_down, scratch_gate, M, D, rank);
         }
-        hipLaunchKernelGGL((k_loop_ctrl_up3<true>), g_up, dim3(64), 0, s,
-                           cur_in, msg_base, scratch_gate, w_gain, w_forget, out_ptrs, M, D, rank);
+        if (rank == 64) {
+            if (M == 1) {
+                hipLaunchKernelGGL((k_loop_ctrl_up3_bf16_r64<1>),
+                                   dim3(static_cast<unsigned>((D + 31) / 32), 1, 3), dim3(256), 0, s,
+                                   cur_in, msg_base, scratch_gate, w_gain, w_forget, out_ptrs, M, D);
+            } else {
+                hipLaunchKernelGGL((k_loop_ctrl_up3_bf16_r64<8>),
+                                   dim3(static_cast<unsigned>((D + 31) / 32), static_cast<unsigned>((M + 7) / 8), 3),
+                                   dim3(256), 0, s,
+                                   cur_in, msg_base, scratch_gate, w_gain, w_forget, out_ptrs, M, D);
+            }
+        } else {
+            dim3 g_up(static_cast<unsigned>((D + 63) / 64), static_cast<unsigned>(M), 3);
+            hipLaunchKernelGGL((k_loop_ctrl_up3<true>), g_up, dim3(64), 0, s,
+                               cur_in, msg_base, scratch_gate, w_gain, w_forget, out_ptrs, M, D, rank);
+        }
     } else {
-        if (M >= 16) {
+        if (M >= 2) {
             hipLaunchKernelGGL((k_loop_ctrl_down_tiled3<false>), g_dn, dim3(256), 0, s,
                                cur_in, msg_base, inv_c, inv_m, w_down, scratch_gate, M, D, rank);
         } else {
             hipLaunchKernelGGL((k_loop_ctrl_down_hiocc3<false>), g_dn, dim3(256), 0, s,
                                cur_in, msg_base, inv_c, inv_m, w_down, scratch_gate, M, D, rank);
         }
+        dim3 g_up(static_cast<unsigned>((D + 63) / 64), static_cast<unsigned>(M), 3);
         hipLaunchKernelGGL((k_loop_ctrl_up3<false>), g_up, dim3(64), 0, s,
                            cur_in, msg_base, scratch_gate, w_gain, w_forget, out_ptrs, M, D, rank);
     }

@@ -26,7 +26,7 @@ use talus_spec::sampling::{draw_dist_sparse, make_dist_sparse, Mt19937_64, SampC
 use talus_spec::tree::SpecTree;
 use talus_text::json_grammar::{mask_has, Matcher};
 
-use crate::inkling2::ffi::{check_tki, Tki};
+use crate::inkling2::ffi::{check_tki, Tki, TkiFeagSparseOut};
 use crate::inkling2::fv51::Fv51GlobalWeights;
 
 pub const FEAG3_MAGIC: &[u8; 8] = b"FEAG3M01";
@@ -359,6 +359,7 @@ pub struct Feag3Runtime {
     conf_buf: DevBuf,         // [FEAG3_MAX_DRAFT_K] f32
     top2_tok_buf: DevBuf,     // [2] i32
     top2_conf_buf: DevBuf,    // [2] f32
+    sparse_out_buf: DevBuf,   // TkiFeagSparseOut (1032 B)
     apos_dev: DevBuf,         // [1] i32
     step_pos_dev: DevBuf,     // [FEAG3_MAX_DRAFT_K] i32
     emb: DevBuf,              // [D] f32
@@ -544,12 +545,12 @@ impl Feag3Runtime {
             .ok()
             .and_then(|v| v.trim().parse::<f64>().ok())
             .filter(|v| v.is_finite() && *v >= 0.0)
-            .unwrap_or(0.50);
+            .unwrap_or(0.62);
         let samp_stop_thr = std::env::var("TALUS_FEAG_SAMP_STOP")
             .ok()
             .and_then(|v| v.trim().parse::<f64>().ok())
             .filter(|v| v.is_finite() && *v >= 0.0)
-            .unwrap_or(0.40);
+            .unwrap_or(0.50);
         let use_graphs = !std::env::var_os("TALUS_INKLING2_GRAPH")
             .is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off"));
 
@@ -583,6 +584,7 @@ impl Feag3Runtime {
             conf_buf: mk(FEAG3_MAX_DRAFT_K * 4)?,
             top2_tok_buf: mk(2 * 4)?,
             top2_conf_buf: mk(2 * 4)?,
+            sparse_out_buf: mk(std::mem::size_of::<TkiFeagSparseOut>())?,
             apos_dev: mk(4)?,
             step_pos_dev: mk(FEAG3_MAX_DRAFT_K * 4)?,
             emb: mk(d * 4)?,
@@ -602,7 +604,7 @@ impl Feag3Runtime {
             fixed_k,
             samp_skip_thr,
             samp_stop_thr,
-            ema_acc: Mutex::new(vec![0.85f32; n_slots]),
+            ema_acc: Mutex::new(vec![0.70f32; n_slots]),
             use_graphs,
             total_bytes,
         })
@@ -647,11 +649,11 @@ impl Feag3Runtime {
         self.draft_k + 1
     }
 
-    /// Reset per-slot EMA acceptance rate to its optimistic default on a fresh request.
+    /// Reset per-slot EMA acceptance rate to its neutral default on a fresh request.
     pub fn reset_slot(&self, slot: usize) {
         if let Ok(mut ema) = self.ema_acc.lock() {
             if let Some(v) = ema.get_mut(slot) {
-                *v = 0.85;
+                *v = 0.70;
             }
         }
     }
@@ -678,9 +680,11 @@ impl Feag3Runtime {
             .lock()
             .ok()
             .and_then(|v| v.get(slot).copied())
-            .unwrap_or(0.85);
-        if ema >= 0.72 {
+            .unwrap_or(0.70);
+        if ema >= 0.85 {
             10
+        } else if ema >= 0.75 {
+            8
         } else if ema >= 0.45 {
             6
         } else {
@@ -1556,9 +1560,10 @@ impl Feag3Runtime {
         }
 
         let n_short = self.meta.shortlist_size;
-        let mut logits_host = vec![0.0f32; n_short];
+        let mut logits_host: Vec<f32> = Vec::new();
         let mut idx_sub = Vec::with_capacity(256);
         let mut p_sub = Vec::with_capacity(256);
+        let mut sparse_cands: Vec<(i32, f64)> = Vec::with_capacity(128);
         let mut ids = Vec::with_capacity(k_steps);
         let mut q_rows = Vec::with_capacity(k_steps);
         let mut cum_conf = 1.0f64;
@@ -1577,76 +1582,196 @@ impl Feag3Runtime {
                 StepHeadMode::SoftcapOnly,
             )?;
 
-            unsafe {
-                hip_ok(
-                    hipMemcpyAsync(
-                        logits_host.as_mut_ptr() as *mut c_void,
-                        self.logits.as_ptr(),
-                        n_short * 4,
-                        hipMemcpyDeviceToHost,
-                        stream,
-                    ),
-                    "feag sampled logits D2H",
-                )?;
-                hip_ok(hipStreamSynchronize(stream), "feag sampled sync")?;
-            }
-
-            // On step 0, if grammar is active, mask disallowed shortlist tokens so draft 0 is
-            // guaranteed grammar-legal (and any valid q stays 100% lossless in rejection sampling).
-            if s == 0 {
-                if let Some(m) = matcher {
-                    let mask = m.mask();
-                    let mut any = false;
-                    for (sub_i, slot_v) in logits_host.iter_mut().enumerate() {
-                        let tid = self.vocab_ids_host[sub_i];
-                        if tid >= 0 && mask_has(&mask, tid as usize) {
-                            any = true;
-                        } else {
-                            *slot_v = f32::NEG_INFINITY;
+            // Fast GPU sparse softmax shortlist extraction (1032 B D2H instead of 131 KB + 32K CPU
+            // exp/sort). Falls back transparently to full shortlist D2H on grammar-masked step 0 or
+            // high-entropy overflow (> 128 tokens within 8 nats of max).
+            let mut fast_step: Option<(i32, f64, Vec<(i32, f64)>)> = None;
+            let mut fast_skip = false;
+            if !(s == 0 && matcher.is_some()) && samp.temp > 0.0 {
+                let mut sparse_host = TkiFeagSparseOut::default();
+                unsafe {
+                    check_tki(
+                        (tki.tki_feag_shortlist_sparse)(
+                            self.logits.as_ptr() as *const f32,
+                            self.ptr(self.vocab_ids) as *const i32,
+                            n_short as c_int,
+                            0.0,
+                            1.0 / samp.temp,
+                            -8.0,
+                            self.sparse_out_buf.as_mut_ptr() as *mut TkiFeagSparseOut,
+                            stream as *mut c_void,
+                        ),
+                        "feag shortlist_sparse",
+                    )?;
+                    hip_ok(
+                        hipMemcpyAsync(
+                            &mut sparse_host as *mut TkiFeagSparseOut as *mut c_void,
+                            self.sparse_out_buf.as_ptr(),
+                            std::mem::size_of::<TkiFeagSparseOut>(),
+                            hipMemcpyDeviceToHost,
+                            stream,
+                        ),
+                        "feag sparse D2H",
+                    )?;
+                    hip_ok(hipStreamSynchronize(stream), "feag sparse sync")?;
+                }
+                if sparse_host.count > 0 && (sparse_host.count as usize) <= 128 {
+                    let cnt = sparse_host.count as usize;
+                    sparse_cands.clear();
+                    for i in 0..cnt {
+                        let p = sparse_host.probs[i] as f64;
+                        if p > 0.0 && p.is_finite() {
+                            sparse_cands.push((sparse_host.ids[i], p));
                         }
                     }
-                    if !any {
+                    if sparse_cands.is_empty() {
                         break;
                     }
+                    sparse_cands
+                        .sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                    if samp.top_k > 0 && sparse_cands.len() > samp.top_k as usize {
+                        sparse_cands.truncate(samp.top_k as usize);
+                    }
+                    if samp.top_p > 0.0 && samp.top_p < 1.0 && sparse_cands.len() > 1 {
+                        let mut cum = 0.0f64;
+                        let mut keep = sparse_cands.len();
+                        for (i, &(_, p)) in sparse_cands.iter().enumerate() {
+                            cum += p;
+                            if cum >= samp.top_p as f64 {
+                                keep = i + 1;
+                                break;
+                            }
+                        }
+                        sparse_cands.truncate(keep);
+                    }
+                    if samp.min_p > 0.0 && sparse_cands.len() > 1 {
+                        let thr = sparse_cands[0].1 * (samp.min_p as f64);
+                        let mut keep = 1usize;
+                        while keep < sparse_cands.len() && sparse_cands[keep].1 >= thr {
+                            keep += 1;
+                        }
+                        sparse_cands.truncate(keep);
+                    }
+                    let p_tot: f64 = sparse_cands.iter().map(|&(_, p)| p).sum();
+                    if p_tot <= 0.0 {
+                        break;
+                    }
+                    let inv_tot = 1.0 / p_tot;
+                    let max_q = sparse_cands[0].1 * inv_tot;
+                    if s == 0 && skip_thr > 0.0 && max_q < skip_thr {
+                        fast_skip = true;
+                    } else {
+                        let mut q_row: Vec<(i32, f64)> = Vec::with_capacity(sparse_cands.len());
+                        for &(tid, pr) in &sparse_cands {
+                            q_row.push((tid, pr * inv_tot));
+                        }
+                        let tok = if q_row.len() == 1 {
+                            q_row[0].0
+                        } else {
+                            let r = rng.uniform_range(1.0);
+                            let mut acc = 0.0f64;
+                            let mut picked = q_row.last().unwrap().0;
+                            for &(tid, qn) in &q_row {
+                                acc += qn;
+                                if r <= acc {
+                                    picked = tid;
+                                    break;
+                                }
+                            }
+                            picked
+                        };
+                        fast_step = Some((tok, max_q, q_row));
+                    }
+                } else if s == 0
+                    && skip_thr > 0.0
+                    && samp.top_k <= 0
+                    && samp.min_p <= 0.0
+                    && sparse_host.max_p.is_finite()
+                    && (sparse_host.max_p as f64) / (samp.top_p.clamp(0.05, 1.0) as f64) < skip_thr
+                {
+                    // Even if top_p cuts off the tail, renormalized max_q <= max_p / top_p < skip_thr.
+                    fast_skip = true;
                 }
+            }
+            if fast_skip {
+                break;
             }
 
-            make_dist_sparse(
-                &logits_host,
-                n_short as i32,
-                samp,
-                &[],
-                &mut idx_sub,
-                &mut p_sub,
-            );
-            if idx_sub.is_empty() {
-                break;
-            }
-            let p_tot: f64 = p_sub.iter().sum();
-            let inv_tot = if p_tot > 0.0 { 1.0 / p_tot } else { 1.0 };
-            let mut max_q = 0.0f64;
-            for &pr in &p_sub {
-                let qn = pr * inv_tot;
-                if qn > max_q {
-                    max_q = qn;
-                }
-            }
-            // Lossless MoE verify skip: on step 0, if the drafter's own top-1 probability is < 0.35,
-            // m=2 MoE verify (~1.5x plain decode + draft cost) loses to plain m=1 decode. Skipping
-            // based purely on q_0 (before drawing d_0 and independent of target p_0) is 100% exact.
-            if s == 0 && skip_thr > 0.0 && max_q < skip_thr {
-                break;
-            }
-            let sub_tok = if idx_sub.len() == 1 || p_tot <= 0.0 {
-                idx_sub[0]
+            let (tok, max_q, q_row) = if let Some(fs) = fast_step {
+                fs
             } else {
-                draw_dist_sparse(&idx_sub, &p_sub, p_tot, rng)
+                if logits_host.len() != n_short {
+                    logits_host.resize(n_short, 0.0f32);
+                }
+                unsafe {
+                    hip_ok(
+                        hipMemcpyAsync(
+                            logits_host.as_mut_ptr() as *mut c_void,
+                            self.logits.as_ptr(),
+                            n_short * 4,
+                            hipMemcpyDeviceToHost,
+                            stream,
+                        ),
+                        "feag sampled logits D2H",
+                    )?;
+                    hip_ok(hipStreamSynchronize(stream), "feag sampled sync")?;
+                }
+
+                // On step 0, if grammar is active, mask disallowed shortlist tokens so draft 0 is
+                // guaranteed grammar-legal (and any valid q stays 100% lossless in rejection sampling).
+                if s == 0 {
+                    if let Some(m) = matcher {
+                        let mask = m.mask();
+                        let mut any = false;
+                        for (sub_i, slot_v) in logits_host.iter_mut().enumerate() {
+                            let tid = self.vocab_ids_host[sub_i];
+                            if tid >= 0 && mask_has(&mask, tid as usize) {
+                                any = true;
+                            } else {
+                                *slot_v = f32::NEG_INFINITY;
+                            }
+                        }
+                        if !any {
+                            break;
+                        }
+                    }
+                }
+
+                make_dist_sparse(
+                    &logits_host,
+                    n_short as i32,
+                    samp,
+                    &[],
+                    &mut idx_sub,
+                    &mut p_sub,
+                );
+                if idx_sub.is_empty() {
+                    break;
+                }
+                let p_tot: f64 = p_sub.iter().sum();
+                let inv_tot = if p_tot > 0.0 { 1.0 / p_tot } else { 1.0 };
+                let mut max_q = 0.0f64;
+                for &pr in &p_sub {
+                    let qn = pr * inv_tot;
+                    if qn > max_q {
+                        max_q = qn;
+                    }
+                }
+                if s == 0 && skip_thr > 0.0 && max_q < skip_thr {
+                    break;
+                }
+                let sub_tok = if idx_sub.len() == 1 || p_tot <= 0.0 {
+                    idx_sub[0]
+                } else {
+                    draw_dist_sparse(&idx_sub, &p_sub, p_tot, rng)
+                };
+                let tok = self.vocab_ids_host[sub_tok as usize];
+                let mut q_row: Vec<(i32, f64)> = Vec::with_capacity(idx_sub.len());
+                for (&si, &pr) in idx_sub.iter().zip(p_sub.iter()) {
+                    q_row.push((self.vocab_ids_host[si as usize], pr * inv_tot));
+                }
+                (tok, max_q, q_row)
             };
-            let tok = self.vocab_ids_host[sub_tok as usize];
-            let mut q_row: Vec<(i32, f64)> = Vec::with_capacity(idx_sub.len());
-            for (&si, &pr) in idx_sub.iter().zip(p_sub.iter()) {
-                q_row.push((self.vocab_ids_host[si as usize], pr * inv_tot));
-            }
 
             ids.push(tok);
             q_rows.push(q_row);
@@ -1925,7 +2050,7 @@ impl Feag3Runtime {
             }
         }
 
-        const T0_MS: f32 = 20.5;
+        const T0_MS: f32 = 19.0;
         let b1_nodes = tokens.len();
         let b1_exp: f32 = node_prob.iter().sum();
         let b1_tps = b1_exp / (T0_MS + dt_ms * (b1_nodes - 1) as f32);

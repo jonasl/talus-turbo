@@ -478,7 +478,7 @@ impl TreeSpecCfg {
         let max_nodes = std::env::var("TALUS_INKLING2_TREE_MAX")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(12)
+            .unwrap_or(10)
             .clamp(2, 16);
         let branch_p2_thr = std::env::var("TALUS_INKLING2_TREE_P2")
             .ok()
@@ -489,12 +489,12 @@ impl TreeSpecCfg {
             .ok()
             .and_then(|v| v.trim().parse::<f32>().ok())
             .filter(|v| v.is_finite() && *v > 0.0)
-            .unwrap_or(3.6);
+            .unwrap_or(4.4);
         let greedy_skip0 = std::env::var("TALUS_FEAG_GREEDY_SKIP")
             .ok()
             .and_then(|v| v.trim().parse::<f32>().ok())
             .filter(|v| v.is_finite() && *v >= 0.0 && *v <= 1.0)
-            .unwrap_or(0.38);
+            .unwrap_or(0.60);
         Self {
             enabled_greedy: enabled,
             enabled_sampled,

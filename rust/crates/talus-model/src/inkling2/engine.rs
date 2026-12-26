@@ -798,7 +798,7 @@ impl Fv51NpuState {
                 contention: talus_kernels::npu::NpuContentionGuard::from_env(
                     "talus-fv51-npu",
                     2500,
-                    32,
+                    10,
                 ),
             }),
             attn_og_on,
@@ -5101,6 +5101,9 @@ impl Inkling2Engine {
                                                 }
                                             }
                                         }
+                                        if moe_npu_active {
+                                            npu.check_contention(&eng.tki);
+                                        }
                                     }
                                 }
                             }
@@ -5159,7 +5162,7 @@ impl Inkling2Engine {
                             let mut dn_npu_done = false;
                             if moe_npu_active && moe_npu_dn_max_exp > 0 {
                                 if let Some(ref npu) = eng.fv51_npu {
-                                    if npu.healthy(&eng.tki) {
+                                    if npu.ready_for_moe(&eng.tki) {
                                         if let Ok(mut st) = npu.inner.lock() {
                                             let dn_cnt =
                                                 st.npu_experts.len().min(moe_npu_dn_max_exp);
