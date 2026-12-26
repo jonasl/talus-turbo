@@ -333,6 +333,8 @@ pub struct StandaloneRuntime {
     pub stream: Stream,
     pub plan: Q4EnginePlan,
     pub objects: Q4EngineObjects,
+    /// Unified KV lifecycle, budget, pressure-eviction, and telemetry ledger driving `objects.kv_pool`.
+    pub kv_ledger: talus_mem::KvPoolLedger,
     pub window_io: MappedWindowIo,
     pub d_res: Option<DeviceBuf<i32>>,
     pub slot_off_d: Option<DeviceBuf<u64>>,
@@ -565,11 +567,24 @@ impl StandaloneRuntime {
         } else {
             None
         };
+        let mut kv_cfg = plan.opts.kv_config.clone();
+        if objects.kv_pool.active() {
+            kv_cfg.pool_tokens = objects.kv_pool.pool_stats(0).0 as usize;
+            if kv_cfg.grow.is_none() {
+                kv_cfg.grow = Some(plan.opts.kv_grow);
+            }
+        }
+        let max_ctx_kv = plan.opts.max_context.max(1) as usize;
+        let mut kv_ledger = talus_mem::KvPoolLedger::new(kv_cfg, max_ctx_kv, 1 + n_batch);
+        if objects.kv_pool.active() {
+            kv_ledger.sync_from_backend(&objects.kv_pool);
+        }
         Ok(Self {
             device,
             stream,
             plan,
             objects,
+            kv_ledger,
             window_io,
             d_res,
             slot_off_d,
@@ -2566,10 +2581,12 @@ impl StandaloneRuntime {
             ServeCommandKind::Stop => Ok(Some("OK".to_string())),
             ServeCommandKind::Pin => {
                 self.main_lane.pinned = true;
+                self.kv_ledger.set_pinned(0, true);
                 Ok(Some("OK".to_string()))
             }
             ServeCommandKind::Unpin => {
                 self.main_lane.pinned = false;
+                self.kv_ledger.set_pinned(0, false);
                 Ok(Some("OK".to_string()))
             }
             ServeCommandKind::CheckpointInfo => self.checkpoint_info_line(None).map(Some),
@@ -3129,22 +3146,21 @@ impl StandaloneRuntime {
                 None => 0,
                 Some(idx) => idx + 1,
             };
-            let need_cells = (n_tokens as i64) + 64;
-            let ok = self
-                .objects
-                .kv_pool
-                .reserve_lane(lane_idx, need_cells)
-                .map_err(|e| (SessionError::Memory, false, e))?;
-            if !ok {
-                return Err((
-                    SessionError::Memory,
-                    false,
-                    format!(
-                        "KV pool full: the decoding lanes hold all {} cells of --kv-pool-tokens; try again when one finishes",
-                        self.objects.kv_pool.pool_stats(0).0
-                    ),
-                ));
-            }
+            let need_cells = (n_tokens as usize) + 64;
+            let mut busy = vec![true; 1 + self.batch_lanes.len()];
+            busy[lane_idx] = true;
+            let out = self
+                .kv_ledger
+                .ensure_capacity(
+                    &mut self.objects.kv_pool,
+                    lane_idx,
+                    need_cells,
+                    0,
+                    &busy,
+                    |_, _| {},
+                )
+                .map_err(|e| (SessionError::Memory, false, e.to_string()))?;
+            let _ = out;
         }
         let dev = Self::p5_device_standalone();
         let (outcome, err) = snapshot_restore(&img, &lay, &dev, None);
@@ -4220,17 +4236,23 @@ impl StandaloneRuntime {
             }
         };
         if self.objects.kv_pool.active() {
-            let need_cells = (prompt.len() as i64) + max_new.max(0) + 64;
+            let need_cells = prompt.len() + max_new.max(0) as usize + 64;
             let lane_idx = match slot {
                 None => 0,
                 Some(idx) => idx + 1,
             };
-            if !self.objects.kv_pool.reserve_lane(lane_idx, need_cells)? {
-                return Err(format!(
-                    "KV pool full: the decoding lanes hold all {} cells of --kv-pool-tokens; try again when one finishes",
-                    self.objects.kv_pool.pool_stats(0).0
-                ));
-            }
+            let busy = vec![true; 1 + self.batch_lanes.len()];
+            let _ = self
+                .kv_ledger
+                .ensure_capacity(
+                    &mut self.objects.kv_pool,
+                    lane_idx,
+                    need_cells,
+                    0,
+                    &busy,
+                    |_, _| {},
+                )
+                .map_err(|e| e.to_string())?;
         }
         let mut recent: Vec<i32> = prompt.iter().map(|&t| t as i32).collect();
         let mut rng = talus_spec::sampling::Mt19937_64::new(if samp.seed == 0 {
@@ -4289,10 +4311,14 @@ impl StandaloneRuntime {
     fn touch_lane(&mut self, slot: Option<usize>) {
         let now = std::time::Instant::now();
         match slot {
-            None => self.main_lane.last_active = now,
+            None => {
+                self.main_lane.last_active = now;
+                self.kv_ledger.touch(0);
+            }
             Some(idx) => {
                 if let Some(l) = self.batch_lanes.get_mut(idx) {
                     l.last_active = now;
+                    self.kv_ledger.touch(idx + 1);
                 }
             }
         }
@@ -6514,71 +6540,33 @@ impl StandaloneServeAdapter {
         target_lane: usize,
         need_cells: i64,
     ) -> Result<Vec<usize>, String> {
+        let mut busy_lanes = vec![false; 1 + rt.batch_lanes.len()];
+        busy_lanes[0] = main_busy;
+        for (idx, &b) in busy_slots.iter().enumerate() {
+            if idx + 1 < busy_lanes.len() {
+                busy_lanes[idx + 1] = b;
+            }
+        }
+        let out = rt
+            .kv_ledger
+            .ensure_capacity(
+                &mut rt.objects.kv_pool,
+                target_lane,
+                need_cells.max(0) as usize,
+                0,
+                &busy_lanes,
+                |_, _| {},
+            )
+            .map_err(|e| e.to_string())?;
         let mut evicted = Vec::new();
-        let held = rt.objects.kv_pool.lane_held_cells(target_lane) as usize;
-        let max_cap = rt.objects.kv_pool.pool_stats(0).0 as usize;
-        let align = rt.objects.kv_pool.chunk_cells().max(1) as usize;
-        let planned_cells = talus_mem::plan_kv_growth(
-            rt.plan.opts.kv_config.growth,
-            held,
-            need_cells.max(0) as usize,
-            max_cap.max(need_cells.max(0) as usize),
-            align,
-        ) as i64;
-        if rt
-            .objects
-            .kv_pool
-            .reserve_lane(target_lane, planned_cells)?
-        {
-            return Ok(evicted);
-        }
-        // Gather idle, unpinned, non-target lanes holding KV cells, oldest `last_active` first.
-        let mut candidates: Vec<(std::time::Instant, usize)> = Vec::new();
-        if target_lane != 0
-            && !main_busy
-            && !rt.main_lane.pinned
-            && rt.objects.kv_pool.lane_held_cells(0) > 0
-        {
-            candidates.push((rt.main_lane.last_active, 0));
-        }
-        for idx in 0..rt.batch_lanes.len() {
-            let lane_idx = idx + 1;
-            let active = busy_slots.get(idx).copied().unwrap_or(false);
-            if target_lane != lane_idx
-                && !active
-                && !rt.batch_lanes[idx].pinned
-                && rt.objects.kv_pool.lane_held_cells(lane_idx) > 0
-            {
-                candidates.push((rt.batch_lanes[idx].last_active, lane_idx));
+        for cand_lane in out.evicted {
+            if cand_lane == 0 {
+                let _ = rt.reset_main_session();
+            } else {
+                let idx = cand_lane - 1;
+                let _ = rt.reset_slot(idx);
+                evicted.push(idx);
             }
-        }
-        candidates.sort_by_key(|&(t, _)| t);
-
-        let mut reserved = false;
-        for (_, cand_lane) in candidates {
-            if rt.objects.kv_pool.shrink_lane(cand_lane, 0).is_ok() {
-                if cand_lane == 0 {
-                    let _ = rt.reset_main_session();
-                } else {
-                    let idx = cand_lane - 1;
-                    let _ = rt.reset_slot(idx);
-                    evicted.push(idx);
-                }
-                if rt
-                    .objects
-                    .kv_pool
-                    .reserve_lane(target_lane, planned_cells)?
-                {
-                    reserved = true;
-                    break;
-                }
-            }
-        }
-        if !reserved {
-            return Err(format!(
-                "KV pool full: the decoding lanes hold all {} cells of --kv-pool-tokens; try again when one finishes",
-                rt.objects.kv_pool.pool_stats(0).0
-            ));
         }
         Ok(evicted)
     }
@@ -8180,7 +8168,18 @@ impl talus_sched::EngineCore for Qwen4Core<'_> {
     }
 
     fn pool_report(&self) -> (u64, u64, u64, Vec<u64>, u64) {
-        self.rt.objects.kv_pool.pool_stats(self.n_slots)
+        if self.rt.objects.kv_pool.active() {
+            let pf = self.rt.kv_ledger.pool_figures(&self.rt.objects.kv_pool);
+            let slots = if self.n_slots > 0 {
+                pf.slots.into_iter().skip(1).take(self.n_slots).collect()
+            } else {
+                Vec::new()
+            };
+            let kv_mib = self.rt.objects.kv_pool.vram_bytes() >> 20;
+            (pf.cells, pf.free, pf.main, slots, kv_mib)
+        } else {
+            self.rt.objects.kv_pool.pool_stats(self.n_slots)
+        }
     }
 
     fn emit_mem(&self, out: &mut dyn std::io::Write) -> std::io::Result<()> {
@@ -8876,30 +8875,26 @@ impl talus_sched::EngineCore for Qwen4Core<'_> {
     }
 
     fn evict_idle(&mut self, now: std::time::Instant, busy: &[bool]) -> Vec<usize> {
+        if !self.rt.objects.kv_pool.active() {
+            return Vec::new();
+        }
+        let mut busy_lanes = vec![false; 1 + self.rt.batch_lanes.len()];
+        busy_lanes[0] = self.main_active;
+        for (idx, &b) in busy.iter().enumerate() {
+            if idx + 1 < busy_lanes.len() {
+                busy_lanes[idx + 1] = b;
+            }
+        }
+        let raw_ev =
+            self.rt
+                .kv_ledger
+                .evict_idle(&mut self.rt.objects.kv_pool, now, &busy_lanes, |_, _| {});
         let mut evicted = Vec::new();
-        let idle_s = self.rt.plan.opts.kv_idle_evict_s;
-        if idle_s <= 0 || !self.rt.objects.kv_pool.active() {
-            return evicted;
-        }
-        let ttl = std::time::Duration::from_secs(idle_s as u64);
-        if !self.main_active
-            && !self.rt.main_lane.pinned
-            && self.rt.objects.kv_pool.lane_held_cells(0) > 0
-            && now.saturating_duration_since(self.rt.main_lane.last_active) >= ttl
-            && self.rt.objects.kv_pool.shrink_lane(0, 0).is_ok()
-        {
-            let _ = self.rt.reset_main_session();
-        }
-        let n_batch = self.rt.batch_lanes.len();
-        for idx in 0..n_batch {
-            let lane_idx = idx + 1;
-            let active = busy.get(idx).copied().unwrap_or(false);
-            if !active
-                && !self.rt.batch_lanes[idx].pinned
-                && self.rt.objects.kv_pool.lane_held_cells(lane_idx) > 0
-                && now.saturating_duration_since(self.rt.batch_lanes[idx].last_active) >= ttl
-                && self.rt.objects.kv_pool.shrink_lane(lane_idx, 0).is_ok()
-            {
+        for lane_idx in raw_ev {
+            if lane_idx == 0 {
+                let _ = self.rt.reset_main_session();
+            } else {
+                let idx = lane_idx - 1;
                 let _ = self.rt.reset_slot(idx);
                 evicted.push(idx);
             }
@@ -8908,34 +8903,49 @@ impl talus_sched::EngineCore for Qwen4Core<'_> {
     }
 
     fn evict_now(&mut self, busy: &[bool]) -> (bool, Vec<usize>, Option<String>) {
-        let mut evicted = Vec::new();
-        let pool_active = self.rt.objects.kv_pool.active();
-        if !self.main_active && !self.rt.main_lane.pinned {
-            if pool_active && self.rt.objects.kv_pool.lane_held_cells(0) > 0 {
-                let _ = self.rt.objects.kv_pool.shrink_lane(0, 0);
+        let mut busy_lanes = vec![false; 1 + self.rt.batch_lanes.len()];
+        busy_lanes[0] = self.main_active;
+        for (idx, &b) in busy.iter().enumerate() {
+            if idx + 1 < busy_lanes.len() {
+                busy_lanes[idx + 1] = b;
             }
-            let _ = self.rt.reset_main_session();
         }
-        let n_batch = self.rt.batch_lanes.len();
-        for idx in 0..n_batch {
-            let lane_idx = idx + 1;
-            let active = busy.get(idx).copied().unwrap_or(false);
-            if active || self.rt.batch_lanes[idx].pinned {
-                continue;
-            }
-            let held = pool_active && self.rt.objects.kv_pool.lane_held_cells(lane_idx) > 0;
-            let had_state = held
-                || !self.rt.batch_lanes[idx].live_ids.is_empty()
-                || !self.rt.batch_lanes[idx].checkpoints.is_empty();
-            if held {
-                let _ = self.rt.objects.kv_pool.shrink_lane(lane_idx, 0);
-            }
-            if had_state {
+        let (any_busy, raw_ev) = if self.rt.objects.kv_pool.active() {
+            self.rt
+                .kv_ledger
+                .evict_now(&mut self.rt.objects.kv_pool, &busy_lanes, |_, _| {})
+        } else {
+            (busy_lanes.iter().any(|&b| b), Vec::new())
+        };
+        let mut evicted = Vec::new();
+        for lane_idx in raw_ev {
+            if lane_idx == 0 {
+                let _ = self.rt.reset_main_session();
+            } else {
+                let idx = lane_idx - 1;
                 let _ = self.rt.reset_slot(idx);
                 evicted.push(idx);
             }
         }
-        (false, evicted, None)
+        // Clear residual host-side live_ids/checkpoints on idle unpinned lanes with no pool chunks.
+        if !self.main_active && !self.rt.main_lane.pinned {
+            let _ = self.rt.reset_main_session();
+        }
+        for idx in 0..self.rt.batch_lanes.len() {
+            if busy.get(idx).copied().unwrap_or(false)
+                || self.rt.batch_lanes[idx].pinned
+                || evicted.contains(&idx)
+            {
+                continue;
+            }
+            if !self.rt.batch_lanes[idx].live_ids.is_empty()
+                || !self.rt.batch_lanes[idx].checkpoints.is_empty()
+            {
+                let _ = self.rt.reset_slot(idx);
+                evicted.push(idx);
+            }
+        }
+        (any_busy, evicted, None)
     }
 
     fn shrink(
@@ -9022,34 +9032,30 @@ impl talus_sched::EngineCore for Qwen4Core<'_> {
                 }
                 ShedClass::KvPoolIdle => {
                     if self.rt.objects.kv_pool.active() {
-                        let mut cands: Vec<(std::time::Instant, usize)> = Vec::new();
-                        if !self.main_active && !self.rt.main_lane.pinned {
-                            cands.push((self.rt.main_lane.last_active, 0));
-                        }
-                        for idx in 0..self.rt.batch_lanes.len() {
-                            let active = busy.get(idx).copied().unwrap_or(false);
-                            if !active && !self.rt.batch_lanes[idx].pinned {
-                                cands.push((self.rt.batch_lanes[idx].last_active, idx + 1));
+                        let mut busy_lanes = vec![false; 1 + self.rt.batch_lanes.len()];
+                        busy_lanes[0] = self.main_active;
+                        for (idx, &b) in busy.iter().enumerate() {
+                            if idx + 1 < busy_lanes.len() {
+                                busy_lanes[idx + 1] = b;
                             }
                         }
-                        cands.sort_by_key(|&(t, _)| t);
-                        let idle_lru: Vec<usize> =
-                            cands.into_iter().map(|(_, lane)| lane).collect();
-                        if let Ok((evicted, kv_freed)) =
-                            self.rt.objects.kv_pool.shrink_idle_lanes(&idle_lru, rem)
-                        {
-                            for lane_idx in evicted {
-                                if lane_idx == 0 {
-                                    let _ = self.rt.reset_main_session();
-                                } else {
-                                    let idx = lane_idx - 1;
-                                    let _ = self.rt.reset_slot(idx);
-                                    evicted_slots.push(idx);
-                                }
+                        let (evicted, kv_freed) = self.rt.kv_ledger.shrink(
+                            &mut self.rt.objects.kv_pool,
+                            rem,
+                            &busy_lanes,
+                            |_, _| {},
+                        );
+                        for lane_idx in evicted {
+                            if lane_idx == 0 {
+                                let _ = self.rt.reset_main_session();
+                            } else {
+                                let idx = lane_idx - 1;
+                                let _ = self.rt.reset_slot(idx);
+                                evicted_slots.push(idx);
                             }
-                            if kv_freed > 0 {
-                                freed = freed.saturating_add(kv_freed);
-                            }
+                        }
+                        if kv_freed > 0 {
+                            freed = freed.saturating_add(kv_freed);
                         }
                     }
                 }
@@ -9091,11 +9097,13 @@ impl talus_sched::EngineCore for Qwen4Core<'_> {
 
     fn pin(&mut self) -> Option<String> {
         self.rt.main_lane.pinned = true;
+        self.rt.kv_ledger.set_pinned(0, true);
         Some("OK".to_string())
     }
 
     fn unpin(&mut self) -> Option<String> {
         self.rt.main_lane.pinned = false;
+        self.rt.kv_ledger.set_pinned(0, false);
         Some("OK".to_string())
     }
 
