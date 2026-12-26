@@ -656,15 +656,21 @@ impl ServerConfig {
             }
         }
 
-        // --- Expert cache (qwen4exp only) ---
+        // --- Expert cache (all four Tier-1 MoE engines) ---
         if let Some(exp) = &self.unified.experts {
-            if self.engine_kind == EngineKind::Qwen4Exp {
+            if matches!(
+                self.engine_kind,
+                EngineKind::Qwen4Exp
+                    | EngineKind::NemoChonk
+                    | EngineKind::Gemma4
+                    | EngineKind::Inkling2
+            ) {
                 push_engine_flag(
                     &mut self.engine_args,
                     "--expert-cache",
                     Some(exp.cache_slots.clone()),
                 );
-                if exp.mmap_cold {
+                if exp.mmap_cold && self.engine_kind == EngineKind::Qwen4Exp {
                     push_engine_flag(&mut self.engine_args, "--mmap-experts", None);
                 }
                 if exp.evict {
@@ -1861,6 +1867,10 @@ impl ServerConfig {
                 | "--slots"
                 | "--batch-groups"
                 | "--expert-cache"
+                | "--expert-io"
+                | "--expert-min-free-mib"
+                | "--expert-min-slots"
+                | "--expert-profile"
                 | "--expert-slots"
                 | "--resident-budget-gib") => {
                     i += 1;
@@ -1879,7 +1889,9 @@ impl ServerConfig {
                 | "--no-kv-grow"
                 | "--batch-mtp"
                 | "--conversation-cache-async"
-                | "--no-conversation-cache-async") => {
+                | "--no-conversation-cache-async"
+                | "--expert-evict"
+                | "--no-expert-evict") => {
                     extra_engine_args.push(flag.to_string());
                 }
                 other if !other.starts_with('-') && config_path.is_none() => {

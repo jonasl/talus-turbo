@@ -363,7 +363,7 @@ fn nemochonk_sections_emit_canonical_args() {
     assert!(has_pair(a, "--kv-idle-evict", "5"));
     assert!(has_pair(a, "--kv", "int8"));
     // nemochonk has no expert-cache flags: the section must not leak into its args
-    assert!(!has_flag(a, "--expert-cache") && !has_flag(a, "--mmap-experts"));
+    assert!(has_pair(a, "--expert-cache", "auto") && !has_flag(a, "--mmap-experts"));
     assert!(has_pair(a, "--drafter", "mtp"));
     assert!(has_pair(a, "--mtp", "3"), "nemochonk takes --mtp N (depth)");
     assert!(has_pair(a, "--mtp-gguf", "/w/mtp.gguf"));
@@ -390,8 +390,9 @@ fn gemma4_sections_emit_canonical_args() {
     assert!(has_pair(a, "--kv-idle-evict", "5"));
     // gemma4 now parses --kv via the shared talus_mem::parse_kv_arg parser
     assert!(has_pair(a, "--kv", "k8v4"));
-    // no expert-cache flags on gemma4 either
-    assert!(!has_flag(a, "--expert-cache") && !has_flag(a, "--mmap-experts"));
+    // gemma4 now accepts unified --expert-cache / --expert-evict flags
+    assert!(has_pair(a, "--expert-cache", "auto"));
+    assert!(!has_flag(a, "--mmap-experts"));
     // drafter "none" -> --no-mtp (gemma4 parses it); depth and weights in their gemma4 spellings
     assert!(has_flag(a, "--no-mtp"));
     assert!(!has_flag(a, "--drafter"));

@@ -557,13 +557,24 @@ pub fn rpc_call(socket: &Path, request: &str, timeout: Duration) -> io::Result<S
 pub trait ShrinkHook: Send + Sync {
     fn shrink(&self, target_bytes: u64) -> u64;
 
+    /// Class-filtered shrink (`classes` CSV; `""` = all classes in `SHED_ORDER`).
+    fn shrink_classes(&self, target_bytes: u64, classes: &str) -> u64 {
+        let _ = classes;
+        self.shrink(target_bytes)
+    }
+
+    /// Live reclaimable bytes per major class: `(kv_idle, conv_cache, expert_cache)`.
+    fn reclaimable_by_class(&self) -> (u64, u64, u64) {
+        (0, 0, self.shrinkable_bytes_hint())
+    }
+
     /// Best-effort estimate of reclaimable cache/pool bytes (0 when unknown or unloaded).
     fn shrinkable_bytes_hint(&self) -> u64 {
         0
     }
 }
 
-/// Real engine shrink hook: sends `SHRINK <target_bytes>` to the local `Engine`.
+/// Real engine shrink hook: sends `SHRINK <target_bytes> [classes]` to the local `Engine`.
 pub struct EngineShrinkHook(pub Arc<dyn Engine>);
 
 impl ShrinkHook for EngineShrinkHook {
@@ -571,11 +582,15 @@ impl ShrinkHook for EngineShrinkHook {
         self.0.shrink_cache(target_bytes, "").unwrap_or(0)
     }
 
-    fn shrinkable_bytes_hint(&self) -> u64 {
+    fn shrink_classes(&self, target_bytes: u64, classes: &str) -> u64 {
+        self.0.shrink_cache(target_bytes, classes).unwrap_or(0)
+    }
+
+    fn reclaimable_by_class(&self) -> (u64, u64, u64) {
         if !self.0.is_loaded() {
-            return 0;
+            return (0, 0, 0);
         }
-        let kv_mib = self
+        let kv_bytes = self
             .0
             .kv_pool()
             .and_then(|p| p.resident_mib)
@@ -584,21 +599,22 @@ impl ShrinkHook for EngineShrinkHook {
                     .info_value("kv_pool_mib")
                     .and_then(|s| s.parse::<u64>().ok())
             })
+            .unwrap_or(0)
+            .saturating_mul(1024 * 1024);
+        let mem = self.0.mem_report();
+        let conv_cache_bytes = mem.as_ref().map(|r| r.get("conv_cache")).unwrap_or(0);
+        // Only count physically reclaimable VMM bytes (`expert_reclaimable`), never monolithic
+        // non-VMM arenas from startup `INFO expert_cache_mib`.
+        let expert_reclaimable = mem
+            .as_ref()
+            .map(|r| r.get("expert_reclaimable"))
             .unwrap_or(0);
-        let expert_mib = self
-            .0
-            .info_value("expert_cache_mib")
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(0);
-        let conv_cache_bytes = self
-            .0
-            .mem_report()
-            .map(|r| r.get("conv_cache"))
-            .unwrap_or(0);
-        kv_mib
-            .saturating_add(expert_mib)
-            .saturating_mul(1024 * 1024)
-            .saturating_add(conv_cache_bytes)
+        (kv_bytes, conv_cache_bytes, expert_reclaimable)
+    }
+
+    fn shrinkable_bytes_hint(&self) -> u64 {
+        let (kv, conv, exp) = self.reclaimable_by_class();
+        kv.saturating_add(conv).saturating_add(exp)
     }
 }
 
@@ -797,23 +813,36 @@ impl Coordinator {
         let listener = registry.spawn_listener(&info, move |req_line| {
             let parsed = JsonValue::parse(req_line).ok();
             match parsed.as_ref().and_then(|v| v.get_str("kind")) {
-                Some("peer_stats") => JsonValue::obj(vec![
-                    ("kind", JsonValue::from("peer_stats")),
-                    ("model", JsonValue::from(l_model.as_str())),
-                    ("priority", JsonValue::from(l_prio.as_str())),
-                    ("busy", JsonValue::Bool(l_inner.is_busy())),
-                    (
-                        "shrinkable_bytes",
-                        JsonValue::from(l_inner.hook.shrinkable_bytes_hint()),
-                    ),
-                ])
-                .to_json_string(),
+                Some("peer_stats") => {
+                    let (kv_r, conv_r, exp_r) = l_inner.hook.reclaimable_by_class();
+                    let total_r = l_inner.hook.shrinkable_bytes_hint();
+                    JsonValue::obj(vec![
+                        ("kind", JsonValue::from("peer_stats")),
+                        ("model", JsonValue::from(l_model.as_str())),
+                        ("priority", JsonValue::from(l_prio.as_str())),
+                        ("busy", JsonValue::Bool(l_inner.is_busy())),
+                        ("shrinkable_bytes", JsonValue::from(total_r)),
+                        (
+                            "reclaimable_classes",
+                            JsonValue::obj(vec![
+                                ("kv_idle", JsonValue::from(kv_r)),
+                                ("conv_cache", JsonValue::from(conv_r)),
+                                ("expert_cache", JsonValue::from(exp_r)),
+                            ]),
+                        ),
+                    ])
+                    .to_json_string()
+                }
                 Some("budget_request") => {
                     let target = parsed
                         .as_ref()
                         .and_then(|v| v.get_u64("target_bytes"))
                         .unwrap_or(0);
-                    let freed = l_inner.hook.shrink(target);
+                    let classes = parsed
+                        .as_ref()
+                        .and_then(|v| v.get_str("classes"))
+                        .unwrap_or("");
+                    let freed = l_inner.hook.shrink_classes(target, classes);
                     l_inner.reclaimed.fetch_add(freed, Ordering::Relaxed);
                     JsonValue::obj(vec![
                         ("kind", JsonValue::from("budget_released")),
