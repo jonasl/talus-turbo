@@ -1722,7 +1722,7 @@ impl EngineCore for Inkling2Core {
         )
     }
 
-    fn save_slot(&self, path: &str) -> SessionCommandOutcome {
+    fn save_slot(&mut self, path: &str) -> SessionCommandOutcome {
         if path.is_empty() {
             return session_err_outcome(
                 SessionStatus {

@@ -3130,7 +3130,7 @@ impl EngineCore for NemochonkCore<'_> {
         self.vision_worker.as_ref().map(|v| v.vgeom_line.clone())
     }
 
-    fn save_slot(&self, path_s: &str) -> SessionCommandOutcome {
+    fn save_slot(&mut self, path_s: &str) -> SessionCommandOutcome {
         if path_s.is_empty() {
             return SessionCommandOutcome::Error {
                 wire_line: talus_state::format_serr_line(

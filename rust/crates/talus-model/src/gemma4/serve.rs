@@ -1411,7 +1411,7 @@ impl EngineCore for Gemma4Core<'_> {
         })
     }
 
-    fn save_slot(&self, path_s: &str) -> SessionCommandOutcome {
+    fn save_slot(&mut self, path_s: &str) -> SessionCommandOutcome {
         if path_s.is_empty() {
             return SessionCommandOutcome::Error {
                 wire_line: talus_state::format_serr_line(

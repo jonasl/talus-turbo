@@ -399,7 +399,7 @@ pub trait EngineCore {
     }
 
     /// `SAVE <path>` command.
-    fn save_slot(&self, _path: &str) -> SessionCommandOutcome {
+    fn save_slot(&mut self, _path: &str) -> SessionCommandOutcome {
         SessionCommandOutcome::Error {
             wire_line: "SERR invalid 0 SAVE unsupported".to_string(),
         }
