@@ -11,9 +11,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 pub mod batch;
+pub mod driver;
 pub mod framing;
 pub mod input_queue;
 pub mod interleave;
+pub mod request;
 pub mod telemetry;
 pub mod vision_worker;
 
@@ -21,15 +23,24 @@ pub use batch::{
     parse_slot_command, prefill_sched_from_env, select_prefill_slot, BatchedEngineBackend,
     IdleEvictTimer, PoolReportTimer, PrefillCand, PrefillSchedMode, SlotCommand,
 };
+pub use driver::{
+    AdmitOutcome, BatchedEngineDriver, ClearOutcome, DecodeStepEvent, DriverSlot, DriverSlotPhase,
+    EngineCore, FirstTokenOutcome, PrefillChunkOutcome, PrefillError, SessionCommandOutcome,
+    SlotId, VisionPollOutcome,
+};
 pub use framing::{
     frame_len, parse_img_bytes, parse_img_key_list, parse_img_px, read_frame,
     slice_raw_vision_frame, strip_vision_tokens, PixelSpec, VisionLineMeta, MAX_FRAME_BYTES,
 };
 pub use input_queue::{parse_bstop_slot, InputQueue, WaitLine, MAX_TRACKED_SLOTS};
 pub use interleave::{
-    decode_share_from_env, ChunkYieldSession, DecodeInterleaver, LayerYieldPlanner,
-    PrefillScheduler, DEFAULT_DECODE_SHARE, DEFAULT_MAX_CREDIT_MS, DEFAULT_PREFILL_YIELD_MS,
-    MIN_LAYER_YIELD_TOKENS,
+    decode_share_from_env, drain_layer_yield_decode, ChunkYieldSession, DecodeInterleaver,
+    LayerYieldPlanner, PrefillScheduler, DEFAULT_DECODE_SHARE, DEFAULT_MAX_CREDIT_MS,
+    DEFAULT_PREFILL_YIELD_MS, MIN_LAYER_YIELD_TOKENS,
+};
+pub use request::{
+    parse_img_keys_hex, parse_slot_request, parse_slot_request_checked, parse_slot_request_line,
+    SlotRequest, SlotRequestError, SlotRequestKind,
 };
 pub use telemetry::{
     format_pool_slots, format_vms_line, format_vrow_line, write_badm_line, write_bdone_line,
