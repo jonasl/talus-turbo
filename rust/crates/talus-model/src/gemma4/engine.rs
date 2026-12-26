@@ -585,6 +585,194 @@ struct Scratch {
 }
 
 /// Gemma 4 26B A4B engine (single-sequence, v1).
+use talus_mem::kv::{KvConfig, KvPoolLedger, KvStorageBackend};
+
+/// [`KvStorageBackend`] adapter over `Gemma4Engine`'s `SessionKV` slice.
+struct Gemma4KvBackend<'a> {
+    sessions: &'a mut [SessionKV],
+    meta: &'a Gemma4Meta,
+    kv_format: Option<talus_core_api::KvFormat>,
+}
+
+impl Gemma4KvBackend<'_> {
+    fn layer_row_spec(
+        meta: &Gemma4Meta,
+        kv_format: Option<talus_core_api::KvFormat>,
+        il: usize,
+    ) -> (usize, usize, bool) {
+        let n_kv = meta.n_head_kv(il);
+        let hd = meta.head_dim(il);
+        match kv_format {
+            Some(fmt) => {
+                let lf = if meta.is_full[il] {
+                    fmt
+                } else {
+                    talus_core_api::KvFormat::F16
+                };
+                (
+                    n_kv * lf.inline_row_bytes(hd, false),
+                    n_kv * lf.inline_row_bytes(hd, true),
+                    false,
+                )
+            }
+            None => {
+                let rb = n_kv * hd * 4;
+                (rb, rb, true)
+            }
+        }
+    }
+
+    fn session_bytes(sess: &SessionKV) -> u64 {
+        sess.pools
+            .iter()
+            .map(|p| {
+                (p.k.bytes()
+                    + p.v.as_ref().map_or(0, DevBuf::bytes)
+                    + p.k16.bytes()
+                    + p.v16.bytes()) as u64
+            })
+            .sum()
+    }
+}
+
+impl KvStorageBackend for Gemma4KvBackend<'_> {
+    fn align_rows(&self) -> usize {
+        256
+    }
+
+    fn slot_count(&self) -> usize {
+        self.sessions.len()
+    }
+
+    fn slot_cap_rows(&self, slot: usize) -> usize {
+        let sess = &self.sessions[slot];
+        if sess.lazy {
+            return 0;
+        }
+        self.meta
+            .is_full
+            .iter()
+            .zip(sess.pools.iter())
+            .find(|(&full, _)| full)
+            .map(|(_, p)| p.rows)
+            .unwrap_or(0)
+    }
+
+    fn resize_slot(&mut self, slot: usize, new_cap: usize, copy_rows: usize) -> Result<()> {
+        let sess = &mut self.sessions[slot];
+        if sess.lazy {
+            for (il, p) in sess.pools.iter_mut().enumerate() {
+                let (k_rb, v_rb, need_mirror) = Self::layer_row_spec(self.meta, self.kv_format, il);
+                let rows = if self.meta.is_full[il] {
+                    new_cap.min(p.grow_max).max(1)
+                } else {
+                    p.rows
+                };
+                p.k = DevBuf::alloc(rows * k_rb)?;
+                p.v = Some(DevBuf::alloc(rows * v_rb)?);
+                if need_mirror {
+                    p.k16 = DevBuf::alloc(rows * k_rb / 2)?;
+                    p.v16 = DevBuf::alloc(rows * v_rb / 2)?;
+                } else {
+                    p.k16 = DevBuf::empty();
+                    p.v16 = DevBuf::empty();
+                }
+                p.rows = rows;
+                p.next = 0;
+                p.stored = 0;
+                p.mirror_upto = 0;
+            }
+            sess.n_seen = 0;
+            sess.lazy = false;
+            return Ok(());
+        }
+
+        let alloc_and_copy =
+            |buf: &DevBuf, old_rows: usize, new_rows: usize, copy: usize| -> Result<DevBuf> {
+                if old_rows == 0 || buf.bytes() == 0 {
+                    return DevBuf::alloc(0);
+                }
+                let row_bytes = buf.bytes() / old_rows;
+                if row_bytes == 0 {
+                    return DevBuf::alloc(0);
+                }
+                let fresh = DevBuf::alloc(new_rows * row_bytes)?;
+                if copy > 0 {
+                    hip_d2d(fresh.as_mut_ptr(), buf.as_mut_ptr(), copy * row_bytes)?;
+                }
+                Ok(fresh)
+            };
+
+        struct Staged {
+            il: usize,
+            new_rows: usize,
+            k: DevBuf,
+            v: Option<DevBuf>,
+            k16: DevBuf,
+            v16: DevBuf,
+        }
+        let mut staged = Vec::new();
+        for (il, p) in sess.pools.iter().enumerate() {
+            if !self.meta.is_full[il] || new_cap <= p.rows {
+                continue;
+            }
+            let target = new_cap.min(p.grow_max);
+            if target <= p.rows {
+                continue;
+            }
+            let copy = copy_rows.min(p.stored).min(p.rows);
+            let k = alloc_and_copy(&p.k, p.rows, target, copy)?;
+            let v = match p.v.as_ref() {
+                Some(vb) => Some(alloc_and_copy(vb, p.rows, target, copy)?),
+                None => None,
+            };
+            let k16 = alloc_and_copy(&p.k16, p.rows, target, copy)?;
+            let v16 = alloc_and_copy(&p.v16, p.rows, target, copy)?;
+            staged.push(Staged {
+                il,
+                new_rows: target,
+                k,
+                v,
+                k16,
+                v16,
+            });
+        }
+        for g in staged {
+            let p = &mut sess.pools[g.il];
+            p.k = g.k;
+            p.v = g.v;
+            p.k16 = g.k16;
+            p.v16 = g.v16;
+            p.rows = g.new_rows;
+        }
+        Ok(())
+    }
+
+    fn shrink_slot(&mut self, slot: usize, keep_rows: usize) -> Result<u64> {
+        let sess = &mut self.sessions[slot];
+        if sess.lazy || sess.pinned || keep_rows > 0 {
+            return Ok(0);
+        }
+        let freed = Self::session_bytes(sess);
+        for p in sess.pools.iter_mut() {
+            p.k = DevBuf::empty();
+            p.v = Some(DevBuf::empty());
+            p.k16 = DevBuf::empty();
+            p.v16 = DevBuf::empty();
+            p.next = 0;
+            p.stored = 0;
+            p.mirror_upto = 0;
+        }
+        sess.n_seen = 0;
+        sess.lazy = true;
+        Ok(freed)
+    }
+
+    fn resident_bytes(&self) -> u64 {
+        self.sessions.iter().map(Self::session_bytes).sum()
+    }
+}
+
 pub struct Gemma4Engine {
     /// P25b window timing accumulators (diagnostic only).
     attn_layer_t: f64,
@@ -618,6 +806,7 @@ pub struct Gemma4Engine {
     /// P25: per-conversation KV state; `cur` is the active slot (0 = the
     /// single-session serve path).  All pool/position access goes through it.
     sessions: Vec<SessionKV>,
+    pub kv_ledger: KvPoolLedger,
     cur: usize,
     sc: Scratch,
     /// ω (inverse-frequency) vectors per layer type (index = is_full):
@@ -1008,6 +1197,18 @@ impl Gemma4Engine {
                 (st as *mut c_void, e1 as *mut c_void, e2 as *mut c_void)
             }
         };
+        let kv_ledger = KvPoolLedger::new(
+            opts.kv_config.clone().unwrap_or_else(|| KvConfig {
+                format: opts.kv_format,
+                format_explicit: opts.kv_format.is_some(),
+                pool_tokens: opts.kv_growth_cap,
+                grow: Some(opts.kv_grow),
+                idle_evict_s: opts.kv_idle_evict_s,
+                ..KvConfig::default()
+            }),
+            max_ctx,
+            1,
+        );
         let mut eng = Self {
             attn_layer_t: 0.0,
             mlp_layer_t: 0.0,
@@ -1036,6 +1237,7 @@ impl Gemma4Engine {
                 last_active: std::time::Instant::now(),
                 pinned: false,
             }],
+            kv_ledger,
             cur: 0,
             sc,
             rope_dev: [None, None],
@@ -1417,6 +1619,7 @@ impl Gemma4Engine {
             last_active: std::time::Instant::now(),
             pinned: false,
         });
+        self.rebuild_kv_ledger();
         Ok(self.sessions.len() - 1)
     }
 
@@ -1424,11 +1627,31 @@ impl Gemma4Engine {
     /// P38: lazy sessions must be [`Gemma4Engine::ensure_session`]ed by their
     /// admission/handler path first (those have the Result context); every
     /// pool dereference downstream then sees real buffers.
+    fn rebuild_kv_ledger(&mut self) {
+        let cfg = self.opts.kv_config.clone().unwrap_or_else(|| KvConfig {
+            format: self.opts.kv_format,
+            format_explicit: self.opts.kv_format.is_some(),
+            pool_tokens: self.opts.kv_growth_cap.saturating_mul(self.sessions.len()),
+            grow: Some(self.opts.kv_grow),
+            idle_evict_s: self.opts.kv_idle_evict_s,
+            ..KvConfig::default()
+        });
+        let mut ledger = KvPoolLedger::new(cfg, self.opts.max_ctx, self.sessions.len());
+        let backend = Gemma4KvBackend {
+            sessions: &mut self.sessions,
+            meta: &self.model.meta,
+            kv_format: self.opts.kv_format,
+        };
+        ledger.sync_from_backend(&backend);
+        self.kv_ledger = ledger;
+    }
+
     #[inline]
     pub fn activate(&mut self, s: usize) {
         assert!(s < self.sessions.len(), "activate: no such session");
         self.cur = s;
         self.sessions[s].last_active = std::time::Instant::now();
+        self.kv_ledger.touch(s);
     }
 
     /// P38 (`--kv-grow`, batched serve default): slot 0 keeps real buffers at
@@ -1465,6 +1688,7 @@ impl Gemma4Engine {
             sess.lazy = lazy;
             sess.params = (ctx, ring, init);
         }
+        self.rebuild_kv_ledger();
         self.mem_dirty = true;
         Ok(())
     }
@@ -1505,56 +1729,35 @@ impl Gemma4Engine {
         if !self.sessions[s].lazy {
             return Ok(());
         }
-        let n_layers = self.sessions[s].pools.len();
-        let row_specs: Vec<(usize, usize, bool)> = (0..n_layers)
-            .map(|il| {
-                (
-                    self.kv_row_bytes(il, false),
-                    self.kv_row_bytes(il, true),
-                    self.kv_layer_format(il).is_none(),
-                )
-            })
-            .collect();
-        let sess = &mut self.sessions[s];
-        for (il, p) in sess.pools.iter_mut().enumerate() {
-            let (k_rb, v_rb, need_mirror) = row_specs[il];
-            p.k = DevBuf::alloc(p.rows * k_rb)?;
-            p.v = Some(DevBuf::alloc(p.rows * v_rb)?);
-            if need_mirror {
-                p.k16 = DevBuf::alloc(p.rows * k_rb / 2)?;
-                p.v16 = DevBuf::alloc(p.rows * v_rb / 2)?;
-            } else {
-                p.k16 = DevBuf::empty();
-                p.v16 = DevBuf::empty();
-            }
-        }
-        sess.lazy = false;
+        let init_rows = self.sessions[s].params.2.max(1);
+        let mut busy = vec![false; self.sessions.len()];
+        busy[s] = true;
+        let mut backend = Gemma4KvBackend {
+            sessions: &mut self.sessions,
+            meta: &self.model.meta,
+            kv_format: self.opts.kv_format,
+        };
+        let _ = self
+            .kv_ledger
+            .ensure_capacity(&mut backend, s, init_rows, 0, &busy, |_, _| {})?;
         self.mem_dirty = true;
         Ok(())
     }
 
-    /// P38 (`--kv-idle-evict`): hand a session's buffers back — stubs out,
-    /// cursors and logical count reset.  The scheduler clears the slot's stash
-    /// alongside so re-admission reprefills instead of rolling back to rows
-    /// that no longer exist.
+    /// P38 (`--kv-idle-evict`): hand a session's buffers back via [`KvPoolLedger`].
     pub fn free_session(&mut self, s: usize) -> bool {
-        let sess = &mut self.sessions[s];
-        if sess.lazy || sess.pinned {
+        if self.sessions[s].lazy || self.sessions[s].pinned {
             return false;
         }
-        for p in sess.pools.iter_mut() {
-            p.k = DevBuf::empty();
-            p.v = Some(DevBuf::empty());
-            p.k16 = DevBuf::empty();
-            p.v16 = DevBuf::empty();
-            p.next = 0;
-            p.stored = 0;
-            p.mirror_upto = 0;
-        }
-        sess.n_seen = 0;
-        sess.lazy = true;
+        let mut backend = Gemma4KvBackend {
+            sessions: &mut self.sessions,
+            meta: &self.model.meta,
+            kv_format: self.opts.kv_format,
+        };
+        let freed = backend.shrink_slot(s, 0).unwrap_or(0);
+        self.kv_ledger.mark_reset(s);
         self.mem_dirty = true;
-        true
+        freed > 0 || self.sessions[s].lazy
     }
 
     #[inline]
@@ -1567,61 +1770,68 @@ impl Gemma4Engine {
         if let Some(sess) = self.sessions.get_mut(s) {
             sess.pinned = pinned;
         }
+        self.kv_ledger.set_pinned(s, pinned);
     }
 
     /// Configured shared KV token budget (`0` = upfront / uncapped).
     #[inline]
     pub fn shared_pool_tokens(&self) -> usize {
-        if let Some(ref cfg) = self.opts.kv_config {
-            cfg.pool_tokens
-        } else {
-            self.opts.kv_growth_cap.saturating_mul(self.sessions.len())
-        }
+        self.kv_ledger.pool_tokens()
     }
 
-    /// Current global-layer allocated row capacity for session `s` (`0` when lazy).
-    fn session_global_cap(&self, s: usize) -> usize {
-        let sess = &self.sessions[s];
-        if sess.lazy {
-            return 0;
+    /// Unified TTL idle eviction sweep (`--kv-idle-evict`) driven by [`KvPoolLedger`].
+    pub fn evict_expired_idle(&mut self, now: std::time::Instant, busy: &[bool]) -> Vec<usize> {
+        let mut backend = Gemma4KvBackend {
+            sessions: &mut self.sessions,
+            meta: &self.model.meta,
+            kv_format: self.opts.kv_format,
+        };
+        let evicted = self
+            .kv_ledger
+            .evict_idle(&mut backend, now, busy, |_, _| {});
+        if !evicted.is_empty() {
+            self.mem_dirty = true;
         }
-        self.model
-            .meta
-            .is_full
-            .iter()
-            .zip(sess.pools.iter())
-            .find(|(&full, _)| full)
-            .map(|(_, p)| p.rows)
-            .unwrap_or(0)
+        evicted
+    }
+
+    /// Explicit `EVICT`/`BEVICT` driven by [`KvPoolLedger`].
+    pub fn evict_now_idle(&mut self, busy: &[bool]) -> (bool, Vec<usize>) {
+        let mut backend = Gemma4KvBackend {
+            sessions: &mut self.sessions,
+            meta: &self.model.meta,
+            kv_format: self.opts.kv_format,
+        };
+        let (any_busy, evicted) = self.kv_ledger.evict_now(&mut backend, busy, |_, _| {});
+        if !evicted.is_empty() {
+            self.mem_dirty = true;
+        }
+        (any_busy, evicted)
     }
 
     /// Frees idle, unpinned, non-protected sessions in **LRU (`last_active`) order** until
-    /// `freed >= target_bytes` (or all idle sessions if `target_bytes == 0`).
+    /// `freed >= target_bytes` via [`KvPoolLedger::shrink`].
     pub fn shrink_idle_sessions_lru(
         &mut self,
         target_bytes: u64,
         protected: &[usize],
     ) -> (Vec<usize>, u64) {
-        let mut cands: Vec<(std::time::Instant, usize)> = self
-            .sessions
-            .iter()
-            .enumerate()
-            .filter(|(s, sess)| !sess.lazy && !sess.pinned && !protected.contains(s))
-            .map(|(s, sess)| (sess.last_active, s))
-            .collect();
-        cands.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        let mut evicted = Vec::new();
-        let mut freed = 0u64;
-        for (_, s) in cands {
-            if target_bytes > 0 && freed >= target_bytes {
-                break;
+        let mut busy = vec![false; self.sessions.len()];
+        for &p in protected {
+            if p < busy.len() {
+                busy[p] = true;
             }
-            let before = self.kv_bytes() as u64;
-            if self.free_session(s) {
-                let delta = before.saturating_sub(self.kv_bytes() as u64);
-                freed = freed.saturating_add(delta);
-                evicted.push(s);
-            }
+        }
+        let mut backend = Gemma4KvBackend {
+            sessions: &mut self.sessions,
+            meta: &self.model.meta,
+            kv_format: self.opts.kv_format,
+        };
+        let (evicted, freed) = self
+            .kv_ledger
+            .shrink(&mut backend, target_bytes, &busy, |_, _| {});
+        if !evicted.is_empty() {
+            self.mem_dirty = true;
         }
         (evicted, freed)
     }
@@ -3148,127 +3358,51 @@ impl Gemma4Engine {
     /// validates fit and allocates/copies all replacement buffers before committing
     /// any pool pointer or metadata, preserving existing state on error.
     fn ensure_pool_rows_for(&mut self, sess: usize, add: usize) -> Result<()> {
-        let growth_policy =
-            self.opts
-                .kv_config
-                .as_ref()
-                .map(|c| c.growth)
-                .unwrap_or(talus_mem::KvGrowthPolicy {
-                    initial_rows: self.opts.kv_pool_rows,
-                    ..talus_mem::KvGrowthPolicy::default()
-                });
-        let mut plan: Vec<(usize, usize, usize)> = Vec::new();
-        let mut max_new_rows = 0usize;
+        let mut need_rows = 0usize;
+        let mut copy_rows = 0usize;
         for (il, p) in self.sessions[sess].pools.iter().enumerate() {
-            if !self.model.meta.is_full[il] || p.stored + add <= p.rows {
+            if !self.model.meta.is_full[il] {
                 continue;
             }
-            check_global_pool_fit(sess, p.stored, add, p.grow_max)?;
-            if p.rows >= p.grow_max {
-                continue;
+            if p.stored + add > p.rows {
+                check_global_pool_fit(sess, p.stored, add, p.grow_max)?;
+                if p.rows < p.grow_max {
+                    need_rows = need_rows.max(p.stored + add);
+                    copy_rows = copy_rows.max(p.stored.min(p.rows));
+                }
             }
-            let new_rows =
-                talus_mem::plan_kv_growth(growth_policy, p.rows, p.stored + add, p.grow_max, 256);
-            max_new_rows = max_new_rows.max(new_rows);
-            let copy = p.stored.min(p.rows);
-            plan.push((il, new_rows, copy));
         }
-        if plan.is_empty() {
+        if need_rows == 0 {
+            self.kv_ledger.touch(sess);
             return Ok(());
         }
-        // Enforce dynamic shared `--kv-pool-tokens` budget with LRU pressure eviction.
-        if let Some(ref cfg) = self.opts.kv_config {
-            if cfg.pool_tokens > 0 {
-                let budget = cfg.pool_tokens;
-                let other_alloc: usize = (0..self.sessions.len())
-                    .filter(|&i| i != sess)
-                    .fold(0usize, |acc, i| {
-                        acc.saturating_add(self.session_global_cap(i))
-                    });
-                let mut projected = other_alloc.saturating_add(max_new_rows);
-                if projected > budget {
-                    let mut cands: Vec<(std::time::Instant, usize, usize)> = self
-                        .sessions
-                        .iter()
-                        .enumerate()
-                        .filter(|&(i, s)| i != sess && !s.lazy && !s.pinned)
-                        .map(|(i, s)| (s.last_active, i, self.session_global_cap(i)))
-                        .filter(|&(_, _, cap)| cap > 0)
-                        .collect();
-                    cands.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-                    for (_, victim, v_cap) in cands {
-                        if projected <= budget {
-                            break;
-                        }
-                        if self.free_session(victim) {
-                            projected = projected.saturating_sub(v_cap);
-                        }
-                    }
-                    if projected > budget {
-                        return Err(CoreError::InvalidArgument {
-                            reason: format!(
-                                "KV pool full: session {sess} needs {max_new_rows} rows ({other_alloc} rows held by other sessions, budget {budget}); increase --kv-pool-tokens or finish/evict idle sessions"
-                            ),
-                        });
-                    }
-                }
-            }
-        }
-        let alloc_and_copy =
-            |buf: &DevBuf, old_rows: usize, new_rows: usize, copy: usize| -> Result<DevBuf> {
-                let row_bytes = buf.bytes() / old_rows;
-                if row_bytes == 0 {
-                    return DevBuf::alloc(0);
-                }
-                let fresh = DevBuf::alloc(new_rows * row_bytes)?;
-                if copy > 0 {
-                    hip_d2d(fresh.as_mut_ptr(), buf.as_mut_ptr(), copy * row_bytes)?;
-                }
-                Ok(fresh)
+        let mut busy = vec![false; self.sessions.len()];
+        busy[sess] = true;
+        let out = {
+            let mut backend = Gemma4KvBackend {
+                sessions: &mut self.sessions,
+                meta: &self.model.meta,
+                kv_format: self.opts.kv_format,
             };
-        struct StagedGrowth {
-            il: usize,
-            new_rows: usize,
-            k: DevBuf,
-            v: Option<DevBuf>,
-            k16: DevBuf,
-            v16: DevBuf,
+            self.kv_ledger.ensure_capacity(
+                &mut backend,
+                sess,
+                need_rows,
+                copy_rows,
+                &busy,
+                |_, _| {},
+            )?
+        };
+        if out.resized || !out.evicted.is_empty() {
+            self.mem_dirty = true;
         }
-        let mut staged: Vec<StagedGrowth> = Vec::with_capacity(plan.len());
-        for (il, new_rows, copy) in plan {
-            let p = &self.sessions[sess].pools[il];
-            let k = alloc_and_copy(&p.k, p.rows, new_rows, copy)?;
-            let v = match p.v.as_ref() {
-                Some(vb) => Some(alloc_and_copy(vb, p.rows, new_rows, copy)?),
-                None => None,
-            };
-            let k16 = alloc_and_copy(&p.k16, p.rows, new_rows, copy)?;
-            let v16 = alloc_and_copy(&p.v16, p.rows, new_rows, copy)?;
-            staged.push(StagedGrowth {
-                il,
-                new_rows,
-                k,
-                v,
-                k16,
-                v16,
-            });
+        if out.resized {
+            eprintln!(
+                "gemma4: session {sess} KV pool grown to {} rows ({} MiB)",
+                out.new_cap,
+                Self::kv_mib_for(self, sess)
+            );
         }
-        // Commit phase (infallible): swap all buffers & metadata together.
-        let mut grown_rows = 0usize;
-        for g in staged {
-            let p = &mut self.sessions[sess].pools[g.il];
-            p.k = g.k;
-            p.v = g.v;
-            p.k16 = g.k16;
-            p.v16 = g.v16;
-            p.rows = g.new_rows;
-            grown_rows = g.new_rows;
-        }
-        self.mem_dirty = true;
-        eprintln!(
-            "gemma4: session {sess} KV pool grown to {grown_rows} rows ({} MiB)",
-            Self::kv_mib_for(self, sess)
-        );
         Ok(())
     }
 

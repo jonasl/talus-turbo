@@ -366,7 +366,6 @@ struct Gemma4Core<'a> {
     chunk: usize,
     mtp: bool,
     evict_s: u64,
-    pool_ctl: talus_mem::kv_pool::SessionPoolController,
     stashed: Vec<Option<Vec<i32>>>,
     solo_cached: Vec<i32>,
     win_scratch: Vec<f32>,
@@ -891,7 +890,7 @@ impl EngineCore for Gemma4Core<'_> {
     }
 
     fn touch_slot(&mut self, id: SlotId) {
-        self.pool_ctl.touch(self.session_for(id));
+        self.engine.kv_ledger.touch(self.session_for(id));
     }
 
     fn admit_request(
@@ -1068,7 +1067,6 @@ impl EngineCore for Gemma4Core<'_> {
             let rng = &mut self.rng;
             let win_scratch = &mut self.win_scratch;
             let stashed = &mut self.stashed;
-            let pool_ctl = &mut self.pool_ctl;
             let allow_yield = has_decoders && !is_fast_admit && slot.id.batch_index().is_some();
             let res = self.engine.prefill_chunk_ex_yield(
                 chunk_toks,
@@ -1091,7 +1089,7 @@ impl EngineCore for Gemma4Core<'_> {
                     let ran0 = !ev0.is_empty();
                     let _ = apply_yield_decode_events(ev0, siblings, out, |done, fin| {
                         if let Some(idx) = done.id.batch_index() {
-                            pool_ctl.touch(idx);
+                            eng.kv_ledger.touch(idx);
                             if matches!(fin, FinishReason::Stop | FinishReason::Length) {
                                 stashed[idx] = Some(done.state.ids);
                             }
@@ -1125,7 +1123,7 @@ impl EngineCore for Gemma4Core<'_> {
                             let ran = !ev.is_empty();
                             let _ = apply_yield_decode_events(ev, siblings, out, |done, fin| {
                                 if let Some(idx) = done.id.batch_index() {
-                                    pool_ctl.touch(idx);
+                                    eng.kv_ledger.touch(idx);
                                     if matches!(fin, FinishReason::Stop | FinishReason::Length) {
                                         stashed[idx] = Some(done.state.ids);
                                     }
@@ -1236,60 +1234,67 @@ impl EngineCore for Gemma4Core<'_> {
             &mut self.win_scratch,
         );
         for ev in &events {
-            self.pool_ctl.touch(self.session_for(ev.id));
+            self.engine.kv_ledger.touch(self.session_for(ev.id));
         }
         (events, t0.elapsed().as_secs_f64() * 1e3)
     }
 
     fn evict_idle(&mut self, now: std::time::Instant, busy: &[bool]) -> Vec<usize> {
-        let mut evicted = Vec::new();
+        let mut mask = vec![false; self.engine.session_count()];
         for s in 0..self.n_slots {
-            if !busy.get(s).copied().unwrap_or(false) && self.pool_ctl.is_due_for_evict(s, now) {
+            if busy.get(s).copied().unwrap_or(false) {
+                mask[s] = true;
+            }
+        }
+        for s in 0..self.n_slots {
+            if !mask[s] && self.engine.kv_ledger.is_due_for_evict(s, now) {
                 if let Some(ref toks) = self.stashed[s] {
                     let _ = self.engine.park_session_if_worthwhile(s, toks);
                 }
-                if self.engine.free_session(s) {
-                    self.pool_ctl.mark_freed(s);
-                    self.stashed[s] = None;
-                    evicted.push(s);
-                }
             }
         }
-        if self.pool_ctl.is_due_for_evict(self.solo_session, now) {
-            if !self.solo_cached.is_empty() {
-                let _ = self
-                    .engine
-                    .park_session_if_worthwhile(self.solo_session, &self.solo_cached);
-            }
-            if self.engine.free_session(self.solo_session) {
-                self.pool_ctl.mark_freed(self.solo_session);
+        if self
+            .engine
+            .kv_ledger
+            .is_due_for_evict(self.solo_session, now)
+            && !self.solo_cached.is_empty()
+        {
+            let _ = self
+                .engine
+                .park_session_if_worthwhile(self.solo_session, &self.solo_cached);
+        }
+        let evicted = self.engine.evict_expired_idle(now, &mask);
+        let mut slot_ev = Vec::new();
+        for s in evicted {
+            if s < self.n_slots {
+                self.stashed[s] = None;
+                slot_ev.push(s);
+            } else if s == self.solo_session {
                 self.solo_cached.clear();
             }
         }
-        evicted
+        slot_ev
     }
 
     fn evict_now(&mut self, busy: &[bool]) -> (bool, Vec<usize>, Option<String>) {
-        let mut evicted = Vec::new();
+        let mut mask = vec![false; self.engine.session_count()];
         for s in 0..self.n_slots {
-            if !busy.get(s).copied().unwrap_or(false) && !self.engine.is_session_pinned(s) {
-                let had = self.stashed[s].is_some() || self.engine.session_n_seen(s) > 0;
-                if self.engine.free_session(s) || had {
-                    self.pool_ctl.mark_freed(s);
-                    self.stashed[s] = None;
-                    evicted.push(s);
-                }
+            if busy.get(s).copied().unwrap_or(false) {
+                mask[s] = true;
             }
         }
-        if !self.engine.is_session_pinned(self.solo_session)
-            && (!self.solo_cached.is_empty() || self.engine.session_n_seen(self.solo_session) > 0)
-        {
-            let _ = self.engine.free_session(self.solo_session);
-            self.pool_ctl.mark_freed(self.solo_session);
-            self.solo_cached.clear();
+        let (any_busy, raw_ev) = self.engine.evict_now_idle(&mask);
+        let mut evicted = Vec::new();
+        for s in raw_ev {
+            if s < self.n_slots {
+                self.stashed[s] = None;
+                evicted.push(s);
+            } else if s == self.solo_session {
+                self.solo_cached.clear();
+            }
         }
         self.engine.clear_conv_cache();
-        (busy.iter().any(|&b| b), evicted, None)
+        (any_busy, evicted, None)
     }
 
     fn shrink(
@@ -1352,7 +1357,6 @@ impl EngineCore for Gemma4Core<'_> {
                     let (ev, delta) = self.engine.shrink_idle_sessions_lru(rem, &protected);
                     freed = freed.saturating_add(delta);
                     for s in ev {
-                        self.pool_ctl.mark_freed(s);
                         if s < self.n_slots {
                             self.stashed[s] = None;
                             evicted.push(s);
@@ -1447,7 +1451,7 @@ impl EngineCore for Gemma4Core<'_> {
             Ok((toks, bytes)) => {
                 let n_tok = toks.len();
                 self.solo_cached = toks;
-                self.pool_ctl.touch(self.solo_session);
+                self.engine.kv_ledger.touch(self.solo_session);
                 SessionCommandOutcome::Restored {
                     n_tokens: n_tok,
                     bytes: bytes as u64,
@@ -1494,11 +1498,6 @@ pub fn serve_batched(
             "gemma4: --kv-grow session KV lazy (slot 0 eager {slot_ctx}/{slot_ring}, rest stubs; solo full geometry); idle eviction {evict_s}s"
         );
     }
-    let pool_ctl = talus_mem::kv_pool::SessionPoolController::new(
-        engine.opts().kv_growth_cap * engine.session_count(),
-        evict_s,
-        &vec![slot_ctx; engine.session_count()],
-    );
     if std::env::var_os("TALUS_GEMMA4_MEMDEBUG").is_some() {
         for (i, (sr, fr, b)) in engine.kv_debug().iter().enumerate() {
             eprintln!("gemma4-memdebug session {i}: swa_rows {sr} full_rows {fr} bytes {b}");
@@ -1534,7 +1533,6 @@ pub fn serve_batched(
             chunk,
             mtp,
             evict_s,
-            pool_ctl,
             stashed: (0..n_slots).map(|_| None).collect(),
             solo_cached: Vec::new(),
             win_scratch: vec![0f32; v_len],
