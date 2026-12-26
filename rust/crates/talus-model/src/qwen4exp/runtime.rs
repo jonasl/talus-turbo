@@ -8129,26 +8129,24 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
         frame: Option<Vec<u8>>,
         out: &mut dyn std::io::Write,
     ) -> std::io::Result<bool> {
-        use super::cli::{parse_bgen_header, parse_serve_bprefill_line, parse_serve_gen_line_v};
+        use super::cli::serve_req_from_slot_request;
         use talus_sched::batch::SlotCommand;
+        use talus_sched::parse_slot_request_checked;
 
         if self.trace {
             eprintln!("[standalone-srv] {cmd:?}");
         }
         match cmd {
             SlotCommand::Quit => return Ok(false),
-            SlotCommand::Gen { is_img, rest } => {
-                if is_img && !self.rt.plan.opts.vision {
-                    Self::emit(out, "ERR vision not enabled (--vision)")?;
-                    return Ok(true);
-                }
-                let line = format!("{} {rest}", if is_img { "GENI" } else { "GEN" });
-                match parse_serve_gen_line_v(&line, 0.0, 0.0, self.rt.plan.opts.vision) {
-                    Ok(req) => {
+            SlotCommand::Gen { .. } => {
+                let n_slots = self.n_slots();
+                match parse_slot_request_checked(&cmd, n_slots, self.rt.plan.opts.vision, true) {
+                    Ok(sreq) => {
+                        let req = serve_req_from_slot_request(&sreq, 0.0, 0.0);
                         let pic = match self.decode_geni_pictures(&req, frame.as_deref()) {
                             Ok(p) => p,
                             Err(e) => {
-                                Self::emit(out, &format!("ERR {e}"))?;
+                                talus_sched::write_slot_err_line(out, 0, false, &e)?;
                                 return Ok(true);
                             }
                         };
@@ -8170,107 +8168,76 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
                                     talus_sched::write_resume_line(out, reused)?;
                                 }
                             }
-                            Err(e) => Self::emit(out, &format!("ERR {e}"))?,
+                            Err(e) => talus_sched::write_slot_err_line(out, 0, false, &e)?,
                         }
                     }
-                    Err(e) => Self::emit(out, &format!("ERR {e}"))?,
+                    Err(e) => e.emit(out)?,
                 }
             }
-            SlotCommand::BGen { is_img, rest } => {
-                let line = format!("{} {rest}", if is_img { "BGENI" } else { "BGEN" });
-                match parse_bgen_header(&line) {
-                    Some(Ok((slot, max_new, inner))) => {
-                        if is_img && !self.rt.plan.opts.vision {
-                            talus_sched::write_slot_err_line(
-                                out,
-                                slot,
-                                true,
-                                "vision not enabled (--vision)",
-                            )?;
-                            return Ok(true);
-                        }
-                        match parse_serve_gen_line_v(&inner, 0.0, 0.0, self.rt.plan.opts.vision) {
-                            Ok(req) => {
-                                let pic = match self.decode_geni_pictures(&req, frame.as_deref()) {
-                                    Ok(p) => p,
-                                    Err(e) => {
-                                        talus_sched::write_slot_err_line(out, slot, true, &e)?;
-                                        return Ok(true);
-                                    }
-                                };
-                                match self.admit_request(Some(slot), max_new, &req, out) {
-                                    Ok(_) => {
-                                        if let Some((rows, row_of, mrope)) = pic {
-                                            let n = req.ids.len();
-                                            let moff = if n > 0 && mrope.len() >= n * 3 {
-                                                mrope[(n - 1) * 3] - (n - 1) as i32
-                                            } else {
-                                                0
-                                            };
-                                            self.rt.set_lane_mrope_offset(Some(slot), moff);
-                                            if let Some(s) = self.batch.slots.get_mut(slot) {
-                                                s.pic_rows = Some(rows);
-                                                s.pic_row_of = row_of;
-                                                s.pic_mrope = mrope;
-                                            }
-                                        }
-                                    }
-                                    Err(e) => {
-                                        talus_sched::write_slot_err_line(out, slot, true, &e)?
+            SlotCommand::BGen { .. } => {
+                let n_slots = self.n_slots();
+                match parse_slot_request_checked(&cmd, n_slots, self.rt.plan.opts.vision, true) {
+                    Ok(sreq) => {
+                        let slot = sreq.slot.unwrap_or(0);
+                        let req = serve_req_from_slot_request(&sreq, 0.0, 0.0);
+                        let pic = match self.decode_geni_pictures(&req, frame.as_deref()) {
+                            Ok(p) => p,
+                            Err(e) => {
+                                talus_sched::write_slot_err_line(out, slot, true, &e)?;
+                                return Ok(true);
+                            }
+                        };
+                        match self.admit_request(Some(slot), req.max_new, &req, out) {
+                            Ok(_) => {
+                                if let Some((rows, row_of, mrope)) = pic {
+                                    let n = req.ids.len();
+                                    let moff = if n > 0 && mrope.len() >= n * 3 {
+                                        mrope[(n - 1) * 3] - (n - 1) as i32
+                                    } else {
+                                        0
+                                    };
+                                    self.rt.set_lane_mrope_offset(Some(slot), moff);
+                                    if let Some(s) = self.batch.slots.get_mut(slot) {
+                                        s.pic_rows = Some(rows);
+                                        s.pic_row_of = row_of;
+                                        s.pic_mrope = mrope;
                                     }
                                 }
                             }
                             Err(e) => talus_sched::write_slot_err_line(out, slot, true, &e)?,
                         }
                     }
-                    _ => Self::emit(out, "ERR BGEN: invalid header")?,
+                    Err(e) => e.emit(out)?,
                 }
             }
-            SlotCommand::BPrefill(rest) => {
-                let line = format!("BPREFILL {rest}");
+            SlotCommand::BPrefill(_) => {
                 let n_slots = self.n_slots();
-                match parse_serve_bprefill_line(&line, 0.0, 0.0, 0, false, n_slots) {
-                    Ok(req) => {
-                        if let Some(ds) = req.decode_share {
+                match parse_slot_request_checked(&cmd, n_slots, false, true) {
+                    Ok(sreq) => {
+                        let slot = sreq.slot.unwrap_or(0);
+                        if sreq.gen.logit_bias.is_some() {
+                            talus_sched::write_bp_err_line(
+                                out,
+                                slot,
+                                "logit_bias is not supported with continuous batching",
+                            )?;
+                            return Ok(true);
+                        }
+                        if let Some(ds) = sreq.decode_share {
                             self.batch.interleaver.set_decode_share(ds);
                         }
-                        match self.admit_request(
-                            Some(req.slot),
-                            req.gen.max_new.max(1),
-                            &req.gen,
-                            out,
-                        ) {
+                        let req = serve_req_from_slot_request(&sreq, 0.0, 0.0);
+                        match self.admit_request(Some(slot), req.max_new.max(1), &req, out) {
                             Ok(_) => {
-                                if let Some(s) = self.batch.slots.get_mut(req.slot) {
+                                if let Some(s) = self.batch.slots.get_mut(slot) {
                                     s.from_bprefill = true;
-                                    // BPRESUME <slot> <resume>: the census of
-                                    // what the checkpoint brought in.  This
-                                    // engine's BPP `done` counts cumulatively
-                                    // from the restore position, so without
-                                    // the census the server divides restored
-                                    // tokens by the compute clock too and
-                                    // reads a cache-hit prefill many times
-                                    // above its real rate - with the ETA it
-                                    // derives collapsing to zero mid-prompt.
-                                    Self::emit_bprefill_resume(req.slot, s.reused_tokens, out)?;
+                                    Self::emit_bprefill_resume(slot, s.reused_tokens, out)?;
                                 }
                             }
-                            Err(e) => talus_sched::write_bp_err_line(out, req.slot, &e)?,
+                            Err(e) => talus_sched::write_bp_err_line(out, slot, &e)?,
                         }
                     }
-                    Err((slot, e)) => match slot {
-                        Some(s) => {
-                            let msg = e
-                                .strip_prefix(&format!("BPERR {s} "))
-                                .or_else(|| e.strip_prefix("BPERR "))
-                                .unwrap_or(&e);
-                            talus_sched::write_bp_err_line(out, s, msg)?;
-                        }
-                        None => {
-                            let msg = e.strip_prefix("ERR ").unwrap_or(&e);
-                            talus_sched::write_slot_err_line(out, 0, false, msg)?;
-                        }
-                    },
+                    Err(e) => e.emit(out)?,
                 }
             }
             SlotCommand::Evict => {
@@ -8946,31 +8913,40 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
                             let ran0 = Self::step_decode_round(&mut self.batch, rt, max_t, out)
                                 .map_err(|e| e.to_string())?;
                             let (pf_ms, dec0_ms) = timer.finish_first_decode_step();
-                            if !ran0 {
-                                return Ok((pf_ms, false));
+                            let still_dec0 = self.batch.has_active_decoder();
+                            let mut err: Option<String> = None;
+                            let mut interleaver = std::mem::replace(
+                                &mut self.batch.interleaver,
+                                talus_sched::DecodeInterleaver::new(0.0, 100.0),
+                            );
+                            let res = talus_sched::drain_layer_yield_decode(
+                                &mut interleaver,
+                                pf_ms,
+                                dec0_ms,
+                                ran0,
+                                still_dec0,
+                                &mut decode_in_chunk_ms,
+                                || {
+                                    let td = std::time::Instant::now();
+                                    match Self::step_decode_round(&mut self.batch, rt, max_t, out) {
+                                        Ok(ran) => (
+                                            ran,
+                                            td.elapsed().as_secs_f64() * 1000.0,
+                                            self.batch.has_active_decoder(),
+                                        ),
+                                        Err(e) => {
+                                            err = Some(e.to_string());
+                                            (false, td.elapsed().as_secs_f64() * 1000.0, false)
+                                        }
+                                    }
+                                },
+                            );
+                            self.batch.interleaver = interleaver;
+                            if let Some(e) = err {
+                                Err(e)
+                            } else {
+                                Ok(res)
                             }
-                            decode_in_chunk_ms += dec0_ms;
-                            let still_dec = self.batch.has_active_decoder();
-                            self.batch
-                                .interleaver
-                                .on_prefill_work(pf_ms, false, still_dec);
-                            self.batch.interleaver.on_decode_work(dec0_ms);
-                            while self.batch.has_active_decoder()
-                                && self.batch.interleaver.credit_ms() > 0.0
-                            {
-                                let td = std::time::Instant::now();
-                                let ran = Self::step_decode_round(&mut self.batch, rt, max_t, out)
-                                    .map_err(|e| e.to_string())?;
-                                let dms = td.elapsed().as_secs_f64() * 1000.0;
-                                decode_in_chunk_ms += dms;
-                                if !ran {
-                                    break;
-                                }
-                                self.batch.interleaver.on_decode_work(dms);
-                            }
-                            let keep = self.batch.has_active_decoder()
-                                && self.batch.interleaver.decode_share() > 0.0;
-                            Ok((pf_ms, keep))
                         },
                     );
                     self.batch.yield_planner = yield_planner;
