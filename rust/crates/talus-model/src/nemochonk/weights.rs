@@ -847,9 +847,51 @@ impl NemochonkWeights {
         preserve_output_q8: bool,
         requant_ctx: Option<(&Tkn, hipStream_t)>,
     ) -> Result<Self> {
+        let off = talus_mem::ExpertCacheConfig {
+            mode: talus_mem::ExpertCacheMode::Off,
+            ..talus_mem::ExpertCacheConfig::default()
+        };
+        let (w, _, _) = Self::load_with_expert_cache(
+            path,
+            runtime_bytes,
+            trunk_quant,
+            preserve_output_q8,
+            requant_ctx,
+            &off,
+        )?;
+        Ok(w)
+    }
+
+    /// Loads dense trunk weights eagerly and (when `expert_cfg.mode != Off` and HIP VMM is
+    /// available) backs all MoE `ffn_up_exps.weight` / `ffn_down_exps.weight` tensors with
+    /// [`talus_mem::SparseVmmExpertCache`] + [`talus_mem::ShardedExpertSource`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_with_expert_cache(
+        path: &Path,
+        runtime_bytes: usize,
+        trunk_quant: TrunkQuant,
+        preserve_output_q8: bool,
+        requant_ctx: Option<(&Tkn, hipStream_t)>,
+        expert_cfg: &talus_mem::ExpertCacheConfig,
+    ) -> Result<(
+        Self,
+        Option<talus_mem::SparseVmmExpertCache>,
+        Option<talus_mem::ShardedExpertSource>,
+    )> {
         let g = GgufModel::open(path)?;
         let hp = NemochonkHparams::from_gguf(&g)?;
         let required = required_trunk_tensors(&hp);
+        let shard_paths: Vec<std::path::PathBuf> = g
+            .shards()
+            .iter()
+            .filter_map(|s| s.path().map(|p| p.to_path_buf()))
+            .collect();
+        let use_sparse = expert_cfg.mode != talus_mem::ExpertCacheMode::Off
+            && talus_hip::vmm::available()
+            && shard_paths.len() == g.shards().len();
+        let mut sparse_specs: Vec<(usize, usize)> = Vec::new();
+        let mut shard_layout: Vec<(usize, u64, usize, usize)> = Vec::new();
+        let mut sparse_entries: Vec<(String, usize, u32, usize)> = Vec::new();
 
         let mut entries: Vec<(String, TensorEntry, TensorLocation, u32, usize)> =
             Vec::with_capacity(required.len());
@@ -875,6 +917,22 @@ impl NemochonkWeights {
                     reason: format!("nemochonk: missing required tensor {name}"),
                 })?;
             let (mut target_qt, mut target_bytes) = trunk_quant.target_bytes(&name, e);
+            if use_sparse
+                && (name.ends_with(".ffn_up_exps.weight")
+                    || name.ends_with(".ffn_down_exps.weight"))
+            {
+                let n_exp = *e.dims.get(2).unwrap_or(&1) as usize;
+                let total_b = e.byte_size as usize;
+                let exp_b = total_b / n_exp.max(1);
+                if n_exp > 1 && exp_b * n_exp == total_b && target_qt == e.qtype as u32 {
+                    let s_idx = sparse_specs.len();
+                    let abs_off = g.shards()[loc.shard_idx].data_start() + loc.offset;
+                    sparse_specs.push((n_exp, exp_b));
+                    shard_layout.push((loc.shard_idx, abs_off, n_exp, exp_b));
+                    sparse_entries.push((name, s_idx, e.qtype as u32, total_b));
+                    continue;
+                }
+            }
             if preserve_output_q8 && name == "output.weight" && e.qtype as u32 == TKN_QTYPE_Q8_0 {
                 target_qt = TKN_QTYPE_Q8_0;
                 target_bytes = e.byte_size as usize;
@@ -1000,6 +1058,33 @@ impl NemochonkWeights {
             );
         }
 
+        let (expert_cache, expert_source) = if use_sparse && !sparse_specs.is_empty() {
+            let sc = talus_mem::SparseVmmExpertCache::open(expert_cfg.clone(), &sparse_specs)
+                .map_err(|reason| CoreError::InvalidArgument { reason })?;
+            let es =
+                talus_mem::ShardedExpertSource::open(&shard_paths, shard_layout, expert_cfg.io)
+                    .map_err(|reason| CoreError::InvalidArgument { reason })?;
+            for (name, s_idx, qtype, bytes) in sparse_entries {
+                map.insert(
+                    name,
+                    DevTensor {
+                        ptr: sc.layer_base(s_idx) as *const c_void,
+                        qtype,
+                        bytes,
+                    },
+                );
+            }
+            eprintln!(
+                "talus-nemochonk: sparse VMM expert cache active (dense={:.2} GiB, {} expert tensors, io={})",
+                total_aligned as f64 / (1024.0 * 1024.0 * 1024.0),
+                sparse_specs.len(),
+                expert_cfg.io.as_str()
+            );
+            (Some(sc), Some(es))
+        } else {
+            (None, None)
+        };
+
         let get = |k: &str| -> DevTensor { *map.get(k).expect("validated tensor") };
         let bget = |i: usize, s: &str| -> DevTensor { get(&format!("blk.{i}.{s}")) };
 
@@ -1071,16 +1156,20 @@ impl NemochonkWeights {
             });
         }
 
-        Ok(Self {
-            hp,
-            tok_embd: get("token_embd.weight"),
-            output_norm: get("output_norm.weight"),
-            hc_head_read: get("hc_head_read.weight"),
-            output: get("output.weight"),
-            layers,
-            _arenas: arenas,
-            total_bytes: total_aligned,
-        })
+        Ok((
+            Self {
+                hp,
+                tok_embd: get("token_embd.weight"),
+                output_norm: get("output_norm.weight"),
+                hc_head_read: get("hc_head_read.weight"),
+                output: get("output.weight"),
+                layers,
+                _arenas: arenas,
+                total_bytes: total_aligned,
+            },
+            expert_cache,
+            expert_source,
+        ))
     }
 }
 

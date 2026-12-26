@@ -1014,7 +1014,9 @@ pub struct NemochonkEngine {
     // Per-session persistent states
     sessions: Vec<SessionState>,
     pub kv_ledger: KvPoolLedger,
-    pub expert_cache: Option<talus_mem::SparseVmmExpertCache>,
+    pub expert_cache: std::sync::Mutex<Option<talus_mem::SparseVmmExpertCache>>,
+    pub expert_source: std::sync::Mutex<Option<talus_mem::ShardedExpertSource>>,
+    moe_sparse_pair: Vec<Option<usize>>,
     pub expert_cache_cfg: talus_mem::ExpertCacheConfig,
     active_session: usize,
     /// Sessions that must not be released by shared-pool pressure eviction.  The serve loop
@@ -1471,13 +1473,26 @@ impl NemochonkEngine {
         )?;
 
         let want_dflash = opt.drafter_mode.uses_dflash() && opt.dflash_path.is_some();
-        let weights = NemochonkWeights::load_with_runtime_estimate(
+        let expert_cache_cfg = opt
+            .expert_cache_config
+            .clone()
+            .unwrap_or_else(talus_mem::ExpertCacheConfig::from_env);
+        let (weights, expert_cache, expert_source) = NemochonkWeights::load_with_expert_cache(
             model_path,
             runtime_est,
             opt.trunk_quant,
             want_dflash,
             Some((&tkn, stream)),
+            &expert_cache_cfg,
         )?;
+        let mut moe_sparse_pair = vec![None; weights.hp.n_layer];
+        let mut next_moe_pair = 0usize;
+        for (li, fk) in weights.hp.ffns.iter().enumerate() {
+            if matches!(fk, FfnKind::Moe { .. }) {
+                moe_sparse_pair[li] = Some(next_moe_pair);
+                next_moe_pair += 1;
+            }
+        }
         unsafe {
             (tkn.set_prefill_i8)(i32::from(opt.prefill_i8));
             // Per-call tkn_linear_q8_i4 controls selective W4A4 routing; keep global toggle off.
@@ -1988,8 +2003,10 @@ impl NemochonkEngine {
             mem_dirty: true,
             sessions,
             kv_ledger,
-            expert_cache: None,
-            expert_cache_cfg: opt.expert_cache_config.clone().unwrap_or_default(),
+            expert_cache: std::sync::Mutex::new(expert_cache),
+            expert_source: std::sync::Mutex::new(expert_source),
+            moe_sparse_pair,
+            expert_cache_cfg,
             active_session: 0,
             pressure_protected: Vec::new(),
             pressure_eviction_enabled: false,
@@ -2674,14 +2691,18 @@ impl NemochonkEngine {
     /// Live MoE expert-cache statistics (honest `reclaimable_bytes = 0` when eager/non-VMM).
     pub fn expert_cache_stats(&self) -> talus_mem::ExpertCacheStats {
         self.expert_cache
-            .as_ref()
-            .map(talus_mem::SparseVmmExpertCache::stats)
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(talus_mem::SparseVmmExpertCache::stats))
             .unwrap_or_default()
     }
 
     /// Reclaims up to `target_bytes` of cold unpinned VMM expert chunks (`ShedClass::ExpertCache`).
     pub fn shrink_expert_cache(&mut self, target_bytes: u64) -> u64 {
-        let Some(ref mut ec) = self.expert_cache else {
+        let Ok(mut guard) = self.expert_cache.lock() else {
+            return 0;
+        };
+        let Some(ref mut ec) = *guard else {
             return 0;
         };
         let rep = ec.evict_coldest(target_bytes);
@@ -4430,6 +4451,7 @@ impl NemochonkEngine {
         out_ptr: *mut f32,
         t: usize,
         npu_layer_idx: Option<usize>,
+        sparse_pair_idx: Option<usize>,
     ) -> Result<()> {
         let hp = &self.weights.hp;
         let s = self.stream as *mut c_void;
@@ -4651,6 +4673,43 @@ impl NemochonkEngine {
         } else {
             1
         };
+        let mut sparse_pinned_pair: Option<usize> = None;
+        if let Some(pair_idx) = sparse_pair_idx {
+            let mut ec_g = self.expert_cache.lock().unwrap();
+            let mut es_g = self.expert_source.lock().unwrap();
+            if let (Some(ec), Some(es)) = (ec_g.as_mut(), es_g.as_mut()) {
+                let n_ids = t * k;
+                let mut h_ids = vec![0i32; n_ids];
+                ckh(
+                    unsafe {
+                        hip_sys::hipMemcpyAsync(
+                            h_ids.as_mut_ptr() as *mut c_void,
+                            self.router_ids.as_ptr(),
+                            n_ids * 4,
+                            hip_sys::hipMemcpyDeviceToHost,
+                            self.stream,
+                        )
+                    },
+                    "nemochonk sparse router_ids D2H",
+                )?;
+                ckh(
+                    unsafe { hip_sys::hipStreamSynchronize(self.stream) },
+                    "nemochonk sparse router_ids sync",
+                )?;
+                h_ids.sort_unstable();
+                h_ids.dedup();
+                ec.pin_layer(2 * pair_idx);
+                ec.pin_layer(2 * pair_idx + 1);
+                sparse_pinned_pair = Some(pair_idx);
+                let r_up = ec.ensure_experts(2 * pair_idx, &h_ids, es);
+                let r_dn = r_up.and_then(|_| ec.ensure_experts(2 * pair_idx + 1, &h_ids, es));
+                if let Err(err) = r_dn {
+                    ec.unpin_layer(2 * pair_idx);
+                    ec.unpin_layer(2 * pair_idx + 1);
+                    return Err(CoreError::InvalidArgument { reason: err });
+                }
+            }
+        }
         ck(
             unsafe {
                 (self.tkn.mxfp4_up_relu2_q8)(
@@ -4730,6 +4789,15 @@ impl NemochonkEngine {
             },
             "tkn_mxfp4_ids_matvec_q8 down",
         )?;
+        if let Some(pair_idx) = sparse_pinned_pair {
+            let _ = unsafe { hip_sys::hipStreamSynchronize(self.stream) };
+            if let Ok(mut ec_g) = self.expert_cache.lock() {
+                if let Some(ec) = ec_g.as_mut() {
+                    ec.unpin_layer(2 * pair_idx);
+                    ec.unpin_layer(2 * pair_idx + 1);
+                }
+            }
+        }
         self.prof_mark(PF_B_MOE_MX_DN);
         // For T > 2048 hybrid split: run shared expert tail [t0_n..t] on GPU while NPU finishes [0..t0_n]!
         if npu_shexp_active {
@@ -5168,6 +5236,7 @@ impl NemochonkEngine {
                     self.upd.as_mut_f32(),
                     t,
                     if want_shexp_f32 { Some(il) } else { None },
+                    self.moe_sparse_pair.get(il).copied().flatten(),
                 )?;
                 self.hc_commit_and_read_layer(Some((moe.hc_ffn_mix, moe.hc_ffn_write)), next_il, t)
             }
@@ -5885,6 +5954,7 @@ impl NemochonkEngine {
             routed_q8,
             self.upd.as_mut_f32(),
             t,
+            None,
             None,
         )?;
 
