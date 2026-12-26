@@ -93,6 +93,12 @@ impl Inkling2Drafter {
         }
     }
 
+    pub fn reset_slot(&self, slot: usize) {
+        if let Self::Feag3(fe) = self {
+            fe.reset_slot(slot);
+        }
+    }
+
     pub fn ingest_taps(
         &self,
         slot: usize,
@@ -989,6 +995,9 @@ impl Inkling2Engine {
             return Err(invalid(format!("slot {slot} out of range")));
         }
         self.sessions[slot].reset_state(self.stream)?;
+        if let Some(ref dr) = self.dspark {
+            dr.reset_slot(slot);
+        }
         Ok(())
     }
 

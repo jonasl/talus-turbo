@@ -606,6 +606,15 @@ impl Feag3Runtime {
         self.draft_k + 1
     }
 
+    /// Reset per-slot EMA acceptance rate to its optimistic default on a fresh request.
+    pub fn reset_slot(&self, slot: usize) {
+        if let Ok(mut ema) = self.ema_acc.lock() {
+            if let Some(v) = ema.get_mut(slot) {
+                *v = 0.85;
+            }
+        }
+    }
+
     /// Update per-slot EMA acceptance rate to adaptively select draft depth K in `{2, 4, 7}`.
     pub fn record_outcome(&self, slot: usize, accepted: usize, offered: usize) {
         if offered == 0 {
@@ -1399,22 +1408,7 @@ impl Feag3Runtime {
         backend: &FfiKernelBackend,
         stream: hipStream_t,
     ) -> Result<SampledDraftBatch> {
-        let base_k = if self.fixed_k.is_none() {
-            let ema = self
-                .ema_acc
-                .lock()
-                .ok()
-                .and_then(|v| v.get(slot).copied())
-                .unwrap_or(0.85);
-            if ema >= 0.45 {
-                FEAG3_MAX_DRAFT_K
-            } else {
-                4
-            }
-        } else {
-            self.choose_k(slot)
-        };
-        let k_steps = base_k.min(max_k).min(FEAG3_MAX_DRAFT_K);
+        let k_steps = self.choose_k(slot).min(max_k).min(FEAG3_MAX_DRAFT_K);
         if k_steps == 0 {
             return Ok(SampledDraftBatch {
                 ids: Vec::new(),

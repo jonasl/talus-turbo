@@ -1288,34 +1288,35 @@ __global__ void __launch_bounds__(32) k_attn_prefill_wmma_128(
 
         // 1. Stream K[n_k, 16] one db block at a time directly into v_wmma (saves 56 VGPRs vs k_frag[8]!),
         //    and load V[n_k, 128] transposed into s_mem.vt[128][24]!
+        //    Clamp kp_safe to kp0 for !k_valid so ALL 16 lanes stay EXEC-active during
+        //    lm4_dequant_shfl (ds_bpermute_b32 zeroes masked-off source lanes on RDNA3!).
         const bool k_valid = (l16 < n_k);
-        size_t row = 0;
-        size_t base = 0;
+        const int kp_safe = kp0 + (k_valid ? l16 : 0);
+        const size_t row = phys_row_of(kp_safe, kv_cap, is_swa, page_table, chunk_shift);
+        const size_t base = (row * static_cast<size_t>(n_kv) + static_cast<size_t>(kvh)) * 128u;
         float ksc0 = 1.0f, ksc1 = 1.0f;
-        if (k_valid) {
-            row = phys_row_of(kp0 + l16, kv_cap, is_swa, page_table, chunk_shift);
-            base = (row * static_cast<size_t>(n_kv) + static_cast<size_t>(kvh)) * 128u;
-            if constexpr (kHasScales) {
-                const size_t sbase = (row * static_cast<size_t>(n_kv) + static_cast<size_t>(kvh)) * 2u;
-                ksc0 = __half2float(static_cast<const __half*>(k_scale)[sbase + 0]);
-                ksc1 = __half2float(static_cast<const __half*>(k_scale)[sbase + 1]);
-            }
-            if (hi == 0) {
-                talus::kv::load_row128_wmma_v_t<FMT>(v_buf, v_scale, row, kvh, n_kv, l16, lm4_lut, s_mem.vt);
-            }
-        } else if (hi == 0) {
+        if constexpr (kHasScales) {
+            const size_t sbase = (row * static_cast<size_t>(n_kv) + static_cast<size_t>(kvh)) * 2u;
+            ksc0 = __half2float(static_cast<const __half*>(k_scale)[sbase + 0]);
+            ksc1 = __half2float(static_cast<const __half*>(k_scale)[sbase + 1]);
+        }
+        if (hi == 0) {
+            talus::kv::load_row128_wmma_v_t<FMT>(v_buf, v_scale, row, kvh, n_kv, l16, lm4_lut, s_mem.vt);
+            if (!k_valid) {
 #pragma unroll
-            for (int db = 0; db < 8; ++db) {
+                for (int db = 0; db < 8; ++db) {
 #pragma unroll
-                for (int j = 0; j < 16; ++j) s_mem.vt[db * 16 + j][l16] = static_cast<_Float16>(0.0f);
+                    for (int j = 0; j < 16; ++j) s_mem.vt[db * 16 + j][l16] = static_cast<_Float16>(0.0f);
+                }
             }
         }
         tki_fa_f32x8 s_acc = {0, 0, 0, 0, 0, 0, 0, 0};
 #pragma unroll
         for (int db = 0; db < 8; ++db) {
             tki_fa_f16x16 kf = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
-            if (k_valid) {
-                talus::kv::load_block16_wmma_k<FMT>(k_buf, ksc0, ksc1, base, db, lm4_lut, kf);
+            talus::kv::load_block16_wmma_k<FMT>(k_buf, ksc0, ksc1, base, db, lm4_lut, kf);
+            if (!k_valid) {
+                kf = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
             }
             s_acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(q_frag[db], kf, s_acc);
         }

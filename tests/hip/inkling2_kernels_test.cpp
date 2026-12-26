@@ -327,7 +327,7 @@ static void test_shortconv_and_attn() {
     //   3. GQA-3 Split-KV verify (tki_attn_prefill_seq_dev_split, T=8 <= 16)
     //   4. GQA-3 Split-KV decode (tki_attn_decode_slots_split, last token)
     {
-        const int Tr = 32;
+        const int Tr = 23; // non-multiple of 16 to exercise partial-tile n_k < 16 EXEC masks!
         auto qr = make_vec(Tr * q_dim, 60);
         auto rr = make_vec(Tr * n_head * d_rel, 61);
         auto kr = make_vec(Tr * kv_dim, 62);
