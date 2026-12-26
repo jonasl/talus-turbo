@@ -21,7 +21,6 @@ use crate::nemochonk::{
     IMG_TOK, MAX_BATCH_SLOTS, MAX_VERIFY_ROWS,
 };
 use crate::qwen4exp::spec::parse_logit_bias;
-use talus_mem::kv_pool::SessionPoolController;
 use talus_mem::probe::probe_mem_figures;
 use talus_sched::{
     apply_yield_decode_events, drain_layer_yield_decode, parse_slot_request, write_done_line,
@@ -1693,7 +1692,6 @@ impl VisionWorker {
 fn run_nemochonk_decode_round(
     eng: &mut NemochonkEngine,
     slots: &mut [Option<DriverSlot<NemoSlotState>>],
-    pool_ctl: &mut SessionPoolController,
     eos_ids: &[i32],
     mtp_depth: usize,
     batch_mtp: bool,
@@ -2036,7 +2034,7 @@ fn run_nemochonk_decode_round(
 
         let round_ms = t_round.elapsed().as_secs_f64() * 1000.0;
         for (bi, &s) in actives.iter().enumerate() {
-            pool_ctl.touch(s);
+            eng.kv_ledger.touch(s);
             let mut finished: Option<FinishReason> = None;
             let mut out_toks: Vec<i32> = Vec::new();
             let mut acc_delta = 0usize;
@@ -2185,7 +2183,7 @@ fn run_nemochonk_decode_round(
     };
 
     for (bi, &s) in actives.iter().enumerate() {
-        pool_ctl.touch(s);
+        eng.kv_ledger.touch(s);
         let mut finished: Option<FinishReason> = None;
         let mut out_toks = Vec::new();
         let save_snap;
@@ -2265,7 +2263,6 @@ struct NemochonkCore<'a> {
     scratch: Vec<f32>,
     vision_worker: Option<VisionWorker>,
     vision_meta: Vec<Option<PendingVisionMeta>>,
-    pool_ctl: SessionPoolController,
     input: Arc<InputQueue>,
 }
 
@@ -2356,7 +2353,8 @@ impl EngineCore for NemochonkCore<'_> {
     }
 
     fn touch_slot(&mut self, id: SlotId) {
-        self.pool_ctl
+        self.eng
+            .kv_ledger
             .touch(id.batch_index().unwrap_or(self.solo_session));
     }
 
@@ -2415,7 +2413,7 @@ impl EngineCore for NemochonkCore<'_> {
                 } else {
                     None
                 };
-                self.pool_ctl.touch(self.solo_session);
+                self.eng.kv_ledger.touch(self.solo_session);
                 self.eng
                     .set_pressure_eviction_protected(&[self.solo_session]);
                 let _ = run_solo_gen(
@@ -2433,7 +2431,7 @@ impl EngineCore for NemochonkCore<'_> {
                     out,
                 );
                 self.eng.clear_vision_rows();
-                self.pool_ctl.touch(self.solo_session);
+                self.eng.kv_ledger.touch(self.solo_session);
                 Ok(Some(true))
             }
             _ => Ok(None),
@@ -2576,7 +2574,7 @@ impl EngineCore for NemochonkCore<'_> {
                     error: format!("vision: {e}"),
                 }),
                 Ok((rows, prep, tower, vrow_line)) => {
-                    self.pool_ctl.touch(done.slot);
+                    self.eng.kv_ledger.touch(done.slot);
                     let reuse = match self.eng.prepare_prefix_with_imgs(
                         done.slot,
                         &pv.prompt_ids,
@@ -2630,7 +2628,6 @@ impl EngineCore for NemochonkCore<'_> {
     fn drain_pressure_evictions(&mut self) -> Vec<usize> {
         let mut evicted = Vec::new();
         for s in self.eng.take_pressure_evictions() {
-            self.pool_ctl.mark_freed(s);
             evicted.push(s);
         }
         evicted
@@ -2759,7 +2756,6 @@ impl EngineCore for NemochonkCore<'_> {
             let batch_mtp = self.batch_mtp;
             let batch_mtp_max_b = self.batch_mtp_max_b;
             let scratch = &mut self.scratch;
-            let pool_ctl = &mut self.pool_ctl;
             let r = self.eng.prefill_one_chunk_ex_yield(
                 pick_s,
                 chunk_toks,
@@ -2772,7 +2768,6 @@ impl EngineCore for NemochonkCore<'_> {
                     let ev0 = run_nemochonk_decode_round(
                         eng,
                         siblings,
-                        pool_ctl,
                         eos_ids,
                         mtp_depth,
                         batch_mtp,
@@ -2806,7 +2801,6 @@ impl EngineCore for NemochonkCore<'_> {
                             let ev = run_nemochonk_decode_round(
                                 eng,
                                 siblings,
-                                pool_ctl,
                                 eos_ids,
                                 mtp_depth,
                                 batch_mtp,
@@ -2983,7 +2977,6 @@ impl EngineCore for NemochonkCore<'_> {
         let events = run_nemochonk_decode_round(
             self.eng,
             batch_slots,
-            &mut self.pool_ctl,
             self.eos_ids,
             self.mtp_depth,
             self.batch_mtp,
@@ -2994,32 +2987,30 @@ impl EngineCore for NemochonkCore<'_> {
     }
 
     fn evict_idle(&mut self, now: Instant, busy: &[bool]) -> Vec<usize> {
-        let mut evicted = Vec::new();
+        let mut mask = vec![false; self.eng.n_sessions()];
         for s in 0..self.n_slots {
-            if !busy.get(s).copied().unwrap_or(false)
-                && self.vision_meta[s].is_none()
-                && self.pool_ctl.is_due_for_evict(s, now)
-                && self.eng.free_session(s)
-            {
-                self.pool_ctl.mark_freed(s);
-                evicted.push(s);
+            if busy.get(s).copied().unwrap_or(false) || self.vision_meta[s].is_some() {
+                mask[s] = true;
             }
         }
-        if self.pool_ctl.is_due_for_evict(self.solo_session, now)
-            && self.eng.free_session(self.solo_session)
-        {
-            self.pool_ctl.mark_freed(self.solo_session);
-        }
-        evicted
+        let evicted = self.eng.evict_expired_idle(now, &mask);
+        evicted.into_iter().filter(|&s| s < self.n_slots).collect()
     }
 
     fn evict_now(&mut self, busy: &[bool]) -> (bool, Vec<usize>, Option<String>) {
-        let is_busy = busy.iter().any(|&b| b) || self.vision_meta.iter().any(Option::is_some);
-        let protected = pressure_protected_from_mask(busy, &[]);
-        let freed = self.eng.evict_idle_caches(&protected);
-        for &s in &freed {
-            self.pool_ctl.mark_freed(s);
+        let mut mask = vec![false; self.eng.n_sessions()];
+        let mut has_vis = false;
+        for s in 0..self.n_slots {
+            if self.vision_meta[s].is_some() {
+                has_vis = true;
+                mask[s] = true;
+            }
+            if busy.get(s).copied().unwrap_or(false) {
+                mask[s] = true;
+            }
         }
+        let (any_busy, freed) = self.eng.evict_now_idle(&mask);
+        let is_busy = any_busy || has_vis;
         let vrow = if !is_busy {
             self.eng.evict_vision_rows();
             self.vision_worker.as_ref().map(VisionWorker::clear_sync)
@@ -3071,10 +3062,7 @@ impl EngineCore for NemochonkCore<'_> {
                     let protected = pressure_protected_from_mask(busy, &[]);
                     let (ev, kv_freed) = self.eng.shrink_idle_caches_lru(&protected, rem);
                     freed = freed.saturating_add(kv_freed);
-                    for s in ev {
-                        self.pool_ctl.mark_freed(s);
-                        evicted.push(s);
-                    }
+                    evicted.extend(ev);
                 }
                 ShedClass::DecodeGraphs | ShedClass::ExpertCache | ShedClass::PromptSnapshots => {}
             }
@@ -3223,11 +3211,6 @@ fn serve_batched(
     let input = Arc::new(InputQueue::new());
     input.attach_stdin();
 
-    let pool_cap_limits = (0..eng.n_sessions())
-        .map(|s| eng.session_cap_limit(s))
-        .collect::<Vec<_>>();
-    let pool_ctl = SessionPoolController::new(eng.opts().kv_pool_tokens, evict_s, &pool_cap_limits);
-
     let mut driver = BatchedEngineDriver::new(
         NemochonkCore {
             eng,
@@ -3244,7 +3227,6 @@ fn serve_batched(
             scratch: Vec::new(),
             vision_worker,
             vision_meta: (0..n_slots).map(|_| None).collect(),
-            pool_ctl,
             input: Arc::clone(&input),
         },
         Arc::clone(&input),

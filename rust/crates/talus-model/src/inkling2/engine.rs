@@ -1,7 +1,7 @@
 //! Pure-Rust Inkling-2-Mini GPU executor (`talus-hip` + `talus-kernels-sys` + `libtalus_kernels_inkling2.so`).
 //!
 //! Executes the exact 24-physical -> 48-virtual looped MoE forward pass with:
-//! - Multi-slot sessions (`solo` + `--batch 1..=8`) backed by `talus_mem::kv_pool::SessionPoolController`
+//! - Multi-slot sessions (`solo` + `--batch 1..=8`) backed by `talus_mem::kv::KvPoolLedger`
 //! - 40 fixed SWA-1024 FP16 rings + 8 lazy-growing global KV caches (`F16` or `Int8`)
 //! - Per-slot 4-tap causal ShortConv-4 histories & exact prefix continuation
 //! - Real physical `shrink_cache` reclamation (`ShedClass::KvPoolIdle`) for same-box co-residency

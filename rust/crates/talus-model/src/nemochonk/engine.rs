@@ -666,11 +666,12 @@ impl SessionState {
     }
 }
 
+use talus_mem::kv::{KvConfig, KvPoolLedger, KvStorageBackend};
+#[cfg(test)]
+use talus_mem::kv_pool::check_shared_kv_pool_fit;
 /// Computes each session's KV row ceiling from `max_ctx`, `kv_pool_tokens`, and `n_sessions`.
 pub use talus_mem::kv_pool::per_session_kv_cap;
-use talus_mem::kv_pool::{
-    check_shared_kv_pool_fit, kv_pool_pressure_victims, shared_session_kv_caps,
-};
+use talus_mem::kv_pool::shared_session_kv_caps;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct GraphKey {
@@ -779,6 +780,154 @@ pub fn estimate_runtime_bytes(
     sessions_bytes + blas_scratch + act_scratch + mtp_weight_bytes + mtp_verify_scratch
 }
 
+/// [`KvStorageBackend`] adapter over `NemochonkEngine`'s `SessionState` slice.
+struct NemochonkKvBackend<'a> {
+    sessions: &'a mut [SessionState],
+    n_gdp: usize,
+    n_mqa: usize,
+    conv_c: usize,
+    ssm_n_group: usize,
+    ssm_d_v: usize,
+    ssm_d_state: usize,
+    head_dim: usize,
+    idx_dim: usize,
+    n_embd: usize,
+    kv_format: u32,
+    has_mtp: bool,
+    stream: hipStream_t,
+}
+
+impl NemochonkKvBackend<'_> {
+    fn session_bytes(s: &SessionState) -> u64 {
+        let mut b = 0u64;
+        for g in &s.gdp {
+            b += (g.conv_state.bytes() + g.ssm_state.bytes()) as u64;
+        }
+        for m in &s.mqa {
+            b += (m.k_cache.bytes() + m.v_cache.bytes() + m.k_idx_cache.bytes()) as u64;
+        }
+        if let Some(ref mtp) = s.mtp_kv {
+            b += (mtp.k_cache.bytes() + mtp.v_cache.bytes() + mtp.k_idx_cache.bytes()) as u64;
+        }
+        b += s.mtp_pending_h.bytes() as u64;
+        b
+    }
+}
+
+impl KvStorageBackend for NemochonkKvBackend<'_> {
+    fn align_rows(&self) -> usize {
+        256
+    }
+
+    fn slot_count(&self) -> usize {
+        self.sessions.len()
+    }
+
+    fn slot_cap_rows(&self, slot: usize) -> usize {
+        let s = &self.sessions[slot];
+        if s.lazy {
+            0
+        } else {
+            s.cap_rows
+        }
+    }
+
+    fn resize_slot(&mut self, slot: usize, new_cap: usize, copy_rows: usize) -> Result<()> {
+        let sess = &mut self.sessions[slot];
+        if sess.lazy {
+            let (gdp, mqa, mtp_kv, mtp_pending_h) = NemochonkEngine::alloc_session_buffers(
+                self.n_gdp,
+                self.n_mqa,
+                self.conv_c,
+                self.ssm_n_group,
+                self.ssm_d_v,
+                self.ssm_d_state,
+                new_cap,
+                self.head_dim,
+                self.kv_format,
+                self.idx_dim,
+                self.n_embd,
+                self.has_mtp,
+            )?;
+            sess.gdp = gdp;
+            sess.mqa = mqa;
+            sess.mtp_kv = mtp_kv;
+            sess.mtp_pending_h = mtp_pending_h;
+            sess.cap_rows = new_cap;
+            sess.pos = 0;
+            sess.mtp_kv_start = 0;
+            sess.lazy = false;
+            sess.live_tokens.clear();
+            sess.live_img_keys.clear();
+            sess.snapshots.clear();
+            return Ok(());
+        }
+        if new_cap <= sess.cap_rows {
+            return Ok(());
+        }
+        let k_rb = kv_row_bytes(self.kv_format, false, self.head_dim);
+        let v_rb = kv_row_bytes(self.kv_format, true, self.head_dim);
+        let copy_n = copy_rows.min(sess.pos).min(sess.cap_rows);
+        let mut new_mqa = Vec::with_capacity(self.n_mqa);
+        for old in &sess.mqa {
+            new_mqa.push(NemochonkEngine::grow_mqa_layer(
+                old,
+                copy_n,
+                new_cap,
+                k_rb,
+                v_rb,
+                self.idx_dim,
+                self.stream,
+            )?);
+        }
+        let new_mtp_kv = if let Some(ref old_mtp) = sess.mtp_kv {
+            Some(NemochonkEngine::grow_mqa_layer(
+                old_mtp,
+                copy_n,
+                new_cap,
+                k_rb,
+                v_rb,
+                self.idx_dim,
+                self.stream,
+            )?)
+        } else {
+            None
+        };
+        ckh(
+            unsafe { hip_sys::hipStreamSynchronize(self.stream) },
+            "kv grow sync",
+        )?;
+        sess.mqa = new_mqa;
+        sess.mtp_kv = new_mtp_kv;
+        sess.cap_rows = new_cap;
+        Ok(())
+    }
+
+    fn shrink_slot(&mut self, slot: usize, keep_rows: usize) -> Result<u64> {
+        let sess = &mut self.sessions[slot];
+        if sess.lazy || sess.pinned || keep_rows > 0 {
+            return Ok(0);
+        }
+        let freed = Self::session_bytes(sess);
+        sess.gdp.clear();
+        sess.mqa.clear();
+        sess.mtp_kv = None;
+        sess.mtp_pending_h = DevBuf::empty();
+        sess.cap_rows = 0;
+        sess.pos = 0;
+        sess.mtp_kv_start = 0;
+        sess.lazy = true;
+        sess.live_tokens.clear();
+        sess.live_img_keys.clear();
+        sess.snapshots.clear();
+        Ok(freed)
+    }
+
+    fn resident_bytes(&self) -> u64 {
+        self.sessions.iter().map(Self::session_bytes).sum()
+    }
+}
+
 pub struct NemochonkEngine {
     tkn: Tkn,
     weights: NemochonkWeights,
@@ -797,6 +946,7 @@ pub struct NemochonkEngine {
 
     // Per-session persistent states
     sessions: Vec<SessionState>,
+    pub kv_ledger: KvPoolLedger,
     active_session: usize,
     /// Sessions that must not be released by shared-pool pressure eviction.  The serve loop
     /// refreshes this set from its active decode/prefill/vision state before every quantum.
@@ -1202,6 +1352,7 @@ impl Drop for NemochonkEngine {
 
 /// Applies a sequence of replacement allocations to a simulated shared pool total.
 /// Each tuple is `(session, current_rows, new_rows)`; no engine buffers are touched here.
+#[cfg(test)]
 fn check_shared_kv_capacity_plan(
     allocated_rows: usize,
     replacements: &[(usize, usize, usize)],
@@ -1723,6 +1874,34 @@ impl NemochonkEngine {
             );
         }
 
+        let kv_cfg = opt.kv_config.clone().unwrap_or_else(|| KvConfig {
+            format: Some(talus_core_api::KvFormat::from_tkn_abi(opt.kv_format)),
+            format_explicit: true,
+            pool_tokens: opt.kv_pool_tokens,
+            grow: Some(opt.kv_grow),
+            idle_evict_s: opt.kv_idle_evict_s,
+            ..KvConfig::default()
+        });
+        let mut kv_ledger = KvPoolLedger::new(kv_cfg, max_ctx, n_sessions);
+        {
+            let backend = NemochonkKvBackend {
+                sessions: &mut sessions,
+                n_gdp,
+                n_mqa,
+                conv_c,
+                ssm_n_group: h,
+                ssm_d_v: d_v,
+                ssm_d_state: d_k,
+                head_dim: hp.head_dim,
+                idx_dim: hp.idx_dim,
+                n_embd: hp.n_embd,
+                kv_format: opt.kv_format,
+                has_mtp,
+                stream,
+            };
+            kv_ledger.sync_from_backend(&backend);
+        }
+
         Ok(Self {
             tkn,
             weights,
@@ -1739,6 +1918,7 @@ impl NemochonkEngine {
             scratch_bytes,
             mem_dirty: true,
             sessions,
+            kv_ledger,
             active_session: 0,
             pressure_protected: Vec::new(),
             pressure_eviction_enabled: false,
@@ -2539,12 +2719,6 @@ impl NemochonkEngine {
         prev
     }
 
-    fn allocated_kv_rows(&self) -> usize {
-        self.sessions.iter().fold(0usize, |sum, s| {
-            sum.saturating_add(if s.lazy { 0 } else { s.cap_rows })
-        })
-    }
-
     /// Enables shared-pool pressure eviction and sets the sessions that are currently in use.
     /// The serve loop calls this before each quantum and before admitting a new slot.  It is
     /// opt-in so embedders that do not track slot activity retain the old fail-fast behavior.
@@ -2560,123 +2734,154 @@ impl NemochonkEngine {
         std::mem::take(&mut self.pressure_evictions)
     }
 
+    /// Constructs the [`NemochonkKvBackend`] view and builds a busy mask combining
+    /// `self.pressure_protected` with any `extra_busy` indices.
+    fn kv_busy_mask(&self, extra_busy: &[bool], extra_protected: &[usize]) -> Vec<bool> {
+        let mut mask = vec![false; self.sessions.len()];
+        for (i, &b) in extra_busy.iter().enumerate() {
+            if b && i < mask.len() {
+                mask[i] = true;
+            }
+        }
+        if self.pressure_eviction_enabled {
+            for &s in &self.pressure_protected {
+                if s < mask.len() {
+                    mask[s] = true;
+                }
+            }
+        } else {
+            // When caller has not opted into pressure eviction, protect all sibling slots
+            // during ensure_kv_capacity so legacy callers never see surprise evictions.
+            mask.fill(true);
+        }
+        for &s in extra_protected {
+            if s < mask.len() {
+                mask[s] = true;
+            }
+        }
+        mask
+    }
+
+    fn make_kv_backend(&mut self) -> (&mut KvPoolLedger, NemochonkKvBackend<'_>) {
+        let hp = &self.weights.hp;
+        let h = hp.ssm_n_group;
+        let d_k = hp.ssm_d_state;
+        let d_v = hp.ssm_d_inner / h;
+        let backend = NemochonkKvBackend {
+            sessions: &mut self.sessions,
+            n_gdp: self.n_gdp,
+            n_mqa: self.n_mqa,
+            conv_c: self.conv_c,
+            ssm_n_group: h,
+            ssm_d_v: d_v,
+            ssm_d_state: d_k,
+            head_dim: hp.head_dim,
+            idx_dim: hp.idx_dim,
+            n_embd: hp.n_embd,
+            kv_format: self.opts.kv_format,
+            has_mtp: self.mtp.is_some(),
+            stream: self.stream,
+        };
+        (&mut self.kv_ledger, backend)
+    }
+
+    /// Unified TTL idle eviction sweep (`--kv-idle-evict`) driven by [`KvPoolLedger`].
+    pub fn evict_expired_idle(&mut self, now: std::time::Instant, busy: &[bool]) -> Vec<usize> {
+        let (ledger, mut backend) = self.make_kv_backend();
+        let evicted = ledger.evict_idle(&mut backend, now, busy, |_, _| {});
+        if !evicted.is_empty() {
+            self.mem_dirty = true;
+        }
+        evicted
+    }
+
+    /// Explicit `EVICT`/`BEVICT` driven by [`KvPoolLedger`].
+    pub fn evict_now_idle(&mut self, busy: &[bool]) -> (bool, Vec<usize>) {
+        let (any_busy, evicted) = {
+            let (ledger, mut backend) = self.make_kv_backend();
+            ledger.evict_now(&mut backend, busy, |_, _| {})
+        };
+        // Remove all unpinned parked entries while keeping pinned ones untouched.
+        let unpinned: Vec<usize> = self
+            .conv_cache
+            .entries()
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| !e.pinned)
+            .map(|(i, _)| i)
+            .collect();
+        if !unpinned.is_empty() {
+            for idx in unpinned.into_iter().rev() {
+                let _ = self.conv_cache.take(idx);
+            }
+            self.mem_dirty = true;
+        }
+        if !evicted.is_empty() {
+            self.mem_dirty = true;
+        }
+        (any_busy, evicted)
+    }
+
     /// Releases idle, unpinned, non-protected sessions in **LRU (`last_active`) order** until
-    /// `freed >= target_bytes` (or all idle sessions if `target_bytes == 0`).
-    /// Returns `(evicted_sessions, exact_freed_bytes)`.
+    /// `freed >= target_bytes` via [`KvPoolLedger::shrink`].
     pub fn shrink_idle_caches_lru(
         &mut self,
         protected: &[usize],
         target_bytes: u64,
     ) -> (Vec<usize>, u64) {
-        let mut cands: Vec<(std::time::Instant, usize)> = self
-            .sessions
-            .iter()
-            .enumerate()
-            .filter(|(idx, sess)| !sess.lazy && !sess.pinned && !protected.contains(idx))
-            .map(|(idx, sess)| (sess.last_active, idx))
-            .collect();
-        cands.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        let mut evicted = Vec::new();
-        let mut freed = 0u64;
-        for (_, session) in cands {
-            if target_bytes > 0 && freed >= target_bytes {
-                break;
+        let mut busy = vec![false; self.sessions.len()];
+        for &p in protected {
+            if p < busy.len() {
+                busy[p] = true;
             }
-            let before = self.kv_bytes() as u64;
-            if self.free_session(session) {
-                let delta = before.saturating_sub(self.kv_bytes() as u64);
-                freed = freed.saturating_add(delta);
-                evicted.push(session);
-            }
+        }
+        let (evicted, freed) = {
+            let (ledger, mut backend) = self.make_kv_backend();
+            ledger.shrink(&mut backend, target_bytes, &busy, |_, _| {})
+        };
+        if !evicted.is_empty() {
+            self.mem_dirty = true;
         }
         (evicted, freed)
     }
 
-    /// Releases the least-recently-used idle sessions needed for `projected_rows`, never releasing
-    /// a protected or pinned session (matches `talus_mem::kv::KvPoolLedger`).
-    fn evict_idle_for_pressure(&mut self, extra_protected: &[usize], projected_rows: usize) {
-        if !self.pressure_eviction_enabled || self.opts.kv_pool_tokens == 0 {
-            return;
-        }
-        let mut protected = self.pressure_protected.clone();
-        protected.extend_from_slice(extra_protected);
-        protected.sort_unstable();
-        protected.dedup();
-        let mut candidates: Vec<(usize, usize)> = self
-            .sessions
-            .iter()
-            .enumerate()
-            .filter(|(idx, sess)| !sess.lazy && !sess.pinned && !protected.contains(idx))
-            .map(|(idx, sess)| (idx, sess.cap_rows))
-            .collect();
-        candidates.sort_by(|a, b| {
-            self.sessions[a.0]
-                .last_active
-                .cmp(&self.sessions[b.0].last_active)
-                .then_with(|| a.0.cmp(&b.0))
-        });
-        let victims = kv_pool_pressure_victims(
-            projected_rows,
-            self.opts.kv_pool_tokens,
-            &candidates,
-            &protected,
-        );
-        for victim in victims {
-            let freed_rows = self.sessions[victim].cap_rows;
-            if self.free_session(victim) {
-                self.pressure_evictions.push(victim);
-                eprintln!(
-                    "talus-nemochonk: KV pressure eviction session {victim} ({freed_rows} rows)"
-                );
-                if self.active_session == victim {
-                    self.active_session = protected.first().copied().unwrap_or(0);
-                }
-            }
-        }
-    }
-
-    fn check_shared_kv_capacity(&self, session: usize, new_rows: usize) -> Result<()> {
-        let current_rows = if self.sessions[session].lazy {
-            0
-        } else {
-            self.sessions[session].cap_rows
-        };
-        check_shared_kv_pool_fit(
-            session,
-            self.allocated_kv_rows(),
-            current_rows,
-            new_rows,
-            self.opts.kv_pool_tokens,
-        )
-    }
-
-    /// Checks a replacement allocation, making room from idle sessions before reporting a
-    /// pool-full refusal.  The check remains failure-atomic: no destination buffers are changed
-    /// until the post-eviction budget check succeeds.
-    fn check_shared_kv_capacity_with_eviction(
+    /// Ensures `session` is allocated and holds `needed_rows` via [`KvPoolLedger`].
+    pub fn ensure_session_kv(
         &mut self,
         session: usize,
-        new_rows: usize,
+        needed_rows: usize,
+        extra_protected: &[usize],
     ) -> Result<()> {
-        if let Err(e) = self.check_shared_kv_capacity(session, new_rows) {
-            let pool_full = matches!(
-                &e,
-                CoreError::InvalidArgument { reason } if reason.starts_with("KV pool full")
-            );
-            if !pool_full || !self.pressure_eviction_enabled {
-                return Err(e);
+        let busy = self.kv_busy_mask(&[], extra_protected);
+        let copy_rows = self.sessions[session].pos;
+        let out = {
+            let (ledger, mut backend) = self.make_kv_backend();
+            ledger.ensure_capacity(
+                &mut backend,
+                session,
+                needed_rows,
+                copy_rows,
+                &busy,
+                |_, _| {},
+            )?
+        };
+        if !out.evicted.is_empty() {
+            for &victim in &out.evicted {
+                self.pressure_evictions.push(victim);
+                eprintln!("talus-nemochonk: KV pressure eviction session {victim}");
+                if self.active_session == victim {
+                    self.active_session = session;
+                }
             }
-            let current_rows = if self.sessions[session].lazy {
-                0
-            } else {
-                self.sessions[session].cap_rows
-            };
-            let projected_rows = self
-                .allocated_kv_rows()
-                .saturating_sub(current_rows)
-                .saturating_add(new_rows);
-            self.evict_idle_for_pressure(&[session], projected_rows);
-            return self.check_shared_kv_capacity(session, new_rows);
+            self.mem_dirty = true;
+        }
+        if out.resized {
+            self.mem_dirty = true;
+            eprintln!(
+                "talus-nemochonk: session {session} KV resized to {} rows (total kv {:.1} MiB)",
+                out.new_cap,
+                self.kv_bytes() as f64 / (1024.0 * 1024.0),
+            );
         }
         Ok(())
     }
@@ -2686,37 +2891,35 @@ impl NemochonkEngine {
     /// The per-session values are capacities, not `pos`: a cached session still owns its buffers
     /// after its request finishes.  If a legacy/oversubscribed engine has more ledger rows than
     /// `cells`, `free` saturates at zero while the ledger still exposes the real overage.
+    fn kv_pool_figures_from_ledger(&self) -> talus_mem::PoolFigures {
+        let cells = self.kv_ledger.pool_tokens() as u64;
+        let slots: Vec<u64> = self
+            .sessions
+            .iter()
+            .map(|s| if s.lazy { 0 } else { s.cap_rows as u64 })
+            .collect();
+        let used: u64 = slots.iter().copied().sum();
+        talus_mem::PoolFigures {
+            cells,
+            free: cells.saturating_sub(used),
+            main: slots.first().copied().unwrap_or(0),
+            slots,
+        }
+    }
+
     pub fn kv_pool_figures(
         &self,
         n_slots: usize,
         solo_session: usize,
     ) -> (u64, u64, u64, Vec<u64>) {
-        let cells: u64 = if self.opts.kv_pool_tokens > 0 {
-            self.opts.kv_pool_tokens as u64
-        } else {
-            self.sessions.iter().map(|s| s.cap_limit as u64).sum()
-        };
-        let main = self
-            .sessions
-            .get(solo_session)
-            .filter(|s| !s.lazy)
-            .map(|s| s.cap_rows as u64)
-            .unwrap_or(0);
-        let slots: Vec<u64> = if n_slots > 1 {
-            (0..n_slots)
-                .map(|idx| {
-                    self.sessions
-                        .get(idx)
-                        .filter(|s| !s.lazy)
-                        .map(|s| s.cap_rows as u64)
-                        .unwrap_or(0)
-                })
-                .collect()
+        let pf = self.kv_pool_figures_from_ledger();
+        let main = pf.slots.get(solo_session).copied().unwrap_or(0);
+        let slots = if n_slots > 1 {
+            pf.slots.into_iter().take(n_slots).collect()
         } else {
             Vec::new()
         };
-        let allocated_total = self.allocated_kv_rows() as u64;
-        (cells, cells.saturating_sub(allocated_total), main, slots)
+        (pf.cells, pf.free, main, slots)
     }
 
     pub fn n_sessions(&self) -> usize {
@@ -2740,6 +2943,7 @@ impl NemochonkEngine {
         debug_assert!(session < self.sessions.len());
         self.active_session = session;
         self.sessions[session].last_active = std::time::Instant::now();
+        self.kv_ledger.touch(session);
     }
 
     pub fn pos(&self) -> usize {
@@ -2758,41 +2962,8 @@ impl NemochonkEngine {
         if !self.sessions[session].lazy {
             return Ok(());
         }
-        let init_rows = self.sessions[session].initial_rows;
-        // A lazy session must not allocate its initial buffers when other sessions already own
-        // the shared budget.  Check before allocating so a refusal leaves the lazy stub intact.
-        self.check_shared_kv_capacity_with_eviction(session, init_rows)?;
-        let hp = &self.weights.hp;
-        let h = hp.ssm_n_group;
-        let d_k = hp.ssm_d_state;
-        let d_v = hp.ssm_d_inner / h;
-        let (gdp, mqa, mtp_kv, mtp_pending_h) = Self::alloc_session_buffers(
-            self.n_gdp,
-            self.n_mqa,
-            self.conv_c,
-            h,
-            d_v,
-            d_k,
-            init_rows,
-            hp.head_dim,
-            self.opts.kv_format,
-            hp.idx_dim,
-            hp.n_embd,
-            self.mtp.is_some(),
-        )?;
-        let sess = &mut self.sessions[session];
-        sess.gdp = gdp;
-        sess.mqa = mqa;
-        sess.mtp_kv = mtp_kv;
-        sess.mtp_pending_h = mtp_pending_h;
-        sess.cap_rows = init_rows;
-        sess.pos = 0;
-        sess.lazy = false;
-        sess.live_tokens.clear();
-        sess.live_img_keys.clear();
-        sess.snapshots.clear();
-        self.mem_dirty = true;
-        Ok(())
+        let init_rows = self.sessions[session].initial_rows.max(1);
+        self.ensure_session_kv(session, init_rows, &[])
     }
 
     fn invalidate_session_graphs(&mut self, _session: usize) {
@@ -2805,23 +2976,20 @@ impl NemochonkEngine {
             return false;
         }
         self.invalidate_session_graphs(session);
-        let sess = &mut self.sessions[session];
-        if sess.lazy {
-            return false;
+        let freed = {
+            let (_ledger, mut backend) = self.make_kv_backend();
+            backend.shrink_slot(session, 0).unwrap_or(0)
+        };
+        if freed > 0 || !self.sessions[session].lazy {
+            let sess = &mut self.sessions[session];
+            sess.lazy = true;
+            sess.cap_rows = 0;
+            sess.pos = 0;
+            self.kv_ledger.mark_reset(session);
+            self.mem_dirty = true;
+            return true;
         }
-        sess.gdp.clear();
-        sess.mqa.clear();
-        sess.mtp_kv = None;
-        sess.mtp_pending_h = DevBuf::empty();
-        sess.cap_rows = 0;
-        sess.pos = 0;
-        sess.mtp_kv_start = 0;
-        sess.lazy = true;
-        sess.live_tokens.clear();
-        sess.live_img_keys.clear();
-        sess.snapshots.clear();
-        self.mem_dirty = true;
-        true
+        false
     }
 
     fn grow_mqa_layer(
@@ -2881,159 +3049,23 @@ impl NemochonkEngine {
         })
     }
 
-    /// Plans the complete replacement capacity for one session without allocating anything.
-    fn planned_kv_capacity(&self, session: usize, needed_rows: usize) -> Result<usize> {
-        let sess = &self.sessions[session];
-        if !sess.lazy && needed_rows <= sess.cap_rows {
-            return Ok(sess.cap_rows);
-        }
-        if needed_rows > sess.cap_limit {
-            return Err(CoreError::InvalidArgument {
-                reason: format!(
-                    "KV pool full: session {session} needs {needed_rows} rows (cap {}); increase --kv-pool-tokens / --max-context",
-                    sess.cap_limit
-                ),
-            });
-        }
-
-        let growth_policy =
-            self.opts
-                .kv_config
-                .as_ref()
-                .map(|c| c.growth)
-                .unwrap_or(talus_mem::KvGrowthPolicy {
-                    initial_rows: INITIAL_KV_ROWS,
-                    ..talus_mem::KvGrowthPolicy::default()
-                });
-        let current_cap = if sess.lazy { 0 } else { sess.cap_rows };
-        let planned_cap =
-            talus_mem::plan_kv_growth(growth_policy, current_cap, needed_rows, sess.cap_limit, 256);
-        Ok(planned_cap)
-    }
-
     pub fn ensure_kv_capacity(&mut self, session: usize, needed_rows: usize) -> Result<()> {
         let (cap_rows, lazy) = {
             let sess = &self.sessions[session];
             (sess.cap_rows, sess.lazy)
         };
         if !lazy && needed_rows <= cap_rows {
+            self.kv_ledger.touch(session);
             return Ok(());
         }
-        let planned_cap = self.planned_kv_capacity(session, needed_rows)?;
-        self.check_shared_kv_capacity_with_eviction(session, planned_cap)?;
-        self.ensure_session(session)?;
-
-        let cap_rows = self.sessions[session].cap_rows;
-        if needed_rows <= cap_rows {
-            return Ok(());
-        }
-        let new_cap = planned_cap;
-        self.invalidate_session_graphs(session);
-
-        let head_dim = self.weights.hp.head_dim;
-        let k_rb = kv_row_bytes(self.opts.kv_format, false, head_dim);
-        let v_rb = kv_row_bytes(self.opts.kv_format, true, head_dim);
-        let idx_dim = self.weights.hp.idx_dim;
-        let copy_rows = self.sessions[session].pos.min(cap_rows);
-        let mut new_mqa = Vec::with_capacity(self.n_mqa);
-        for old in &self.sessions[session].mqa {
-            new_mqa.push(Self::grow_mqa_layer(
-                old,
-                copy_rows,
-                new_cap,
-                k_rb,
-                v_rb,
-                idx_dim,
-                self.stream,
-            )?);
-        }
-        let new_mtp_kv = if let Some(ref old_mtp) = self.sessions[session].mtp_kv {
-            Some(Self::grow_mqa_layer(
-                old_mtp,
-                copy_rows,
-                new_cap,
-                k_rb,
-                v_rb,
-                idx_dim,
-                self.stream,
-            )?)
-        } else {
-            None
-        };
-        ckh(
-            unsafe { hip_sys::hipStreamSynchronize(self.stream) },
-            "kv grow sync",
-        )?;
-        self.sessions[session].mqa = new_mqa;
-        self.sessions[session].mtp_kv = new_mtp_kv;
-        self.sessions[session].cap_rows = new_cap;
-        self.mem_dirty = true;
-        eprintln!(
-            "talus-nemochonk: session {session} KV grew {cap_rows} -> {new_cap} rows (total kv {:.1} MiB)",
-            self.kv_bytes() as f64 / (1024.0 * 1024.0),
-        );
-        Ok(())
+        self.ensure_session_kv(session, needed_rows, &[])
     }
 
-    /// Preflights every session in a packed operation before growing any of them.
-    ///
-    /// The simulation includes earlier requests in the same batch (including duplicate session
-    /// indices), so a later pool-full refusal cannot leave an earlier session partially grown.
+    /// Preflights every session in a packed operation before growing any of them via [`KvPoolLedger`].
     fn ensure_kv_capacities(&mut self, requests: &[(usize, usize)]) -> Result<()> {
-        // Every session in a packed operation is protected while the operation is preflighted and
-        // applied.  Otherwise growing one lane could evict another lane in the same batch.
-        let saved_protected = self.pressure_protected.clone();
-        self.pressure_protected
-            .extend(requests.iter().map(|(session, _)| *session));
-        self.pressure_protected.sort_unstable();
-        self.pressure_protected.dedup();
-        let result = self.ensure_kv_capacities_inner(requests);
-        self.pressure_protected = saved_protected;
-        result
-    }
-
-    fn ensure_kv_capacities_inner(&mut self, requests: &[(usize, usize)]) -> Result<()> {
-        let mut planned = HashMap::<usize, usize>::new();
-        let mut replacements = Vec::new();
+        let protected: Vec<usize> = requests.iter().map(|(s, _)| *s).collect();
         for &(session, needed_rows) in requests {
-            let requested_cap = self.planned_kv_capacity(session, needed_rows)?;
-            let sess = &self.sessions[session];
-            let original_rows = if sess.lazy { 0 } else { sess.cap_rows };
-            let previous_rows = planned.get(&session).copied().unwrap_or(original_rows);
-            let new_rows = previous_rows.max(requested_cap);
-            if new_rows != previous_rows {
-                replacements.push((session, previous_rows, new_rows));
-            }
-            planned.insert(session, new_rows);
-        }
-        let allocated_rows = self.allocated_kv_rows();
-        if let Err(e) =
-            check_shared_kv_capacity_plan(allocated_rows, &replacements, self.opts.kv_pool_tokens)
-        {
-            let pool_full = matches!(
-                &e,
-                CoreError::InvalidArgument { reason } if reason.starts_with("KV pool full")
-            );
-            if !pool_full || !self.pressure_eviction_enabled {
-                return Err(e);
-            }
-            let mut projected_rows = allocated_rows;
-            for &(_, current_rows, new_rows) in &replacements {
-                projected_rows = projected_rows
-                    .saturating_sub(current_rows)
-                    .saturating_add(new_rows);
-            }
-            let protected: Vec<usize> = requests.iter().map(|(session, _)| *session).collect();
-            self.evict_idle_for_pressure(&protected, projected_rows);
-            check_shared_kv_capacity_plan(
-                self.allocated_kv_rows(),
-                &replacements,
-                self.opts.kv_pool_tokens,
-            )?;
-        }
-
-        for &(session, needed_rows) in requests {
-            self.ensure_kv_capacity(session, needed_rows)?;
+            self.ensure_session_kv(session, needed_rows, &protected)?;
         }
         Ok(())
     }
