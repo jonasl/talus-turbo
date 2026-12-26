@@ -87,6 +87,17 @@ int tki_attn_res_mix_multi(tki_block_ptrs12_t bp, int n_blocks,
                            const float* cur, const float* queries, float* out,
                            int M, int n_queries, int D, float rms_eps, void* stream);
 
+/* Fused 3-query AttnRes writing directly to (out0, out1, out2), with optional per-branch RMSNorm
+ * (when norm_w.p[0] != NULL). Eliminates deinterleave3 + 3x tk_rms_norm on global visits. */
+int tki_attn_res_mix3(tki_block_ptrs12_t bp, int n_blocks,
+                      const float* cur, const float* queries,
+                      tki_mut_fptr3_t out_ptrs, tki_fptr3_t norm_w,
+                      int M, int D, float rms_eps, void* stream);
+
+/* Batched 3-branch in-place RMSNorm over (out_ptrs.p[0..2], norm_w.p[0..2]) in ONE launch. */
+int tki_rmsnorm3(tki_mut_fptr3_t out_ptrs, tki_fptr3_t norm_w,
+                 int M, int D, float rms_eps, void* stream);
+
 /* ---- 2. Rank-64 Tanh Gain/Forget Loop Message Controller ---- */
 
 /* Single channel:
@@ -131,6 +142,28 @@ int tki_sconv4_seq(const float* cur, const float* static_w, const float* dyn_tap
 int tki_sconv4_seq_trace(const float* cur, const float* static_w, const float* dyn_taps,
                          float* history, float* hist_trace, float* out,
                          int T, int C, int n_heads, void* stream);
+
+/* Same as tki_sconv4_step_slots / tki_sconv4_seq_trace, adding result into accum[t, c] += y. */
+int tki_sconv4_step_slots_add(const float* cur, const float* static_w, const float* dyn_taps,
+                              float* const* history_ptrs, float* accum,
+                              int B, int C, int n_heads, void* stream);
+
+int tki_sconv4_seq_trace_add(const float* cur, const float* static_w, const float* dyn_taps,
+                             float* history, float* hist_trace, float* accum,
+                             int T, int C, int n_heads, void* stream);
+
+/* Fused K+V ShortConv-4 step/seq in ONE kernel launch (grid.z = 2). */
+int tki_sconv4_kv_step_slots(const float* k_cur, const float* k_w, const float* k_dyn,
+                             float* const* k_hist_ptrs, float* k_out,
+                             const float* v_cur, const float* v_w, const float* v_dyn,
+                             float* const* v_hist_ptrs, float* v_out,
+                             int B, int C, int n_heads, void* stream);
+
+int tki_sconv4_kv_seq_trace(const float* k_cur, const float* k_w, const float* k_dyn,
+                            float* k_hist, float* k_trace, float* k_out,
+                            const float* v_cur, const float* v_w, const float* v_dyn,
+                            float* v_hist, float* v_trace, float* v_out,
+                            int T, int C, int n_heads, void* stream);
 
 /* ---- 4. QK/Rel L2 Clip + Weightless V Norm + Log-Pos Tau ---- */
 

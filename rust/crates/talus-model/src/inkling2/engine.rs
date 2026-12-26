@@ -496,7 +496,6 @@ struct Inkling2Scratch {
     gate_a: DevBuf,         // [max_T, q_dim] f32
     attn_out: DevBuf,       // [max_T, q_dim] f32
     o_proj: DevBuf,         // [max_T, D] f32
-    sconv_out: DevBuf,      // [max_T, D] f32
     mlp_in: DevBuf,         // [max_T, D] f32
     router_logits: DevBuf,  // [max_T, n_experts] f32
     route_ids: DevBuf,      // [max_T, top_k] i32
@@ -577,7 +576,6 @@ impl Inkling2Scratch {
             gate_a: mk(max_t * q_dim * 4)?,
             attn_out: mk(max_t * q_dim * 4)?,
             o_proj: mk(max_t * d * 4)?,
-            sconv_out: mk(max_t * d * 4)?,
             mlp_in: mk(max_t * d * 4)?,
             router_logits: mk(max_t * meta.n_experts * 4)?,
             route_ids: mk(max_t * meta.top_k * 4)?,
@@ -2485,9 +2483,11 @@ impl Inkling2Engine {
             } else {
                 Instant::now()
             };
-            // k1: AttnRes depth mix -> in0, in1, in2 (fused with attn_norm on SWA non-msg visits!)
-            // Note: `cur` is never overwritten until post-sconv residual add, so no `residual` copy needed.
+            // k1: AttnRes depth mix -> in0, in1, in2 (fused with RMSNorm on non-msg visits;
+            //     zero D2D memcpys on SWA has_msgs by staging into in_tmp -> loop_ctrl_step3!)
             let swa_fused_norm = is_swa && !has_msgs && ip > 0;
+            let glob_fused_norm = !is_swa && !has_msgs && ip > 0;
+            let swa_msg_in_tmp = is_swa && has_msgs && ip > 0;
             if ip > 0 {
                 let bp = make_bp(active_blocks, &eng.sc);
                 let q_res = layer.attn_res_query.as_ref().unwrap().as_ptr() as *const f32;
@@ -2511,71 +2511,61 @@ impl Inkling2Engine {
                                 "attn_res_mix_norm swa",
                             )?;
                         } else {
+                            // Write single SWA AttnRes output into in_tmp; loop_ctrl_step3 reads
+                            // [in_tmp, in_tmp, in_tmp] and writes [in0, in1, in2] with zero D2D copies!
                             check_tki(
                                 (eng.tki.tki_attn_res_mix)(
                                     bp,
                                     active_blocks.len() as i32,
                                     eng.sc.cur.as_ptr() as *const f32,
                                     q_res,
-                                    eng.sc.in0.as_mut_ptr() as *mut f32,
+                                    eng.sc.in_tmp.as_mut_ptr() as *mut f32,
                                     n_tok as i32,
                                     1,
                                     d as i32,
                                     meta.rms_eps,
                                     s as *mut c_void,
                                 ),
-                                "attn_res_mix(1)",
-                            )?;
-                            hip_ok(
-                                hipMemcpyAsync(
-                                    eng.sc.in1.as_mut_ptr(),
-                                    eng.sc.in0.as_ptr(),
-                                    bytes_td,
-                                    hipMemcpyDeviceToDevice,
-                                    s,
-                                ),
-                                "dup in1",
-                            )?;
-                            hip_ok(
-                                hipMemcpyAsync(
-                                    eng.sc.in2.as_mut_ptr(),
-                                    eng.sc.in0.as_ptr(),
-                                    bytes_td,
-                                    hipMemcpyDeviceToDevice,
-                                    s,
-                                ),
-                                "dup in2",
+                                "attn_res_mix(1) swa_msg",
                             )?;
                         }
                     }
                 } else {
                     unsafe {
+                        let out3 = TkiMutFPtr3 {
+                            p: [
+                                eng.sc.in0.as_mut_ptr() as *mut f32,
+                                eng.sc.in1.as_mut_ptr() as *mut f32,
+                                eng.sc.in2.as_mut_ptr() as *mut f32,
+                            ],
+                        };
+                        let nw3 = if glob_fused_norm {
+                            TkiFPtr3 {
+                                p: [
+                                    layer.q_inp_norm.as_ref().unwrap().as_ptr() as *const f32,
+                                    layer.k_inp_norm.as_ref().unwrap().as_ptr() as *const f32,
+                                    layer.v_inp_norm.as_ref().unwrap().as_ptr() as *const f32,
+                                ],
+                            }
+                        } else {
+                            TkiFPtr3 {
+                                p: [std::ptr::null(); 3],
+                            }
+                        };
                         check_tki(
-                            (eng.tki.tki_attn_res_mix_multi)(
+                            (eng.tki.tki_attn_res_mix3)(
                                 bp,
                                 active_blocks.len() as i32,
                                 eng.sc.cur.as_ptr() as *const f32,
                                 q_res,
-                                eng.sc.in_tmp.as_mut_ptr() as *mut f32,
+                                out3,
+                                nw3,
                                 n_tok as i32,
-                                3,
                                 d as i32,
                                 meta.rms_eps,
                                 s as *mut c_void,
                             ),
-                            "attn_res_mix_multi(3)",
-                        )?;
-                        check_tki(
-                            (eng.tki.tki_deinterleave3)(
-                                eng.sc.in_tmp.as_ptr() as *const f32,
-                                eng.sc.in0.as_mut_ptr() as *mut f32,
-                                eng.sc.in1.as_mut_ptr() as *mut f32,
-                                eng.sc.in2.as_mut_ptr() as *mut f32,
-                                n_tok as i32,
-                                d as i32,
-                                s as *mut c_void,
-                            ),
-                            "deinterleave3",
+                            "attn_res_mix3",
                         )?;
                     }
                 }
@@ -2620,12 +2610,17 @@ impl Inkling2Engine {
             if has_msgs {
                 let ctrls = layer.controllers.as_ref().unwrap();
                 let bf16 = i32::from(ctrls[0].bf16);
-                let cur_in = TkiFPtr3 {
-                    p: [
-                        eng.sc.in0.as_ptr() as *const f32,
-                        eng.sc.in1.as_ptr() as *const f32,
-                        eng.sc.in2.as_ptr() as *const f32,
-                    ],
+                let cur_in = if swa_msg_in_tmp {
+                    let p = eng.sc.in_tmp.as_ptr() as *const f32;
+                    TkiFPtr3 { p: [p, p, p] }
+                } else {
+                    TkiFPtr3 {
+                        p: [
+                            eng.sc.in0.as_ptr() as *const f32,
+                            eng.sc.in1.as_ptr() as *const f32,
+                            eng.sc.in2.as_ptr() as *const f32,
+                        ],
+                    }
                 };
                 let wd = TkiPtr3 {
                     p: [
@@ -2678,72 +2673,68 @@ impl Inkling2Engine {
                 }
             }
 
-            // Input RMSNorm(s)
+            // Input RMSNorm(s) — batched into ONE tki_rmsnorm3 when all 3 branches are live!
             unsafe {
                 if is_swa {
                     if !swa_fused_norm {
                         let an = layer.attn_norm.as_ref().unwrap().as_ptr() as *const f32;
-                        let rc = (tk.tk_rms_norm)(
-                            ctx,
-                            eng.sc.in0.as_mut_ptr() as *mut f32,
-                            an,
-                            n_tok as i64,
-                            d as i64,
-                            meta.rms_eps,
-                            s as tk_stream,
-                        );
-                        if rc != TK_OK {
-                            return Err(invalid(format!("tk_rms_norm in0 failed: {rc}")));
-                        }
                         if has_msgs {
-                            (tk.tk_rms_norm)(
+                            check_tki(
+                                (eng.tki.tki_rmsnorm3)(
+                                    TkiMutFPtr3 {
+                                        p: [
+                                            eng.sc.in0.as_mut_ptr() as *mut f32,
+                                            eng.sc.in1.as_mut_ptr() as *mut f32,
+                                            eng.sc.in2.as_mut_ptr() as *mut f32,
+                                        ],
+                                    },
+                                    TkiFPtr3 { p: [an, an, an] },
+                                    n_tok as i32,
+                                    d as i32,
+                                    meta.rms_eps,
+                                    s as *mut c_void,
+                                ),
+                                "rmsnorm3 swa",
+                            )?;
+                        } else {
+                            let rc = (tk.tk_rms_norm)(
                                 ctx,
-                                eng.sc.in1.as_mut_ptr() as *mut f32,
+                                eng.sc.in0.as_mut_ptr() as *mut f32,
                                 an,
                                 n_tok as i64,
                                 d as i64,
                                 meta.rms_eps,
                                 s as tk_stream,
                             );
-                            (tk.tk_rms_norm)(
-                                ctx,
-                                eng.sc.in2.as_mut_ptr() as *mut f32,
-                                an,
-                                n_tok as i64,
-                                d as i64,
-                                meta.rms_eps,
-                                s as tk_stream,
-                            );
+                            if rc != TK_OK {
+                                return Err(invalid(format!("tk_rms_norm in0 failed: {rc}")));
+                            }
                         }
                     }
-                } else {
-                    (tk.tk_rms_norm)(
-                        ctx,
-                        eng.sc.in0.as_mut_ptr() as *mut f32,
-                        layer.q_inp_norm.as_ref().unwrap().as_ptr() as *const f32,
-                        n_tok as i64,
-                        d as i64,
-                        meta.rms_eps,
-                        s as tk_stream,
-                    );
-                    (tk.tk_rms_norm)(
-                        ctx,
-                        eng.sc.in1.as_mut_ptr() as *mut f32,
-                        layer.k_inp_norm.as_ref().unwrap().as_ptr() as *const f32,
-                        n_tok as i64,
-                        d as i64,
-                        meta.rms_eps,
-                        s as tk_stream,
-                    );
-                    (tk.tk_rms_norm)(
-                        ctx,
-                        eng.sc.in2.as_mut_ptr() as *mut f32,
-                        layer.v_inp_norm.as_ref().unwrap().as_ptr() as *const f32,
-                        n_tok as i64,
-                        d as i64,
-                        meta.rms_eps,
-                        s as tk_stream,
-                    );
+                } else if !glob_fused_norm {
+                    check_tki(
+                        (eng.tki.tki_rmsnorm3)(
+                            TkiMutFPtr3 {
+                                p: [
+                                    eng.sc.in0.as_mut_ptr() as *mut f32,
+                                    eng.sc.in1.as_mut_ptr() as *mut f32,
+                                    eng.sc.in2.as_mut_ptr() as *mut f32,
+                                ],
+                            },
+                            TkiFPtr3 {
+                                p: [
+                                    layer.q_inp_norm.as_ref().unwrap().as_ptr() as *const f32,
+                                    layer.k_inp_norm.as_ref().unwrap().as_ptr() as *const f32,
+                                    layer.v_inp_norm.as_ref().unwrap().as_ptr() as *const f32,
+                                ],
+                            },
+                            n_tok as i32,
+                            d as i32,
+                            meta.rms_eps,
+                            s as *mut c_void,
+                        ),
+                        "rmsnorm3 global",
+                    )?;
                 }
             }
 
@@ -3120,7 +3111,7 @@ impl Inkling2Engine {
                 t_qkv += sync_ms(s, tp_qkv);
             }
             let tp_sc = Instant::now();
-            // ShortConv-4 on K and V
+            // Fused K+V ShortConv-4 in ONE kernel launch!
             if let Some((pslot, _pos0)) = prefill_seq {
                 let sess = &eng.sessions[pslot];
                 let k_tr = if all_logits {
@@ -3141,22 +3132,13 @@ impl Inkling2Engine {
                 };
                 unsafe {
                     check_tki(
-                        (eng.tki.tki_sconv4_seq_trace)(
+                        (eng.tki.tki_sconv4_kv_seq_trace)(
                             eng.sc.k_raw.as_ptr() as *const f32,
                             layer.k_sconv.as_ptr() as *const f32,
                             k_dyn_ptr,
                             sess.sc_k_hist[v_idx].as_ptr() as *mut f32,
                             k_tr,
                             eng.sc.k_conv.as_mut_ptr() as *mut f32,
-                            n_tok as i32,
-                            kv_dim as i32,
-                            meta.n_kv as i32,
-                            s as *mut c_void,
-                        ),
-                        "sconv4_seq k",
-                    )?;
-                    check_tki(
-                        (eng.tki.tki_sconv4_seq_trace)(
                             eng.sc.v_raw.as_ptr() as *const f32,
                             layer.v_sconv.as_ptr() as *const f32,
                             v_dyn_ptr,
@@ -3168,7 +3150,7 @@ impl Inkling2Engine {
                             meta.n_kv as i32,
                             s as *mut c_void,
                         ),
-                        "sconv4_seq v",
+                        "sconv4_kv_seq",
                     )?;
                 }
             } else {
@@ -3178,21 +3160,12 @@ impl Inkling2Engine {
                     let v_ptrs =
                         (eng.sc.sc_v_ptrs_all.as_ptr() as *const *mut f32).add(v_idx * n_tok);
                     check_tki(
-                        (eng.tki.tki_sconv4_step_slots)(
+                        (eng.tki.tki_sconv4_kv_step_slots)(
                             eng.sc.k_raw.as_ptr() as *const f32,
                             layer.k_sconv.as_ptr() as *const f32,
                             k_dyn_ptr,
                             k_ptrs,
                             eng.sc.k_conv.as_mut_ptr() as *mut f32,
-                            n_tok as i32,
-                            kv_dim as i32,
-                            meta.n_kv as i32,
-                            s as *mut c_void,
-                        ),
-                        "sconv4_step k",
-                    )?;
-                    check_tki(
-                        (eng.tki.tki_sconv4_step_slots)(
                             eng.sc.v_raw.as_ptr() as *const f32,
                             layer.v_sconv.as_ptr() as *const f32,
                             v_dyn_ptr,
@@ -3203,7 +3176,7 @@ impl Inkling2Engine {
                             meta.n_kv as i32,
                             s as *mut c_void,
                         ),
-                        "sconv4_step v",
+                        "sconv4_kv_step",
                     )?;
                 }
             }
@@ -3634,55 +3607,15 @@ impl Inkling2Engine {
                     }
                 }
             }
-            if let Some((pslot, _)) = prefill_seq {
-                let a_tr = if all_logits {
-                    unsafe {
-                        (eng.sc.sc_a_trace.as_mut_ptr() as *mut f32)
-                            .add(v_idx * MAX_VERIFY_TOKENS * 3 * d)
-                    }
-                } else {
-                    std::ptr::null_mut()
-                };
-                unsafe {
-                    check_tki(
-                        (eng.tki.tki_sconv4_seq_trace)(
-                            eng.sc.o_proj.as_ptr() as *const f32,
-                            layer.attn_sconv.as_ptr() as *const f32,
-                            std::ptr::null(),
-                            eng.sessions[pslot].sc_attn_hist[v_idx].as_ptr() as *mut f32,
-                            a_tr,
-                            eng.sc.sconv_out.as_mut_ptr() as *mut f32,
-                            n_tok as i32,
-                            d as i32,
-                            0,
-                            s as *mut c_void,
-                        ),
-                        "sconv4_seq attn",
-                    )?;
-                }
-            } else {
-                unsafe {
-                    let a_ptrs =
-                        (eng.sc.sc_a_ptrs_all.as_ptr() as *const *mut f32).add(v_idx * n_tok);
-                    check_tki(
-                        (eng.tki.tki_sconv4_step_slots)(
-                            eng.sc.o_proj.as_ptr() as *const f32,
-                            layer.attn_sconv.as_ptr() as *const f32,
-                            std::ptr::null(),
-                            a_ptrs,
-                            eng.sc.sconv_out.as_mut_ptr() as *mut f32,
-                            n_tok as i32,
-                            d as i32,
-                            0,
-                            s as *mut c_void,
-                        ),
-                        "sconv4_step attn",
-                    )?;
-                }
-            }
-
-            // Attention-Residual block boundary rule (`cur` holds the unmodified pre-sublayer residual!)
-            if ip % meta.block_size == 0 {
+            // Attention-Residual block boundary rule + fused Post-Attn ShortConv-4:
+            //   - Boundary (ip % block_size == 0): push unmodified `cur` to blocks[blk_slot], then
+            //     write sconv4 directly into `cur` (zero sconv_out D2D copy!).
+            //   - Non-boundary small-T (n_tok <= 16, decode/verify): fuse `cur += sconv4(o_proj)`
+            //     in ONE launch (L2-resident, zero tki_add!).
+            //   - Non-boundary prefill (n_tok > 16): write sequential sconv4 to `in_tmp`, then
+            //     40-CU vectorized `tki_add` (avoids 9-CU DRAM RMW inside sequential T loop).
+            let is_blk_boundary = ip % meta.block_size == 0;
+            if is_blk_boundary {
                 let blk_slot = active_blocks.len();
                 unsafe {
                     hip_ok(
@@ -3695,29 +3628,92 @@ impl Inkling2Engine {
                         ),
                         "push block",
                     )?;
-                    hip_ok(
-                        hipMemcpyAsync(
-                            eng.sc.cur.as_mut_ptr(),
-                            eng.sc.sconv_out.as_ptr(),
-                            bytes_td,
-                            hipMemcpyDeviceToDevice,
-                            s,
-                        ),
-                        "reset cur at block boundary",
-                    )?;
                 }
                 active_blocks.push(blk_slot);
+            }
+            if let Some((pslot, _)) = prefill_seq {
+                let a_tr = if all_logits {
+                    unsafe {
+                        (eng.sc.sc_a_trace.as_mut_ptr() as *mut f32)
+                            .add(v_idx * MAX_VERIFY_TOKENS * 3 * d)
+                    }
+                } else {
+                    std::ptr::null_mut()
+                };
+                if is_blk_boundary || n_tok <= 16 {
+                    let sc_fn = if is_blk_boundary {
+                        eng.tki.tki_sconv4_seq_trace
+                    } else {
+                        eng.tki.tki_sconv4_seq_trace_add
+                    };
+                    unsafe {
+                        check_tki(
+                            sc_fn(
+                                eng.sc.o_proj.as_ptr() as *const f32,
+                                layer.attn_sconv.as_ptr() as *const f32,
+                                std::ptr::null(),
+                                eng.sessions[pslot].sc_attn_hist[v_idx].as_ptr() as *mut f32,
+                                a_tr,
+                                eng.sc.cur.as_mut_ptr() as *mut f32,
+                                n_tok as i32,
+                                d as i32,
+                                0,
+                                s as *mut c_void,
+                            ),
+                            "sconv4_seq attn",
+                        )?;
+                    }
+                } else {
+                    unsafe {
+                        check_tki(
+                            (eng.tki.tki_sconv4_seq_trace)(
+                                eng.sc.o_proj.as_ptr() as *const f32,
+                                layer.attn_sconv.as_ptr() as *const f32,
+                                std::ptr::null(),
+                                eng.sessions[pslot].sc_attn_hist[v_idx].as_ptr() as *mut f32,
+                                a_tr,
+                                eng.sc.in_tmp.as_mut_ptr() as *mut f32,
+                                n_tok as i32,
+                                d as i32,
+                                0,
+                                s as *mut c_void,
+                            ),
+                            "sconv4_seq attn pf",
+                        )?;
+                        check_tki(
+                            (eng.tki.tki_add)(
+                                eng.sc.cur.as_ptr() as *const f32,
+                                eng.sc.in_tmp.as_ptr() as *const f32,
+                                eng.sc.cur.as_mut_ptr() as *mut f32,
+                                (n_tok * d) as i32,
+                                s as *mut c_void,
+                            ),
+                            "cur += a_sconv pf",
+                        )?;
+                    }
+                }
             } else {
+                let sc_fn = if is_blk_boundary {
+                    eng.tki.tki_sconv4_step_slots
+                } else {
+                    eng.tki.tki_sconv4_step_slots_add
+                };
                 unsafe {
+                    let a_ptrs =
+                        (eng.sc.sc_a_ptrs_all.as_ptr() as *const *mut f32).add(v_idx * n_tok);
                     check_tki(
-                        (eng.tki.tki_add)(
-                            eng.sc.cur.as_ptr() as *const f32,
-                            eng.sc.sconv_out.as_ptr() as *const f32,
+                        sc_fn(
+                            eng.sc.o_proj.as_ptr() as *const f32,
+                            layer.attn_sconv.as_ptr() as *const f32,
+                            std::ptr::null(),
+                            a_ptrs,
                             eng.sc.cur.as_mut_ptr() as *mut f32,
-                            (n_tok * d) as i32,
+                            n_tok as i32,
+                            d as i32,
+                            0,
                             s as *mut c_void,
                         ),
-                        "cur += a_sconv",
+                        "sconv4_step attn",
                     )?;
                 }
             }
@@ -4546,7 +4542,7 @@ impl Inkling2Engine {
                 }
             }
             let tp_msc = Instant::now();
-            // Post-MLP ShortConv + residual add
+            // Fused Post-MLP ShortConv-4 + residual add (L2-resident for n_tok <= 16; 40-CU tki_add for prefill).
             if let Some((pslot, _)) = prefill_seq {
                 let m_tr = if all_logits {
                     unsafe {
@@ -4556,54 +4552,72 @@ impl Inkling2Engine {
                 } else {
                     std::ptr::null_mut()
                 };
-                unsafe {
-                    check_tki(
-                        (eng.tki.tki_sconv4_seq_trace)(
-                            eng.sc.moe_out.as_ptr() as *const f32,
-                            layer.mlp_sconv.as_ptr() as *const f32,
-                            std::ptr::null(),
-                            eng.sessions[pslot].sc_mlp_hist[v_idx].as_ptr() as *mut f32,
-                            m_tr,
-                            eng.sc.sconv_out.as_mut_ptr() as *mut f32,
-                            n_tok as i32,
-                            d as i32,
-                            0,
-                            s as *mut c_void,
-                        ),
-                        "sconv4_seq mlp",
-                    )?;
+                if n_tok <= 16 {
+                    unsafe {
+                        check_tki(
+                            (eng.tki.tki_sconv4_seq_trace_add)(
+                                eng.sc.moe_out.as_ptr() as *const f32,
+                                layer.mlp_sconv.as_ptr() as *const f32,
+                                std::ptr::null(),
+                                eng.sessions[pslot].sc_mlp_hist[v_idx].as_ptr() as *mut f32,
+                                m_tr,
+                                eng.sc.cur.as_mut_ptr() as *mut f32,
+                                n_tok as i32,
+                                d as i32,
+                                0,
+                                s as *mut c_void,
+                            ),
+                            "sconv4_seq_add mlp",
+                        )?;
+                    }
+                } else {
+                    unsafe {
+                        check_tki(
+                            (eng.tki.tki_sconv4_seq_trace)(
+                                eng.sc.moe_out.as_ptr() as *const f32,
+                                layer.mlp_sconv.as_ptr() as *const f32,
+                                std::ptr::null(),
+                                eng.sessions[pslot].sc_mlp_hist[v_idx].as_ptr() as *mut f32,
+                                m_tr,
+                                eng.sc.in_tmp.as_mut_ptr() as *mut f32,
+                                n_tok as i32,
+                                d as i32,
+                                0,
+                                s as *mut c_void,
+                            ),
+                            "sconv4_seq mlp pf",
+                        )?;
+                        check_tki(
+                            (eng.tki.tki_add)(
+                                eng.sc.cur.as_ptr() as *const f32,
+                                eng.sc.in_tmp.as_ptr() as *const f32,
+                                eng.sc.cur.as_mut_ptr() as *mut f32,
+                                (n_tok * d) as i32,
+                                s as *mut c_void,
+                            ),
+                            "cur += m_sconv pf",
+                        )?;
+                    }
                 }
             } else {
                 unsafe {
                     let m_ptrs =
                         (eng.sc.sc_m_ptrs_all.as_ptr() as *const *mut f32).add(v_idx * n_tok);
                     check_tki(
-                        (eng.tki.tki_sconv4_step_slots)(
+                        (eng.tki.tki_sconv4_step_slots_add)(
                             eng.sc.moe_out.as_ptr() as *const f32,
                             layer.mlp_sconv.as_ptr() as *const f32,
                             std::ptr::null(),
                             m_ptrs,
-                            eng.sc.sconv_out.as_mut_ptr() as *mut f32,
+                            eng.sc.cur.as_mut_ptr() as *mut f32,
                             n_tok as i32,
                             d as i32,
                             0,
                             s as *mut c_void,
                         ),
-                        "sconv4_step mlp",
+                        "sconv4_step_add mlp",
                     )?;
                 }
-            }
-            unsafe {
-                check_tki(
-                    (eng.tki.tki_add)(
-                        eng.sc.cur.as_ptr() as *const f32,
-                        eng.sc.sconv_out.as_ptr() as *const f32,
-                        eng.sc.cur.as_mut_ptr() as *mut f32,
-                        (n_tok * d) as i32,
-                        s as *mut c_void,
-                    ),
-                    "cur += m_sconv",
-                )?;
             }
             if prof {
                 t_mlp_sconv += sync_ms(s, tp_msc);

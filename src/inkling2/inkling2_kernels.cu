@@ -318,6 +318,212 @@ __global__ void __launch_bounds__(256) k_attn_res_mix_multi(
     }
 }
 
+// Fused 3-query AttnRes writing directly into separate (out0, out1, out2) buffers,
+// with optional per-branch RMSNorm (WITH_NORM=true) — eliminates deinterleave3 + 3x tk_rms_norm!
+template <bool WITH_NORM>
+__global__ void __launch_bounds__(256) k_attn_res_mix3(
+    tki_block_ptrs12_t bp,
+    int n_blocks,
+    const float* __restrict__ cur,
+    const float* __restrict__ queries,
+    tki_mut_fptr3_t out_ptrs,
+    tki_fptr3_t norm_w,
+    int M, int D, float rms_eps) {
+    const int m = blockIdx.x;
+    if (m >= M) return;
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int n_states = n_blocks + 1;
+    const float inv_sqrt_d = rsqrtf(static_cast<float>(D));
+    const int d4 = D >> 2;
+
+    __shared__ float s_ss[8];
+    __shared__ float s_dot[3][8];
+    __shared__ float s_w[3][16];
+    __shared__ float s_ir[16];
+
+    for (int s = 0; s < n_states; ++s) {
+        const float4* sv4 = reinterpret_cast<const float4*>(
+            (s < n_blocks) ? (bp.p[s] + static_cast<size_t>(m) * D)
+                           : (cur + static_cast<size_t>(m) * D));
+        float ss = 0.0f;
+        float dot0 = 0.0f, dot1 = 0.0f, dot2 = 0.0f;
+        for (int i = tid; i < d4; i += 256) {
+            const float4 x = sv4[i];
+            ss = fmaf(x.x, x.x, fmaf(x.y, x.y, fmaf(x.z, x.z, fmaf(x.w, x.w, ss))));
+            const float4 q0 = reinterpret_cast<const float4*>(queries)[i];
+            const float4 q1 = reinterpret_cast<const float4*>(queries + D)[i];
+            const float4 q2 = reinterpret_cast<const float4*>(queries + 2 * D)[i];
+            dot0 = fmaf(x.x, q0.x, fmaf(x.y, q0.y, fmaf(x.z, q0.z, fmaf(x.w, q0.w, dot0))));
+            dot1 = fmaf(x.x, q1.x, fmaf(x.y, q1.y, fmaf(x.z, q1.z, fmaf(x.w, q1.w, dot1))));
+            dot2 = fmaf(x.x, q2.x, fmaf(x.y, q2.y, fmaf(x.z, q2.z, fmaf(x.w, q2.w, dot2))));
+        }
+        ss = wave32_sum(ss);
+        dot0 = wave32_sum(dot0);
+        dot1 = wave32_sum(dot1);
+        dot2 = wave32_sum(dot2);
+        if (lane == 0) {
+            s_ss[wave] = ss;
+            s_dot[0][wave] = dot0;
+            s_dot[1][wave] = dot1;
+            s_dot[2][wave] = dot2;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float tss = 0.0f;
+            for (int w = 0; w < 8; ++w) tss += s_ss[w];
+            const float ir = rsqrtf(tss / static_cast<float>(D) + rms_eps);
+            s_ir[s] = ir;
+            for (int q = 0; q < 3; ++q) {
+                float td = 0.0f;
+                for (int w = 0; w < 8; ++w) td += s_dot[q][w];
+                s_w[q][s] = td * ir * inv_sqrt_d;
+            }
+        }
+        __syncthreads();
+    }
+
+    if (tid < 3) {
+        const int q = tid;
+        float mx = -1e30f;
+        for (int s = 0; s < n_states; ++s) mx = fmaxf(mx, s_w[q][s]);
+        float sum = 0.0f;
+        for (int s = 0; s < n_states; ++s) {
+            s_w[q][s] = __expf(s_w[q][s] - mx);
+            sum += s_w[q][s];
+        }
+        const float inv = 1.0f / fmaxf(sum, 1e-30f);
+        for (int s = 0; s < n_states; ++s) s_w[q][s] = (s_w[q][s] * inv) * s_ir[s];
+    }
+    __syncthreads();
+
+    if constexpr (WITH_NORM) {
+        float4 r0[4], r1[4], r2[4];
+        float oss0 = 0.0f, oss1 = 0.0f, oss2 = 0.0f;
+#pragma unroll
+        for (int it = 0; it < 4; ++it) {
+            const int i = tid + it * 256;
+            if (i < d4) {
+                float a0[3] = {0, 0, 0}, a1[3] = {0, 0, 0}, a2[3] = {0, 0, 0}, a3[3] = {0, 0, 0};
+                for (int s = 0; s < n_states; ++s) {
+                    const float4* sv4 = reinterpret_cast<const float4*>(
+                        (s < n_blocks) ? (bp.p[s] + static_cast<size_t>(m) * D)
+                                       : (cur + static_cast<size_t>(m) * D));
+                    const float4 x = sv4[i];
+#pragma unroll
+                    for (int q = 0; q < 3; ++q) {
+                        const float w = s_w[q][s];
+                        a0[q] = fmaf(w, x.x, a0[q]); a1[q] = fmaf(w, x.y, a1[q]);
+                        a2[q] = fmaf(w, x.z, a2[q]); a3[q] = fmaf(w, x.w, a3[q]);
+                    }
+                }
+                r0[it] = make_float4(a0[0], a1[0], a2[0], a3[0]);
+                r1[it] = make_float4(a0[1], a1[1], a2[1], a3[1]);
+                r2[it] = make_float4(a0[2], a1[2], a2[2], a3[2]);
+                oss0 = fmaf(a0[0], a0[0], fmaf(a1[0], a1[0], fmaf(a2[0], a2[0], fmaf(a3[0], a3[0], oss0))));
+                oss1 = fmaf(a0[1], a0[1], fmaf(a1[1], a1[1], fmaf(a2[1], a2[1], fmaf(a3[1], a3[1], oss1))));
+                oss2 = fmaf(a0[2], a0[2], fmaf(a1[2], a1[2], fmaf(a2[2], a2[2], fmaf(a3[2], a3[2], oss2))));
+            }
+        }
+        oss0 = wave32_sum(oss0);
+        oss1 = wave32_sum(oss1);
+        oss2 = wave32_sum(oss2);
+        if (lane == 0) {
+            s_dot[0][wave] = oss0;
+            s_dot[1][wave] = oss1;
+            s_dot[2][wave] = oss2;
+        }
+        __syncthreads();
+        __shared__ float s_oinv[3];
+        if (tid < 3) {
+            float tot = 0.0f;
+            for (int w = 0; w < 8; ++w) tot += s_dot[tid][w];
+            s_oinv[tid] = rsqrtf(tot / static_cast<float>(D) + rms_eps);
+        }
+        __syncthreads();
+        const float oi0 = s_oinv[0], oi1 = s_oinv[1], oi2 = s_oinv[2];
+        const float4* nw0 = reinterpret_cast<const float4*>(norm_w.p[0]);
+        const float4* nw1 = reinterpret_cast<const float4*>(norm_w.p[1]);
+        const float4* nw2 = reinterpret_cast<const float4*>(norm_w.p[2]);
+        float4* d0 = reinterpret_cast<float4*>(out_ptrs.p[0] + static_cast<size_t>(m) * D);
+        float4* d1 = reinterpret_cast<float4*>(out_ptrs.p[1] + static_cast<size_t>(m) * D);
+        float4* d2 = reinterpret_cast<float4*>(out_ptrs.p[2] + static_cast<size_t>(m) * D);
+#pragma unroll
+        for (int it = 0; it < 4; ++it) {
+            const int i = tid + it * 256;
+            if (i < d4) {
+                const float4 w0 = nw0[i], w1 = nw1[i], w2 = nw2[i];
+                const float4 v0 = r0[it], v1 = r1[it], v2 = r2[it];
+                d0[i] = make_float4(v0.x * oi0 * w0.x, v0.y * oi0 * w0.y, v0.z * oi0 * w0.z, v0.w * oi0 * w0.w);
+                d1[i] = make_float4(v1.x * oi1 * w1.x, v1.y * oi1 * w1.y, v1.z * oi1 * w1.z, v1.w * oi1 * w1.w);
+                d2[i] = make_float4(v2.x * oi2 * w2.x, v2.y * oi2 * w2.y, v2.z * oi2 * w2.z, v2.w * oi2 * w2.w);
+            }
+        }
+    } else {
+        float4* d0 = reinterpret_cast<float4*>(out_ptrs.p[0] + static_cast<size_t>(m) * D);
+        float4* d1 = reinterpret_cast<float4*>(out_ptrs.p[1] + static_cast<size_t>(m) * D);
+        float4* d2 = reinterpret_cast<float4*>(out_ptrs.p[2] + static_cast<size_t>(m) * D);
+        for (int i = tid; i < d4; i += 256) {
+            float a0[3] = {0, 0, 0}, a1[3] = {0, 0, 0}, a2[3] = {0, 0, 0}, a3[3] = {0, 0, 0};
+            for (int s = 0; s < n_states; ++s) {
+                const float4* sv4 = reinterpret_cast<const float4*>(
+                    (s < n_blocks) ? (bp.p[s] + static_cast<size_t>(m) * D)
+                                   : (cur + static_cast<size_t>(m) * D));
+                const float4 x = sv4[i];
+#pragma unroll
+                for (int q = 0; q < 3; ++q) {
+                    const float w = s_w[q][s];
+                    a0[q] = fmaf(w, x.x, a0[q]); a1[q] = fmaf(w, x.y, a1[q]);
+                    a2[q] = fmaf(w, x.z, a2[q]); a3[q] = fmaf(w, x.w, a3[q]);
+                }
+            }
+            d0[i] = make_float4(a0[0], a1[0], a2[0], a3[0]);
+            d1[i] = make_float4(a0[1], a1[1], a2[1], a3[1]);
+            d2[i] = make_float4(a0[2], a1[2], a2[2], a3[2]);
+        }
+    }
+}
+
+// Batched 3-branch in-place RMSNorm: Grid (3, M), Block 256.
+__global__ void __launch_bounds__(256) k_rmsnorm3(
+    tki_mut_fptr3_t out_ptrs,
+    tki_fptr3_t norm_w,
+    int M, int D, float rms_eps) {
+    const int ch = blockIdx.x;
+    const int m = blockIdx.y;
+    if (ch >= 3 || m >= M) return;
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int d4 = D >> 2;
+    float4* dst4 = reinterpret_cast<float4*>(out_ptrs.p[ch] + static_cast<size_t>(m) * D);
+    const float4* nw4 = reinterpret_cast<const float4*>(norm_w.p[ch]);
+
+    float ss = 0.0f;
+    for (int i = tid; i < d4; i += 256) {
+        const float4 x = dst4[i];
+        ss = fmaf(x.x, x.x, fmaf(x.y, x.y, fmaf(x.z, x.z, fmaf(x.w, x.w, ss))));
+    }
+    ss = wave32_sum(ss);
+    __shared__ float s_w[8];
+    if (lane == 0) s_w[wave] = ss;
+    __syncthreads();
+    __shared__ float s_inv;
+    if (tid == 0) {
+        float tot = 0.0f;
+        for (int w = 0; w < 8; ++w) tot += s_w[w];
+        s_inv = rsqrtf(tot / static_cast<float>(D) + rms_eps);
+    }
+    __syncthreads();
+    const float inv = s_inv;
+    for (int i = tid; i < d4; i += 256) {
+        const float4 x = dst4[i];
+        const float4 w = nw4[i];
+        dst4[i] = make_float4(x.x * inv * w.x, x.y * inv * w.y, x.z * inv * w.z, x.w * inv * w.w);
+    }
+}
+
 // ============================================================================
 // 2. Rank-64 Tanh Gain/Forget Loop Message Controller
 // ============================================================================
@@ -694,7 +900,8 @@ __global__ void __launch_bounds__(64) k_loop_ctrl_up3(
 // 3. 4-Tap Causal ShortConv (Step & Sequential Prefill)
 // ============================================================================
 
-__global__ void __launch_bounds__(256) k_sconv4_step_slots(
+template <bool ADD_OUT>
+__global__ void __launch_bounds__(256) k_sconv4_step_slots_t(
     const float* __restrict__ cur,
     const float* __restrict__ static_w,
     const float* __restrict__ dyn_taps,
@@ -721,13 +928,19 @@ __global__ void __launch_bounds__(256) k_sconv4_step_slots(
         acc = fmaf(x, dt[0], fmaf(h2, dt[1], fmaf(h1, dt[2], fmaf(h0, dt[3], acc))));
         scale = 1.0f / 3.0f;
     }
-    out[static_cast<size_t>(b) * C + c] = (x + acc) * scale;
+    const float y = (x + acc) * scale;
+    if constexpr (ADD_OUT) {
+        out[static_cast<size_t>(b) * C + c] += y;
+    } else {
+        out[static_cast<size_t>(b) * C + c] = y;
+    }
     hist[0 * C + c] = h1;
     hist[1 * C + c] = h2;
     hist[2 * C + c] = x;
 }
 
-__global__ void __launch_bounds__(256) k_sconv4_seq(
+template <bool ADD_OUT>
+__global__ void __launch_bounds__(256) k_sconv4_seq_t(
     const float* __restrict__ cur,
     const float* __restrict__ static_w,
     const float* __restrict__ dyn_taps,
@@ -737,6 +950,94 @@ __global__ void __launch_bounds__(256) k_sconv4_seq(
     int T, int C, int n_heads) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= C) return;
+
+    float h0 = history[0 * C + c];
+    float h1 = history[1 * C + c];
+    float h2 = history[2 * C + c];
+    const float4 sw = reinterpret_cast<const float4*>(static_w)[c];
+    const bool has_dyn = (dyn_taps != nullptr && n_heads > 0);
+    const int hd = has_dyn ? (c / (C / n_heads)) : 0;
+    const float scale = has_dyn ? (1.0f / 3.0f) : 0.44721359549995793f;
+
+    for (int t = 0; t < T; ++t) {
+        const float x = cur[static_cast<size_t>(t) * C + c];
+        float acc = fmaf(h0, sw.x, fmaf(h1, sw.y, fmaf(h2, sw.z, x * sw.w)));
+        if (has_dyn) {
+            const float* dt = dyn_taps + (static_cast<size_t>(t) * n_heads + hd) * 4;
+            acc = fmaf(x, dt[0], fmaf(h2, dt[1], fmaf(h1, dt[2], fmaf(h0, dt[3], acc))));
+        }
+        const float y = (x + acc) * scale;
+        if constexpr (ADD_OUT) {
+            out[static_cast<size_t>(t) * C + c] += y;
+        } else {
+            out[static_cast<size_t>(t) * C + c] = y;
+        }
+        h0 = h1;
+        h1 = h2;
+        h2 = x;
+        if (hist_trace != nullptr) {
+            float* tr = hist_trace + static_cast<size_t>(t) * (3 * static_cast<size_t>(C));
+            tr[0 * C + c] = h0;
+            tr[1 * C + c] = h1;
+            tr[2 * C + c] = h2;
+        }
+    }
+    history[0 * C + c] = h0;
+    history[1 * C + c] = h1;
+    history[2 * C + c] = h2;
+}
+
+// Fused K+V ShortConv-4 step/seq: blockIdx.z == 0 -> K, blockIdx.z == 1 -> V (halves launches!).
+__global__ void __launch_bounds__(256) k_sconv4_kv_step_slots(
+    const float* __restrict__ k_cur, const float* __restrict__ k_w, const float* __restrict__ k_dyn,
+    float* const* __restrict__ k_hist_ptrs, float* __restrict__ k_out,
+    const float* __restrict__ v_cur, const float* __restrict__ v_w, const float* __restrict__ v_dyn,
+    float* const* __restrict__ v_hist_ptrs, float* __restrict__ v_out,
+    int B, int C, int n_heads) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    const int b = blockIdx.y;
+    if (c >= C || b >= B) return;
+    const bool is_v = (blockIdx.z != 0u);
+    const float* cur = is_v ? v_cur : k_cur;
+    const float* static_w = is_v ? v_w : k_w;
+    const float* dyn_taps = is_v ? v_dyn : k_dyn;
+    float* hist = (is_v ? v_hist_ptrs : k_hist_ptrs)[b];
+    float* out = is_v ? v_out : k_out;
+
+    const float h0 = hist[0 * C + c];
+    const float h1 = hist[1 * C + c];
+    const float h2 = hist[2 * C + c];
+    const float x = cur[static_cast<size_t>(b) * C + c];
+    const float4 sw = reinterpret_cast<const float4*>(static_w)[c];
+    float acc = fmaf(h0, sw.x, fmaf(h1, sw.y, fmaf(h2, sw.z, x * sw.w)));
+    float scale = 0.44721359549995793f;
+    if (dyn_taps != nullptr && n_heads > 0) {
+        const int hd = c / (C / n_heads);
+        const float* dt = dyn_taps + (static_cast<size_t>(b) * n_heads + hd) * 4;
+        acc = fmaf(x, dt[0], fmaf(h2, dt[1], fmaf(h1, dt[2], fmaf(h0, dt[3], acc))));
+        scale = 1.0f / 3.0f;
+    }
+    out[static_cast<size_t>(b) * C + c] = (x + acc) * scale;
+    hist[0 * C + c] = h1;
+    hist[1 * C + c] = h2;
+    hist[2 * C + c] = x;
+}
+
+__global__ void __launch_bounds__(256) k_sconv4_kv_seq(
+    const float* __restrict__ k_cur, const float* __restrict__ k_w, const float* __restrict__ k_dyn,
+    float* __restrict__ k_hist, float* __restrict__ k_trace, float* __restrict__ k_out,
+    const float* __restrict__ v_cur, const float* __restrict__ v_w, const float* __restrict__ v_dyn,
+    float* __restrict__ v_hist, float* __restrict__ v_trace, float* __restrict__ v_out,
+    int T, int C, int n_heads) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= C) return;
+    const bool is_v = (blockIdx.y != 0u);
+    const float* cur = is_v ? v_cur : k_cur;
+    const float* static_w = is_v ? v_w : k_w;
+    const float* dyn_taps = is_v ? v_dyn : k_dyn;
+    float* history = is_v ? v_hist : k_hist;
+    float* hist_trace = is_v ? v_trace : k_trace;
+    float* out = is_v ? v_out : k_out;
 
     float h0 = history[0 * C + c];
     float h1 = history[1 * C + c];
@@ -1930,6 +2231,31 @@ int tki_attn_res_mix_multi(tki_block_ptrs12_t bp, int n_blocks,
     return static_cast<int>(hipGetLastError());
 }
 
+int tki_attn_res_mix3(tki_block_ptrs12_t bp, int n_blocks,
+                      const float* cur, const float* queries,
+                      tki_mut_fptr3_t out_ptrs, tki_fptr3_t norm_w,
+                      int M, int D, float rms_eps, void* stream) {
+    if (M <= 0 || D <= 0) return 0;
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    if (norm_w.p[0] != nullptr) {
+        hipLaunchKernelGGL((k_attn_res_mix3<true>), dim3(static_cast<unsigned>(M)), dim3(256), 0, s,
+                           bp, n_blocks, cur, queries, out_ptrs, norm_w, M, D, rms_eps);
+    } else {
+        hipLaunchKernelGGL((k_attn_res_mix3<false>), dim3(static_cast<unsigned>(M)), dim3(256), 0, s,
+                           bp, n_blocks, cur, queries, out_ptrs, norm_w, M, D, rms_eps);
+    }
+    return static_cast<int>(hipGetLastError());
+}
+
+int tki_rmsnorm3(tki_mut_fptr3_t out_ptrs, tki_fptr3_t norm_w,
+                 int M, int D, float rms_eps, void* stream) {
+    if (M <= 0 || D <= 0) return 0;
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    hipLaunchKernelGGL(k_rmsnorm3, dim3(3, static_cast<unsigned>(M)), dim3(256), 0, s,
+                       out_ptrs, norm_w, M, D, rms_eps);
+    return static_cast<int>(hipGetLastError());
+}
+
 int tki_loop_ctrl_step(const float* cur, const float* msg_base,
                        int msg_stride_ch, int msg_ch,
                        const void* w_down, const void* w_gain, const void* w_forget,
@@ -2002,8 +2328,19 @@ int tki_sconv4_step_slots(const float* cur, const float* static_w, const float* 
     if (B <= 0 || C <= 0) return 0;
     hipStream_t s = static_cast<hipStream_t>(stream);
     dim3 grid(static_cast<unsigned>((C + 255) / 256), static_cast<unsigned>(B));
-    hipLaunchKernelGGL(k_sconv4_step_slots, grid, dim3(256), 0, s,
+    hipLaunchKernelGGL((k_sconv4_step_slots_t<false>), grid, dim3(256), 0, s,
                        cur, static_w, dyn_taps, history_ptrs, out, B, C, n_heads);
+    return static_cast<int>(hipGetLastError());
+}
+
+int tki_sconv4_step_slots_add(const float* cur, const float* static_w, const float* dyn_taps,
+                              float* const* history_ptrs, float* accum,
+                              int B, int C, int n_heads, void* stream) {
+    if (B <= 0 || C <= 0) return 0;
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    dim3 grid(static_cast<unsigned>((C + 255) / 256), static_cast<unsigned>(B));
+    hipLaunchKernelGGL((k_sconv4_step_slots_t<true>), grid, dim3(256), 0, s,
+                       cur, static_w, dyn_taps, history_ptrs, accum, B, C, n_heads);
     return static_cast<int>(hipGetLastError());
 }
 
@@ -2019,8 +2356,47 @@ int tki_sconv4_seq_trace(const float* cur, const float* static_w, const float* d
     if (T <= 0 || C <= 0) return 0;
     hipStream_t s = static_cast<hipStream_t>(stream);
     dim3 grid(static_cast<unsigned>((C + 255) / 256));
-    hipLaunchKernelGGL(k_sconv4_seq, grid, dim3(256), 0, s,
+    hipLaunchKernelGGL((k_sconv4_seq_t<false>), grid, dim3(256), 0, s,
                        cur, static_w, dyn_taps, history, hist_trace, out, T, C, n_heads);
+    return static_cast<int>(hipGetLastError());
+}
+
+int tki_sconv4_seq_trace_add(const float* cur, const float* static_w, const float* dyn_taps,
+                             float* history, float* hist_trace, float* accum,
+                             int T, int C, int n_heads, void* stream) {
+    if (T <= 0 || C <= 0) return 0;
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    dim3 grid(static_cast<unsigned>((C + 255) / 256));
+    hipLaunchKernelGGL((k_sconv4_seq_t<true>), grid, dim3(256), 0, s,
+                       cur, static_w, dyn_taps, history, hist_trace, accum, T, C, n_heads);
+    return static_cast<int>(hipGetLastError());
+}
+
+int tki_sconv4_kv_step_slots(const float* k_cur, const float* k_w, const float* k_dyn,
+                             float* const* k_hist_ptrs, float* k_out,
+                             const float* v_cur, const float* v_w, const float* v_dyn,
+                             float* const* v_hist_ptrs, float* v_out,
+                             int B, int C, int n_heads, void* stream) {
+    if (B <= 0 || C <= 0) return 0;
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    dim3 grid(static_cast<unsigned>((C + 255) / 256), static_cast<unsigned>(B), 2u);
+    hipLaunchKernelGGL(k_sconv4_kv_step_slots, grid, dim3(256), 0, s,
+                       k_cur, k_w, k_dyn, k_hist_ptrs, k_out,
+                       v_cur, v_w, v_dyn, v_hist_ptrs, v_out, B, C, n_heads);
+    return static_cast<int>(hipGetLastError());
+}
+
+int tki_sconv4_kv_seq_trace(const float* k_cur, const float* k_w, const float* k_dyn,
+                            float* k_hist, float* k_trace, float* k_out,
+                            const float* v_cur, const float* v_w, const float* v_dyn,
+                            float* v_hist, float* v_trace, float* v_out,
+                            int T, int C, int n_heads, void* stream) {
+    if (T <= 0 || C <= 0) return 0;
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    dim3 grid(static_cast<unsigned>((C + 255) / 256), 2u);
+    hipLaunchKernelGGL(k_sconv4_kv_seq, grid, dim3(256), 0, s,
+                       k_cur, k_w, k_dyn, k_hist, k_trace, k_out,
+                       v_cur, v_w, v_dyn, v_hist, v_trace, v_out, T, C, n_heads);
     return static_cast<int>(hipGetLastError());
 }
 
