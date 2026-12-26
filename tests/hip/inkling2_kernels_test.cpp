@@ -1881,6 +1881,314 @@ static void test_tree_spec_kernels() {
     }
 }
 
+static void test_fv51_verify_and_bench() {
+    // Parity + optional TALUS_BENCH_FV51=1 GPU-event microbenchmark across m=1..32!
+    auto make_bytes = [](size_t n, uint32_t seed) {
+        std::vector<uint8_t> out(n);
+        uint32_t s = seed;
+        for (size_t i = 0; i < n; ++i) { s = s * 1664525u + 1013904223u; out[i] = uint8_t(s >> 24); }
+        return out;
+    };
+    auto to_half_vec = [](const std::vector<float>& v) {
+        std::vector<uint16_t> h(v.size());
+        for (size_t i = 0; i < v.size(); ++i) {
+            __half hv = __float2half(v[i]);
+            std::memcpy(&h[i], &hv, 2);
+        }
+        return h;
+    };
+    const int d = 2304, q_dim = 3072, kv_dim = 1024, rel_dim = 384;
+    auto mk_nf4 = [&](int in_c, int out_c, uint32_t seed) {
+        const int g = in_c / 128, rbs = out_c / 32;
+        std::vector<uint8_t> pay = make_bytes(size_t(rbs) * g * 128 * 16, seed);
+        std::vector<uint16_t> sc = to_half_vec(make_vec(rbs * g * 32, seed + 1, 0.25f));
+        return std::make_pair(std::move(pay), std::move(sc));
+    };
+    auto [qp, qsc]   = mk_nf4(d, q_dim, 901);
+    auto [ogp, ogsc] = mk_nf4(d, q_dim, 903);
+    auto [rp, rsc]   = mk_nf4(d, rel_dim, 905);
+    auto [kp, ksc]   = mk_nf4(d, kv_dim, 907);
+    auto [vp, vsc]   = mk_nf4(d, kv_dim, 909);
+    auto [op, osc]   = mk_nf4(q_dim, d, 911);
+    auto q_ea = to_half_vec(make_vec(q_dim * 32, 913, 0.15f));
+    auto o_ea = to_half_vec(make_vec(d * 32, 915, 0.15f));
+
+    const int max_m = 32;
+    auto x2304 = to_half_vec(make_vec(3 * max_m * d, 920, 0.35f));
+    auto x3072 = to_half_vec(make_vec(max_m * q_dim, 921, 0.35f));
+    auto et    = make_vec(max_m * 32, 922, 0.25f);
+
+    auto alloc_cp = [](const auto& vec) {
+        void* p = nullptr;
+        CHECK_HIP(hipMalloc(&p, vec.size() * sizeof(vec[0])));
+        CHECK_HIP(hipMemcpy(p, vec.data(), vec.size() * sizeof(vec[0]), hipMemcpyHostToDevice));
+        return p;
+    };
+    void *dqp = alloc_cp(qp), *dqsc = alloc_cp(qsc);
+    void *dogp = alloc_cp(ogp), *dogsc = alloc_cp(ogsc);
+    void *drp = alloc_cp(rp), *drsc = alloc_cp(rsc);
+    void *dkp = alloc_cp(kp), *dksc = alloc_cp(ksc);
+    void *dvp = alloc_cp(vp), *dvsc = alloc_cp(vsc);
+    void *dop = alloc_cp(op), *dosc = alloc_cp(osc);
+    void *dqea = alloc_cp(q_ea), *doea = alloc_cp(o_ea);
+    void *dx2 = alloc_cp(x2304), *dx3 = alloc_cp(x3072), *det = alloc_cp(et);
+
+    float *dq, *dog, *dr, *dk, *dv, *do_out;
+    float *dq_ref, *dog_ref, *dr_ref, *dk_ref, *dv_ref, *do_ref;
+    CHECK_HIP(hipMalloc(&dq, max_m * q_dim * 4));     CHECK_HIP(hipMalloc(&dq_ref, max_m * q_dim * 4));
+    CHECK_HIP(hipMalloc(&dog, max_m * q_dim * 4));    CHECK_HIP(hipMalloc(&dog_ref, max_m * q_dim * 4));
+    CHECK_HIP(hipMalloc(&dr, max_m * rel_dim * 4));   CHECK_HIP(hipMalloc(&dr_ref, max_m * rel_dim * 4));
+    CHECK_HIP(hipMalloc(&dk, max_m * kv_dim * 4));    CHECK_HIP(hipMalloc(&dk_ref, max_m * kv_dim * 4));
+    CHECK_HIP(hipMalloc(&dv, max_m * kv_dim * 4));    CHECK_HIP(hipMalloc(&dv_ref, max_m * kv_dim * 4));
+    CHECK_HIP(hipMalloc(&do_out, max_m * d * 4));     CHECK_HIP(hipMalloc(&do_ref, max_m * d * 4));
+
+    // Reference via 1-row calls (exact baseline!) for all m=0..31
+    for (int r = 0; r < max_m; ++r) {
+        auto* xr_r = static_cast<const uint16_t*>(dx2) + size_t(r) * d;
+        auto* x3_r = static_cast<const uint16_t*>(dx3) + size_t(r) * q_dim;
+        auto* et_r = static_cast<const float*>(det) + size_t(r) * 32;
+        CHECK_HIP(hipError_t(tki_fv51_attn_qkv_nf4(
+            dqp, dqsc, dogp, dogsc, drp, drsc, dkp, dksc, dvp, dvsc,
+            dqea, et_r, xr_r,
+            dq_ref + size_t(r) * q_dim, dog_ref + size_t(r) * q_dim,
+            dr_ref + size_t(r) * rel_dim, dk_ref + size_t(r) * kv_dim,
+            dv_ref + size_t(r) * kv_dim, 1, 3, 0, 0, nullptr)));
+        CHECK_HIP(hipError_t(tki_fv51_nf4_g128(
+            dop, dosc, x3_r, do_ref + size_t(r) * d, doea, et_r,
+            nullptr, 0, 1, q_dim, d, d, nullptr)));
+    }
+    CHECK_HIP(hipDeviceSynchronize());
+
+    std::vector<float> hq_ref(max_m * q_dim), hog_ref(max_m * q_dim), hr_ref(max_m * rel_dim);
+    std::vector<float> hk_ref(max_m * kv_dim), hv_ref(max_m * kv_dim), ho_ref(max_m * d);
+    CHECK_HIP(hipMemcpy(hq_ref.data(), dq_ref, hq_ref.size() * 4, hipMemcpyDeviceToHost));
+    CHECK_HIP(hipMemcpy(hog_ref.data(), dog_ref, hog_ref.size() * 4, hipMemcpyDeviceToHost));
+    CHECK_HIP(hipMemcpy(hr_ref.data(), dr_ref, hr_ref.size() * 4, hipMemcpyDeviceToHost));
+    CHECK_HIP(hipMemcpy(hk_ref.data(), dk_ref, hk_ref.size() * 4, hipMemcpyDeviceToHost));
+    CHECK_HIP(hipMemcpy(hv_ref.data(), dv_ref, hv_ref.size() * 4, hipMemcpyDeviceToHost));
+    CHECK_HIP(hipMemcpy(ho_ref.data(), do_ref, ho_ref.size() * 4, hipMemcpyDeviceToHost));
+
+    float worst_qkv = 0.0f, worst_o = 0.0f;
+    for (int m : {1, 2, 3, 4, 5, 8, 12, 16, 23, 32}) {
+        CHECK_HIP(hipError_t(tki_fv51_attn_qkv_nf4(
+            dqp, dqsc, dogp, dogsc, drp, drsc, dkp, dksc, dvp, dvsc,
+            dqea, static_cast<const float*>(det), dx2,
+            dq, dog, dr, dk, dv, m, 3, 0, 0, nullptr)));
+        CHECK_HIP(hipError_t(tki_fv51_nf4_g128(
+            dop, dosc, dx3, do_out, doea, static_cast<const float*>(det),
+            nullptr, 0, m, q_dim, d, d, nullptr)));
+        CHECK_HIP(hipDeviceSynchronize());
+        std::vector<float> hq(m * q_dim), hog(m * q_dim), hr(m * rel_dim), hk(m * kv_dim), hv(m * kv_dim), ho(m * d);
+        CHECK_HIP(hipMemcpy(hq.data(), dq, hq.size() * 4, hipMemcpyDeviceToHost));
+        CHECK_HIP(hipMemcpy(hog.data(), dog, hog.size() * 4, hipMemcpyDeviceToHost));
+        CHECK_HIP(hipMemcpy(hr.data(), dr, hr.size() * 4, hipMemcpyDeviceToHost));
+        CHECK_HIP(hipMemcpy(hk.data(), dk, hk.size() * 4, hipMemcpyDeviceToHost));
+        CHECK_HIP(hipMemcpy(hv.data(), dv, hv.size() * 4, hipMemcpyDeviceToHost));
+        CHECK_HIP(hipMemcpy(ho.data(), do_out, ho.size() * 4, hipMemcpyDeviceToHost));
+        auto slice_diff = [](const std::vector<float>& got, const std::vector<float>& ref) {
+            float mx = 0.0f;
+            for (size_t i = 0; i < got.size(); ++i) mx = std::max(mx, std::fabs(got[i] - ref[i]));
+            return mx;
+        };
+        float dm = std::max({slice_diff(hq, hq_ref), slice_diff(hog, hog_ref), slice_diff(hr, hr_ref),
+                             slice_diff(hk, hk_ref), slice_diff(hv, hv_ref)});
+        float do_d = slice_diff(ho, ho_ref);
+        worst_qkv = std::max(worst_qkv, dm);
+        worst_o = std::max(worst_o, do_d);
+        if (dm > 3e-2f || do_d > 3e-2f) {
+            std::fprintf(stderr, "fv51_nf4_verify(m=%d) FAIL: qkv=%.3e o=%.3e\n", m, dm, do_d);
+            std::exit(35);
+        }
+    }
+    std::printf("fv51_nf4_verify(m=1..32): qkv_diff=%.3e  o_diff=%.3e\n", worst_qkv, worst_o);
+
+    // Realistic 128-expert Trellis MoE parity across r=4..8 and cnt=1,2,3,4,5,7,8,11!
+    const int n_exp = 128;
+    const uint32_t r_cycle[5] = {4u, 5u, 6u, 7u, 8u};
+    std::vector<uint4> meta(n_exp);
+    size_t gu_tot = 0, dn_tot = 0;
+    for (int e = 0; e < n_exp; ++e) {
+        uint32_t r_gu = r_cycle[e % 5];
+        uint32_t r_dn = r_cycle[(e + 2) % 5];
+        meta[e] = make_uint4(r_gu, r_dn, static_cast<uint32_t>(gu_tot), static_cast<uint32_t>(dn_tot));
+        gu_tot += size_t(72) * 4u * size_t(r_gu * 576u);
+        dn_tot += size_t(72) * 2u * size_t(r_dn * 576u);
+    }
+    // Fill payload deterministically using fast LCG (total ~145 MB, matches real 1 layer!)
+    std::vector<uint8_t> gu_pay(gu_tot), dn_pay(dn_tot);
+    {
+        uint32_t st = 0x12345678u;
+        uint32_t* p = reinterpret_cast<uint32_t*>(gu_pay.data());
+        for (size_t i = 0; i < gu_tot / 4; ++i) { st = st * 1664525u + 1013904223u; p[i] = st; }
+        uint32_t* q = reinterpret_cast<uint32_t*>(dn_pay.data());
+        for (size_t i = 0; i < dn_tot / 4; ++i) { st = st * 1664525u + 1013904223u; q[i] = st; }
+    }
+    auto gu_al = to_half_vec(make_vec(n_exp * d, 930, 0.15f));
+    auto dn_al = to_half_vec(make_vec(n_exp * d, 931, 0.15f));
+    auto cb    = to_half_vec(make_vec(1024 * 4, 932, 0.5f));
+    auto dn_rot_h = to_half_vec(make_vec(max_m * 8 * 1152, 933, 0.3f));
+
+    void *d_gup = alloc_cp(gu_pay), *d_dnp = alloc_cp(dn_pay);
+    void *d_gual = alloc_cp(gu_al), *d_dnal = alloc_cp(dn_al);
+    void *d_meta = alloc_cp(meta), *d_cb = alloc_cp(cb), *d_dnr = alloc_cp(dn_rot_h);
+
+    // Parity test at m=16 (128 routes with skewed counts 1,2,3,4,5,7,8,11!)
+    {
+        const int m = 16, top_k = 8, n_routes = m * top_k;
+        std::vector<int32_t> rids(n_routes);
+        std::vector<float> rw(n_routes);
+        // Skewed realistic distribution hitting cnt = 1, 2, 3, 4, 5, 7, 8, 11 across r=4..8!
+        const int counts[] = {11, 8, 7, 5, 4, 4, 3, 3, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2};
+        int cur = 0, exp_i = 0;
+        for (int c : counts) {
+            for (int k = 0; k < c && cur < n_routes; ++k) rids[cur++] = exp_i;
+            exp_i += 3;
+        }
+        while (cur < n_routes) { rids[cur++] = exp_i; exp_i = (exp_i + 1) % n_exp; }
+        for (int i = 0; i < n_routes; ++i) rw[i] = 0.05f + 0.02f * float(i % 8);
+        // Shuffle across tokens so each token has 8 distinct-ish experts
+        std::vector<int32_t> rids_shuf(n_routes);
+        for (int i = 0; i < n_routes; ++i) rids_shuf[(i * 7) % n_routes] = rids[i];
+
+        int32_t *d_rids, *d_off, *d_idx;
+        float *d_rw, *d_ew, *d_gu_grp, *d_gu_ref, *d_dn_ref, *d_mout_grp, *d_mout_ref;
+        CHECK_HIP(hipMalloc(&d_rids, n_routes * 4));
+        CHECK_HIP(hipMalloc(&d_rw, n_routes * 4));
+        CHECK_HIP(hipMalloc(&d_off, (n_exp + 1) * 4));
+        CHECK_HIP(hipMalloc(&d_idx, n_routes * 4));
+        CHECK_HIP(hipMalloc(&d_ew, n_routes * 4));
+        CHECK_HIP(hipMalloc(&d_gu_grp, n_routes * d * 4));
+        CHECK_HIP(hipMalloc(&d_gu_ref, n_routes * d * 4));
+        CHECK_HIP(hipMalloc(&d_dn_ref, n_routes * d * 4));
+        CHECK_HIP(hipMalloc(&d_mout_grp, m * d * 4));
+        CHECK_HIP(hipMalloc(&d_mout_ref, m * d * 4));
+        CHECK_HIP(hipMemcpy(d_rids, rids_shuf.data(), n_routes * 4, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_rw, rw.data(), n_routes * 4, hipMemcpyHostToDevice));
+
+        CHECK_HIP(hipError_t(tki_moe_group_tokens(d_rids, d_rw, d_off, d_idx, d_ew, m, top_k, n_exp, nullptr)));
+        CHECK_HIP(hipError_t(tki_fv51_moe_gu_grouped(d_gup, d_gual, d_meta, d_off, d_idx, dx2, d_cb, d_gu_grp, n_exp, nullptr)));
+        CHECK_HIP(hipError_t(tki_fv51_moe_gu_wmma(d_gup, d_gual, d_meta, d_off, d_idx, dx2, d_cb, d_gu_ref, n_exp, nullptr)));
+        CHECK_HIP(hipMemset(d_mout_grp, 0, m * d * 4));
+        CHECK_HIP(hipMemset(d_mout_ref, 0, m * d * 4));
+        CHECK_HIP(hipError_t(tki_fv51_moe_dn_grouped(d_dnp, d_dnal, d_meta, d_off, d_idx, d_ew, d_dnr, d_cb, d_mout_grp, n_exp, nullptr)));
+        CHECK_HIP(hipError_t(tki_fv51_moe_dn_wmma(d_dnp, d_dnal, d_meta, d_off, d_idx, d_ew, d_dnr, d_cb, d_mout_ref, n_exp, nullptr)));
+        CHECK_HIP(hipDeviceSynchronize());
+
+        std::vector<float> h1(n_routes * d), h2(n_routes * d);
+        CHECK_HIP(hipMemcpy(h1.data(), d_gu_grp, h1.size() * 4, hipMemcpyDeviceToHost));
+        CHECK_HIP(hipMemcpy(h2.data(), d_gu_ref, h2.size() * 4, hipMemcpyDeviceToHost));
+        float dgu = max_abs_diff(h1, h2);
+        std::vector<float> m1(m * d), m2(m * d);
+        CHECK_HIP(hipMemcpy(m1.data(), d_mout_grp, m1.size() * 4, hipMemcpyDeviceToHost));
+        CHECK_HIP(hipMemcpy(m2.data(), d_mout_ref, m2.size() * 4, hipMemcpyDeviceToHost));
+        float ddn = max_abs_diff(m1, m2);
+        std::printf("fv51_moe_grouped(skew16): gu_diff=%.3e  dn_diff=%.3e\n", dgu, ddn);
+        if (dgu > 1e-3f || ddn > 1e-3f) std::exit(36);
+
+        CHECK_HIP(hipFree(d_rids)); CHECK_HIP(hipFree(d_rw));
+        CHECK_HIP(hipFree(d_off)); CHECK_HIP(hipFree(d_idx)); CHECK_HIP(hipFree(d_ew));
+        CHECK_HIP(hipFree(d_gu_grp)); CHECK_HIP(hipFree(d_gu_ref)); CHECK_HIP(hipFree(d_dn_ref));
+        CHECK_HIP(hipFree(d_mout_grp)); CHECK_HIP(hipFree(d_mout_ref));
+    }
+
+    if (std::getenv("TALUS_BENCH_FV51") != nullptr) {
+        std::printf("\n=== FV51 GPU-event microbenchmark (48-visit equivalent ms) ===\n");
+        std::printf("  m | qkv_nf4 |  o_proj | moe_gu  | moe_dn  | sum_48v\n");
+        hipEvent_t e0, e1;
+        CHECK_HIP(hipEventCreate(&e0));
+        CHECK_HIP(hipEventCreate(&e1));
+        int32_t *d_rids, *d_off, *d_idx;
+        float *d_rw, *d_ew, *d_gu_o, *d_dn_o, *d_mout;
+        CHECK_HIP(hipMalloc(&d_rids, max_m * 8 * 4));
+        CHECK_HIP(hipMalloc(&d_rw, max_m * 8 * 4));
+        CHECK_HIP(hipMalloc(&d_off, (n_exp + 1) * 4));
+        CHECK_HIP(hipMalloc(&d_idx, max_m * 8 * 4));
+        CHECK_HIP(hipMalloc(&d_ew, max_m * 8 * 4));
+        CHECK_HIP(hipMalloc(&d_gu_o, max_m * 8 * d * 4));
+        CHECK_HIP(hipMalloc(&d_dn_o, max_m * 8 * d * 4));
+        CHECK_HIP(hipMalloc(&d_mout, max_m * d * 4));
+
+        const int iters = 20;
+        auto time48 = [&](auto fn) -> float {
+            for (int i = 0; i < 4; ++i) fn();
+            CHECK_HIP(hipDeviceSynchronize());
+            CHECK_HIP(hipEventRecord(e0, nullptr));
+            for (int i = 0; i < iters; ++i) fn();
+            CHECK_HIP(hipEventRecord(e1, nullptr));
+            CHECK_HIP(hipEventSynchronize(e1));
+            float ms = 0.0f;
+            CHECK_HIP(hipEventElapsedTime(&ms, e0, e1));
+            return (ms / float(iters)) * 48.0f;
+        };
+
+        for (int m : {1, 2, 4, 6, 8, 12, 16, 32}) {
+            // Realistic Zipf-like routing (~42 unique experts at m=8, ~66 at m=16, ~89 at m=32)
+            std::vector<int32_t> rids(m * 8);
+            std::vector<float> rw(m * 8, 0.125f);
+            uint32_t rng = 0x9E3779B9u ^ uint32_t(m * 131);
+            for (int t = 0; t < m; ++t) {
+                bool used[128] = {};
+                for (int k = 0; k < 8; ++k) {
+                    int e = 0;
+                    do {
+                        rng = rng * 1664525u + 1013904223u;
+                        float u = float((rng >> 8) & 0xFFFFu) / 65536.0f;
+                        // Mild power-law skew matching real Neutrino-2 routing
+                        e = std::min(127, int(128.0f * std::pow(u, 1.35f)));
+                    } while (used[e]);
+                    used[e] = true;
+                    rids[t * 8 + k] = e;
+                }
+            }
+            CHECK_HIP(hipMemcpy(d_rids, rids.data(), m * 8 * 4, hipMemcpyHostToDevice));
+            CHECK_HIP(hipMemcpy(d_rw, rw.data(), m * 8 * 4, hipMemcpyHostToDevice));
+            CHECK_HIP(hipError_t(tki_moe_group_tokens(d_rids, d_rw, d_off, d_idx, d_ew, m, 8, n_exp, nullptr)));
+            CHECK_HIP(hipDeviceSynchronize());
+
+            float t_qkv = time48([&]() {
+                (void)tki_fv51_attn_qkv_nf4(dqp, dqsc, dogp, dogsc, drp, drsc, dkp, dksc, dvp, dvsc,
+                                            dqea, static_cast<const float*>(det), dx2,
+                                            dq, dog, dr, dk, dv, m, 3, 0, 0, nullptr);
+            });
+            float t_o = time48([&]() {
+                (void)tki_fv51_nf4_g128(dop, dosc, dx3, do_out, doea, static_cast<const float*>(det),
+                                        nullptr, 0, m, q_dim, d, d, nullptr);
+            });
+            float t_gu = time48([&]() {
+                if (m == 1) {
+                    (void)tki_fv51_moe_gu(d_gup, d_gual, d_meta, d_rids, dx2, d_cb, d_gu_o, 1, 8, nullptr);
+                } else {
+                    (void)tki_fv51_moe_gu_grouped(d_gup, d_gual, d_meta, d_off, d_idx, dx2, d_cb, d_gu_o, n_exp, nullptr);
+                }
+            });
+            float t_dn = time48([&]() {
+                if (m == 1) {
+                    (void)tki_fv51_moe_dn(d_dnp, d_dnal, d_meta, d_rids, d_dnr, d_cb, d_dn_o, 8, nullptr);
+                } else {
+                    (void)hipMemsetAsync(d_mout, 0, m * d * 4, nullptr);
+                    (void)tki_fv51_moe_dn_grouped(d_dnp, d_dnal, d_meta, d_off, d_idx, d_ew, d_dnr, d_cb, d_mout, n_exp, nullptr);
+                }
+            });
+            std::printf(" %2d | %6.2fms | %6.2fms | %6.2fms | %6.2fms | %6.2fms\n",
+                        m, t_qkv, t_o, t_gu, t_dn, t_qkv + t_o + t_gu + t_dn);
+        }
+        CHECK_HIP(hipEventDestroy(e0)); CHECK_HIP(hipEventDestroy(e1));
+        CHECK_HIP(hipFree(d_rids)); CHECK_HIP(hipFree(d_rw));
+        CHECK_HIP(hipFree(d_off)); CHECK_HIP(hipFree(d_idx)); CHECK_HIP(hipFree(d_ew));
+        CHECK_HIP(hipFree(d_gu_o)); CHECK_HIP(hipFree(d_dn_o)); CHECK_HIP(hipFree(d_mout));
+    }
+
+    CHECK_HIP(hipFree(dqp)); CHECK_HIP(hipFree(dqsc)); CHECK_HIP(hipFree(dogp)); CHECK_HIP(hipFree(dogsc));
+    CHECK_HIP(hipFree(drp)); CHECK_HIP(hipFree(drsc)); CHECK_HIP(hipFree(dkp)); CHECK_HIP(hipFree(dksc));
+    CHECK_HIP(hipFree(dvp)); CHECK_HIP(hipFree(dvsc)); CHECK_HIP(hipFree(dop)); CHECK_HIP(hipFree(dosc));
+    CHECK_HIP(hipFree(dqea)); CHECK_HIP(hipFree(doea)); CHECK_HIP(hipFree(dx2)); CHECK_HIP(hipFree(dx3)); CHECK_HIP(hipFree(det));
+    CHECK_HIP(hipFree(dq)); CHECK_HIP(hipFree(dq_ref)); CHECK_HIP(hipFree(dog)); CHECK_HIP(hipFree(dog_ref));
+    CHECK_HIP(hipFree(dr)); CHECK_HIP(hipFree(dr_ref)); CHECK_HIP(hipFree(dk)); CHECK_HIP(hipFree(dk_ref));
+    CHECK_HIP(hipFree(dv)); CHECK_HIP(hipFree(dv_ref)); CHECK_HIP(hipFree(do_out)); CHECK_HIP(hipFree(do_ref));
+    CHECK_HIP(hipFree(d_gup)); CHECK_HIP(hipFree(d_dnp)); CHECK_HIP(hipFree(d_gual)); CHECK_HIP(hipFree(d_dnal));
+    CHECK_HIP(hipFree(d_meta)); CHECK_HIP(hipFree(d_cb)); CHECK_HIP(hipFree(d_dnr));
+}
+
 int main() {
     if (tki_abi_version() != TKI_ABI_VERSION) {
         std::fprintf(stderr, "ABI mismatch\n");
@@ -1891,6 +2199,7 @@ int main() {
     test_route_situ_nvfp4();
     test_fv51_kernels();
     test_tree_spec_kernels();
+    test_fv51_verify_and_bench();
     std::printf("inkling2_kernels_test: ALL PASS\n");
     return 0;
 }

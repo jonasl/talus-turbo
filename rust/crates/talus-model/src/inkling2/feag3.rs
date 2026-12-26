@@ -30,7 +30,7 @@ use crate::inkling2::ffi::{check_tki, Tki};
 use crate::inkling2::fv51::Fv51GlobalWeights;
 
 pub const FEAG3_MAGIC: &[u8; 8] = b"FEAG3M01";
-pub const FEAG3_MAX_DRAFT_K: usize = 7;
+pub const FEAG3_MAX_DRAFT_K: usize = 12;
 
 /// Stochastic draft batch for lossless Leviathan rejection sampling (`temperature > 0`):
 /// each step carries its drawn target token ID and its sparse sorted `(target_tok_id, q_prob)`
@@ -544,12 +544,12 @@ impl Feag3Runtime {
             .ok()
             .and_then(|v| v.trim().parse::<f64>().ok())
             .filter(|v| v.is_finite() && *v >= 0.0)
-            .unwrap_or(0.60);
+            .unwrap_or(0.50);
         let samp_stop_thr = std::env::var("TALUS_FEAG_SAMP_STOP")
             .ok()
             .and_then(|v| v.trim().parse::<f64>().ok())
             .filter(|v| v.is_finite() && *v >= 0.0)
-            .unwrap_or(0.50);
+            .unwrap_or(0.40);
         let use_graphs = !std::env::var_os("TALUS_INKLING2_GRAPH")
             .is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off"));
 
@@ -680,11 +680,11 @@ impl Feag3Runtime {
             .and_then(|v| v.get(slot).copied())
             .unwrap_or(0.85);
         if ema >= 0.72 {
-            7
+            10
         } else if ema >= 0.45 {
-            4
+            6
         } else {
-            2
+            3
         }
     }
 
@@ -1804,7 +1804,7 @@ impl Feag3Runtime {
 
         // On weak roots, fall back to plain decode unless combined top-2 mass rescues root acceptance.
         if skip_conf0 > 0.0 && p1 < skip_conf0 {
-            if !(want_branch2 && (p1 + p2) >= 0.72) {
+            if !(want_branch2 && (p1 + p2) >= 0.65) {
                 return Ok(SpecTree::default());
             }
         }
@@ -1925,9 +1925,10 @@ impl Feag3Runtime {
             }
         }
 
+        const T0_MS: f32 = 20.5;
         let b1_nodes = tokens.len();
         let b1_exp: f32 = node_prob.iter().sum();
-        let b1_tps = b1_exp / (28.5 + dt_ms * (b1_nodes - 1) as f32);
+        let b1_tps = b1_exp / (T0_MS + dt_ms * (b1_nodes - 1) as f32);
         let rescued_weak_root = skip_conf0 > 0.0 && p1 < skip_conf0;
 
         // Skip Branch 2 drafting completely if even `p2` alone cannot beat `b1_tps` (every
@@ -2039,11 +2040,11 @@ impl Feag3Runtime {
             }
             return Ok(raw_tree);
         }
-        let pruned = raw_tree.prune_ev_optimal(28.5, dt_ms, cap);
+        let pruned = raw_tree.prune_ev_optimal(T0_MS, dt_ms, cap);
         let pruned_exp: f32 = pruned.node_prob.iter().sum();
-        let pruned_tps = pruned_exp / (28.5 + dt_ms * (pruned.len() - 1) as f32);
+        let pruned_tps = pruned_exp / (T0_MS + dt_ms * (pruned.len() - 1) as f32);
         if rescued_weak_root {
-            if !pruned.is_chain() && pruned_tps > 0.045 {
+            if !pruned.is_chain() && pruned_tps > 0.055 {
                 Ok(pruned)
             } else {
                 Ok(SpecTree::default())

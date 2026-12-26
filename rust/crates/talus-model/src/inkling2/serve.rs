@@ -458,6 +458,7 @@ struct TreeSpecCfg {
     max_nodes: usize,
     branch_p2_thr: f32,
     dt_ms: f32,
+    greedy_skip0: f32,
 }
 
 impl TreeSpecCfg {
@@ -477,24 +478,30 @@ impl TreeSpecCfg {
         let max_nodes = std::env::var("TALUS_INKLING2_TREE_MAX")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(8)
+            .unwrap_or(12)
             .clamp(2, 16);
         let branch_p2_thr = std::env::var("TALUS_INKLING2_TREE_P2")
             .ok()
             .and_then(|v| v.trim().parse::<f32>().ok())
             .filter(|v| v.is_finite() && *v > 0.0 && *v < 1.0)
-            .unwrap_or(0.30);
+            .unwrap_or(0.25);
         let dt_ms = std::env::var("TALUS_INKLING2_TREE_DT")
             .ok()
             .and_then(|v| v.trim().parse::<f32>().ok())
             .filter(|v| v.is_finite() && *v > 0.0)
-            .unwrap_or(6.2);
+            .unwrap_or(3.6);
+        let greedy_skip0 = std::env::var("TALUS_FEAG_GREEDY_SKIP")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0 && *v <= 1.0)
+            .unwrap_or(0.38);
         Self {
             enabled_greedy: enabled,
             enabled_sampled,
             max_nodes,
             branch_p2_thr,
             dt_ms,
+            greedy_skip0,
         }
     }
 }
@@ -1315,6 +1322,11 @@ fn run_inkling2_decode_round(
                     (a.ignore_eos, a.eos_ids.clone())
                 };
                 let tree_cap = (max_copy_d + 1).min(tree_cfg.max_nodes);
+                let skip0 = if conf_thr > 0.0 {
+                    tree_cfg.greedy_skip0
+                } else {
+                    0.0
+                };
                 if !is_sampled && use_feag_tree && tree_cap >= 3 {
                     if let Ok(Some(tree)) = eng.draft_feag_tree_greedy(
                         s,
@@ -1322,7 +1334,7 @@ fn run_inkling2_decode_round(
                         pos0,
                         tree_cap,
                         conf_thr,
-                        if conf_thr > 0.0 { 0.50 } else { 0.0 },
+                        skip0,
                         tree_cfg.branch_p2_thr,
                         tree_cfg.dt_ms,
                         ign_eos,
@@ -1342,20 +1354,14 @@ fn run_inkling2_decode_round(
                         }
                     }
                 } else if let Ok(Some((ds_ids, confs))) = eng.draft_dspark(
-                    s,
-                    anchor,
-                    pos0,
-                    max_feag_d,
-                    conf_thr,
-                    if conf_thr > 0.0 { 0.50 } else { 0.0 },
-                    ign_eos,
-                    &eos_ref,
+                    s, anchor, pos0, max_feag_d, conf_thr, skip0, ign_eos, &eos_ref,
                 ) {
                     let k = ds_ids.len().min(max_feag_d);
                     let keep = cp_rule.keep(&confs, k, is_sampled);
                     let skip_low_conf = cp_rule.cuts(is_sampled)
                         && keep <= 1
-                        && confs.first().copied().unwrap_or(1.0) < 0.50;
+                        && skip0 > 0.0
+                        && confs.first().copied().unwrap_or(1.0) < skip0;
                     drafts.clear();
                     if skip_low_conf {
                         if let Some(ref dr) = eng.dspark {
@@ -2402,6 +2408,11 @@ pub fn run(argv: &[String], parse_ids: fn(&str) -> std::result::Result<Vec<i32>,
             } else {
                 let cp_rule = ConfPrefix::from_env("INKLING2");
                 let conf_thr = cp_rule.thr[0];
+                let skip0 = if conf_thr > 0.0 {
+                    tree_cfg.greedy_skip0
+                } else {
+                    0.0
+                };
                 if use_feag_tree && tree_cap >= 3 {
                     match eng.draft_feag_tree_greedy(
                         0,
@@ -2409,7 +2420,7 @@ pub fn run(argv: &[String], parse_ids: fn(&str) -> std::result::Result<Vec<i32>,
                         pos0,
                         tree_cap,
                         conf_thr,
-                        if conf_thr > 0.0 { 0.50 } else { 0.0 },
+                        skip0,
                         tree_cfg.branch_p2_thr,
                         tree_cfg.dt_ms,
                         false,
@@ -2436,16 +2447,9 @@ pub fn run(argv: &[String], parse_ids: fn(&str) -> std::result::Result<Vec<i32>,
                         }
                     }
                 } else {
-                    let (ds_ids, confs) = match eng.draft_dspark(
-                        0,
-                        anchor,
-                        pos0,
-                        max_d,
-                        conf_thr,
-                        if conf_thr > 0.0 { 0.50 } else { 0.0 },
-                        false,
-                        &eos_ids,
-                    ) {
+                    let (ds_ids, confs) = match eng
+                        .draft_dspark(0, anchor, pos0, max_d, conf_thr, skip0, false, &eos_ids)
+                    {
                         Ok(Some(v)) => v,
                         Ok(None) => (Vec::new(), Vec::new()),
                         Err(e) => {
@@ -2457,7 +2461,8 @@ pub fn run(argv: &[String], parse_ids: fn(&str) -> std::result::Result<Vec<i32>,
                     let keep = cp_rule.keep(&confs, k, false);
                     let skip_low_conf = cp_rule.cuts(false)
                         && keep <= 1
-                        && confs.first().copied().unwrap_or(1.0) < 0.50;
+                        && skip0 > 0.0
+                        && confs.first().copied().unwrap_or(1.0) < skip0;
                     if skip_low_conf {
                         if let Some(ref dr) = eng.dspark {
                             dr.record_outcome(0, 0, 1);

@@ -3826,9 +3826,9 @@ impl Inkling2Engine {
                             ),
                             "fv51_r51_qkv_2304",
                         )?;
-                        // 2. Attention projections: direct RDNA 3.5 FP16 WMMA for prefill (n_tok >= 32),
-                        //    or fused NF4/NF5 kernels for decode & verify!
-                        if n_tok >= 32 {
+                        // 2. Attention projections: direct RDNA 3.5 FP16 WMMA for prefill (n_tok > 32),
+                        //    or fused NF4/NF5 (register 1r/4r/8r + BM=16/32 WMMA) for decode & verify!
+                        if n_tok > 32 {
                             // Try async XDNA2 NPU offload for og_proj (3x1024 = 3072 cols) FIRST so it
                             // overlaps 100% with GPU q/rel/k/v + sconv4 + qkvr + kv_store!
                             if prefill_seq.is_some() && !all_logits {
@@ -4551,7 +4551,7 @@ impl Inkling2Engine {
                             ),
                             "fv51_r51_3072",
                         )?;
-                        if n_tok >= 32 {
+                        if n_tok > 32 {
                             let mut o_npu_done = false;
                             if prefill_seq.is_some() && !all_logits {
                                 if let Some(ref npu) = eng.fv51_npu {
