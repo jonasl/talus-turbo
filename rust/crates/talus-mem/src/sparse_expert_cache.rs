@@ -21,11 +21,12 @@ pub const DEFAULT_EXPERT_MIN_FREE_MIB: u64 = 4096;
 /// File-to-VMM expert loading strategy (controls Linux page-cache double-buffering on Strix Halo).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ExpertIoMode {
-    /// Default: `pread` + `posix_fadvise(POSIX_FADV_DONTNEED)` (tries `O_DIRECT` when aligned),
-    /// keeping experts solely in VMM without double-buffering in the OS page cache.
+    /// Default: `pread` + `posix_fadvise(POSIX_FADV_DONTNEED)`, keeping experts solely in VMM
+    /// without double-buffering in the OS page cache across any filesystem.
     #[default]
     Auto,
-    /// `O_DIRECT` sector-aligned `pread` into a reusable staging buffer -> H2D copy.
+    /// `O_DIRECT` 4 KiB-aligned `pread` into a reusable staging buffer (with automatic fallback
+    /// to buffered `pread` + `POSIX_FADV_DONTNEED` when the filesystem rejects `O_DIRECT`).
     Direct,
     /// Regular `pread` followed by `posix_fadvise(POSIX_FADV_DONTNEED)`.
     Pread,
@@ -307,6 +308,23 @@ impl SparseLayer {
         self.chunk_refs.iter().filter(|&&r| r > 0).count() as u64 * g
     }
 
+    fn unmapped_bytes_for_expert(&self, expert: usize) -> u64 {
+        if self.resident[expert] {
+            return 0;
+        }
+        let g = self.gran as u64;
+        let (b0, b1) = self.expert_byte_span(expert);
+        let vc0 = (b0 / g) as usize;
+        let vc1 = b1.div_ceil(g) as usize;
+        let mut new_chunks = 0u64;
+        for vc in vc0..vc1 {
+            if self.chunk_refs[vc] == 0 {
+                new_chunks += 1;
+            }
+        }
+        new_chunks * g
+    }
+
     fn map_expert(&mut self, expert: usize) -> Result<(), String> {
         if self.resident[expert] {
             return Ok(());
@@ -373,6 +391,7 @@ impl SparseLayer {
 pub struct SparseVmmExpertCache {
     layers: Vec<SparseLayer>,
     config: ExpertCacheConfig,
+    mem_probe: Box<dyn crate::probe::HostMemProbe>,
     stamp_clock: u64,
     hits: u64,
     misses: u64,
@@ -441,12 +460,37 @@ impl SparseVmmExpertCache {
         Ok(Self {
             layers,
             config,
+            mem_probe: Box::new(crate::probe::LinuxProcMemProbe::new()),
             stamp_clock: 0,
             hits: 0,
             misses: 0,
             evictions: 0,
             staging: vec![0u8; max_blob],
         })
+    }
+
+    /// Replaces the host memory probe used for `config.min_free_mib` enforcement.
+    pub fn set_mem_probe(&mut self, probe: Box<dyn crate::probe::HostMemProbe>) {
+        self.mem_probe = probe;
+    }
+
+    /// Evicts coldest unpinned experts when mapping `need_bytes` would push host `MemAvailable`
+    /// below `config.min_free_mib`. Returns the eviction report (zero when headroom suffices).
+    pub fn enforce_min_free(&mut self, need_bytes: u64) -> EvictReport {
+        if !self.config.evict || self.config.min_free_mib == 0 || need_bytes == 0 {
+            return EvictReport::default();
+        }
+        let Ok(avail) = self.mem_probe.mem_available_bytes() else {
+            return EvictReport::default();
+        };
+        let floor = self.config.min_free_mib.saturating_mul(1 << 20);
+        let deficit = floor
+            .saturating_add(need_bytes)
+            .saturating_sub(avail as u64);
+        if deficit == 0 {
+            return EvictReport::default();
+        }
+        self.evict_coldest(deficit)
     }
 
     #[inline]
@@ -513,6 +557,10 @@ impl SparseVmmExpertCache {
                 self.staging.resize(blob_len, 0);
             }
             source.read_into(layer, e, &mut self.staging[..blob_len])?;
+            let need_bytes = self.layers[layer].unmapped_bytes_for_expert(e);
+            if need_bytes > 0 {
+                self.enforce_min_free(need_bytes);
+            }
             self.layers[layer].map_expert(e)?;
             let (exp_off, exp_len) = self.layers[layer].expert_byte_span(e);
             let copy_len = blob_len.min(exp_len as usize);
@@ -626,13 +674,240 @@ impl SparseVmmExpertCache {
     }
 }
 
+#[cfg(unix)]
+const DIRECT_ALIGN: usize = 4096;
+
+#[cfg(unix)]
+struct AlignedBuf {
+    ptr: *mut u8,
+    cap: usize,
+}
+
+#[cfg(unix)]
+// SAFETY: owns its heap allocation exclusively; never aliased across threads without `&mut`.
+unsafe impl Send for AlignedBuf {}
+
+#[cfg(unix)]
+impl AlignedBuf {
+    fn new() -> Self {
+        Self {
+            ptr: std::ptr::null_mut(),
+            cap: 0,
+        }
+    }
+
+    fn ensure(&mut self, len: usize) -> Result<&mut [u8], std::io::Error> {
+        extern "C" {
+            fn posix_memalign(out: *mut *mut c_void, align: usize, size: usize) -> i32;
+            fn free(ptr: *mut c_void);
+        }
+        if len == 0 {
+            return Ok(&mut []);
+        }
+        let aligned = len.next_multiple_of(DIRECT_ALIGN);
+        if aligned > self.cap {
+            let mut p: *mut c_void = std::ptr::null_mut();
+            let rc = unsafe { posix_memalign(&mut p, DIRECT_ALIGN, aligned) };
+            if rc != 0 || p.is_null() {
+                return Err(std::io::Error::from_raw_os_error(rc));
+            }
+            if !self.ptr.is_null() {
+                unsafe { free(self.ptr.cast()) };
+            }
+            self.ptr = p.cast::<u8>();
+            self.cap = aligned;
+        }
+        Ok(unsafe { std::slice::from_raw_parts_mut(self.ptr, aligned) })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for AlignedBuf {
+    fn drop(&mut self) {
+        extern "C" {
+            fn free(ptr: *mut c_void);
+        }
+        if !self.ptr.is_null() {
+            unsafe { free(self.ptr.cast()) };
+        }
+    }
+}
+
+#[cfg(unix)]
+struct DirectFd(i32);
+
+#[cfg(unix)]
+impl Drop for DirectFd {
+    fn drop(&mut self) {
+        extern "C" {
+            fn close(fd: i32) -> i32;
+        }
+        if self.0 >= 0 {
+            unsafe {
+                let _ = close(self.0);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn open_direct_fd(path: &std::path::Path) -> Option<DirectFd> {
+    use std::os::unix::ffi::OsStrExt;
+    const O_RDONLY: i32 = 0;
+    const O_DIRECT: i32 = 0o40000;
+    const O_CLOEXEC: i32 = 0o2000000;
+    extern "C" {
+        fn open(pathname: *const std::os::raw::c_char, flags: i32, ...) -> i32;
+    }
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let fd = unsafe { open(c_path.as_ptr(), O_RDONLY | O_DIRECT | O_CLOEXEC) };
+    if fd >= 0 {
+        return Some(DirectFd(fd));
+    }
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        let err = std::io::Error::last_os_error();
+        eprintln!(
+            "expert-io: O_DIRECT open failed for {} ({err}); falling back to pread + POSIX_FADV_DONTNEED",
+            path.display()
+        );
+    }
+    None
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn open_direct_fd(_path: &std::path::Path) -> Option<DirectFd> {
+    None
+}
+
+#[cfg(unix)]
+fn pread_direct_exact(
+    fd: i32,
+    aligned_buf: &mut AlignedBuf,
+    off: u64,
+    blob_b: usize,
+    dst: &mut [u8],
+) -> Result<(), std::io::Error> {
+    extern "C" {
+        fn pread(fd: i32, buf: *mut c_void, count: usize, offset: i64) -> isize;
+    }
+    const EINTR: i32 = 4;
+    if blob_b == 0 {
+        return Ok(());
+    }
+    let align = DIRECT_ALIGN as u64;
+    let aligned_off = off & !(align - 1);
+    let lead = (off - aligned_off) as usize;
+    let need_end = lead + blob_b;
+    let aligned_len = need_end.next_multiple_of(DIRECT_ALIGN);
+    let buf = aligned_buf.ensure(aligned_len)?;
+    let mut got = 0usize;
+    while got < aligned_len {
+        let n = unsafe {
+            pread(
+                fd,
+                buf.as_mut_ptr().add(got).cast(),
+                aligned_len - got,
+                (aligned_off + got as u64) as i64,
+            )
+        };
+        if n < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(EINTR) {
+                continue;
+            }
+            return Err(err);
+        }
+        if n == 0 {
+            break;
+        }
+        got += n as usize;
+    }
+    if got < need_end {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "short O_DIRECT pread",
+        ));
+    }
+    dst[..blob_b].copy_from_slice(&buf[lead..need_end]);
+    Ok(())
+}
+
+struct ReaderSlot {
+    file: std::fs::File,
+    #[cfg(unix)]
+    direct_fd: Option<DirectFd>,
+    #[cfg(unix)]
+    aligned_buf: AlignedBuf,
+    drop_page_cache: bool,
+}
+
+impl ReaderSlot {
+    fn open(path: &std::path::Path, io: ExpertIoMode, tag: &str) -> Result<Self, String> {
+        let file = std::fs::File::open(path)
+            .map_err(|e| format!("{tag}: open {}: {e}", path.display()))?;
+        #[cfg(unix)]
+        let direct_fd = if matches!(io, ExpertIoMode::Direct) {
+            open_direct_fd(path)
+        } else {
+            None
+        };
+        #[cfg(unix)]
+        let drop_page_cache = direct_fd.is_none() && !matches!(io, ExpertIoMode::Mmap);
+        #[cfg(not(unix))]
+        let drop_page_cache = !matches!(io, ExpertIoMode::Mmap);
+        Ok(Self {
+            file,
+            #[cfg(unix)]
+            direct_fd,
+            #[cfg(unix)]
+            aligned_buf: AlignedBuf::new(),
+            drop_page_cache,
+        })
+    }
+
+    #[cfg(unix)]
+    fn read_exact_at(
+        &mut self,
+        off: u64,
+        blob_b: usize,
+        dst: &mut [u8],
+        ctx: &str,
+    ) -> Result<(), String> {
+        use std::os::unix::fs::FileExt;
+        const EINVAL: i32 = 22;
+        if let Some(ref dfd) = self.direct_fd {
+            match pread_direct_exact(dfd.0, &mut self.aligned_buf, off, blob_b, dst) {
+                Ok(()) => return Ok(()),
+                Err(e) if e.raw_os_error() == Some(EINVAL) => {
+                    // Filesystem rejected O_DIRECT alignment at read time; downgrade permanently
+                    // to buffered pread + POSIX_FADV_DONTNEED so subsequent reads succeed cleanly.
+                    eprintln!(
+                        "expert-io: O_DIRECT pread returned EINVAL ({ctx}); falling back to pread + POSIX_FADV_DONTNEED"
+                    );
+                    self.direct_fd = None;
+                    self.drop_page_cache = true;
+                }
+                Err(e) => return Err(format!("{ctx}: O_DIRECT pread: {e}")),
+            }
+        }
+        self.file
+            .read_exact_at(&mut dst[..blob_b], off)
+            .map_err(|e| format!("{ctx}: pread: {e}"))?;
+        if self.drop_page_cache {
+            fadvise_dontneed(&self.file, off, blob_b);
+        }
+        Ok(())
+    }
+}
+
 /// Multi-shard file-backed [`ExpertSource`] reading `(layer, expert)` blobs via `pread` +
-/// optional `POSIX_FADV_DONTNEED` (for single- or multi-shard GGUF files).
+/// optional `POSIX_FADV_DONTNEED`, or `O_DIRECT` (with aligned staging buffer and fallback)
+/// when `io == ExpertIoMode::Direct`.
 pub struct ShardedExpertSource {
-    files: Vec<std::fs::File>,
+    readers: Vec<ReaderSlot>,
     /// Per-layer `(shard_idx, base_file_offset, n_experts, expert_bytes)`.
     layout: Vec<(usize, u64, usize, usize)>,
-    drop_page_cache: bool,
 }
 
 impl ShardedExpertSource {
@@ -641,18 +916,11 @@ impl ShardedExpertSource {
         layout: Vec<(usize, u64, usize, usize)>,
         io: ExpertIoMode,
     ) -> Result<Self, String> {
-        let mut files = Vec::with_capacity(shard_paths.len());
+        let mut readers = Vec::with_capacity(shard_paths.len());
         for p in shard_paths {
-            let f = std::fs::File::open(p)
-                .map_err(|e| format!("ShardedExpertSource: open {}: {e}", p.display()))?;
-            files.push(f);
+            readers.push(ReaderSlot::open(p, io, "ShardedExpertSource")?);
         }
-        let drop_page_cache = !matches!(io, ExpertIoMode::Mmap);
-        Ok(Self {
-            files,
-            layout,
-            drop_page_cache,
-        })
+        Ok(Self { readers, layout })
     }
 }
 
@@ -671,7 +939,6 @@ impl ExpertSource for ShardedExpertSource {
 
     #[cfg(unix)]
     fn read_into(&mut self, layer: usize, expert: usize, dst: &mut [u8]) -> Result<(), String> {
-        use std::os::unix::fs::FileExt;
         let &(shard_idx, base_off, n_exp, blob_b) = self
             .layout
             .get(layer)
@@ -685,17 +952,17 @@ impl ExpertSource for ShardedExpertSource {
                 dst.len()
             ));
         }
-        let file = self
-            .files
-            .get(shard_idx)
+        let reader = self
+            .readers
+            .get_mut(shard_idx)
             .ok_or_else(|| format!("ShardedExpertSource: shard {shard_idx} out of range"))?;
         let off = base_off.saturating_add((expert as u64) * (blob_b as u64));
-        file.read_exact_at(&mut dst[..blob_b], off)
-            .map_err(|e| format!("ShardedExpertSource: pread ({layer}, {expert}): {e}"))?;
-        if self.drop_page_cache {
-            fadvise_dontneed(file, off, blob_b);
-        }
-        Ok(())
+        reader.read_exact_at(
+            off,
+            blob_b,
+            dst,
+            &format!("ShardedExpertSource ({layer}, {expert})"),
+        )
     }
 
     #[cfg(not(unix))]
@@ -764,13 +1031,13 @@ pub fn fadvise_dontneed(file: &std::fs::File, offset: u64, len: usize) {
 pub fn fadvise_dontneed(_file: &std::fs::File, _offset: u64, _len: usize) {}
 
 /// Simple file-backed [`ExpertSource`] reading `(layer, expert)` blobs via `pread` +
-/// optional `POSIX_FADV_DONTNEED` (`ExpertIoMode::Auto` / `Pread` / `Direct`).
+/// optional `POSIX_FADV_DONTNEED`, or `O_DIRECT` (with aligned staging buffer and fallback)
+/// when `io == ExpertIoMode::Direct`.
 /// Supports both fixed-stride and variable-bitrate per-expert spans.
 pub struct FileExpertSource {
-    file: std::fs::File,
+    reader: ReaderSlot,
     /// Per-layer list of `(absolute_file_offset, byte_len)` for each expert.
     spans: Vec<Vec<(u64, usize)>>,
-    drop_page_cache: bool,
 }
 
 impl FileExpertSource {
@@ -802,14 +1069,8 @@ impl FileExpertSource {
         spans: Vec<Vec<(u64, usize)>>,
         io: ExpertIoMode,
     ) -> Result<Self, String> {
-        let file = std::fs::File::open(path)
-            .map_err(|e| format!("FileExpertSource: open {}: {e}", path.display()))?;
-        let drop_page_cache = !matches!(io, ExpertIoMode::Mmap);
-        Ok(Self {
-            file,
-            spans,
-            drop_page_cache,
-        })
+        let reader = ReaderSlot::open(path, io, "FileExpertSource")?;
+        Ok(Self { reader, spans })
     }
 }
 
@@ -831,7 +1092,6 @@ impl ExpertSource for FileExpertSource {
 
     #[cfg(unix)]
     fn read_into(&mut self, layer: usize, expert: usize, dst: &mut [u8]) -> Result<(), String> {
-        use std::os::unix::fs::FileExt;
         let &(off, blob_b) = self
             .spans
             .get(layer)
@@ -843,13 +1103,12 @@ impl ExpertSource for FileExpertSource {
                 dst.len()
             ));
         }
-        self.file
-            .read_exact_at(&mut dst[..blob_b], off)
-            .map_err(|e| format!("FileExpertSource: pread ({layer}, {expert}): {e}"))?;
-        if self.drop_page_cache {
-            fadvise_dontneed(&self.file, off, blob_b);
-        }
-        Ok(())
+        self.reader.read_exact_at(
+            off,
+            blob_b,
+            dst,
+            &format!("FileExpertSource ({layer}, {expert})"),
+        )
     }
 
     #[cfg(not(unix))]
@@ -937,5 +1196,90 @@ mod tests {
         assert_eq!(l.unmap_expert(0), 0); // chunk still held by expert 1
         assert_eq!(l.chunk_refs, vec![1]);
         assert!(!l.resident[0] && l.resident[1]);
+    }
+
+    #[test]
+    fn enforce_min_free_evicts_coldest_unpinned_experts() {
+        let gran = 2usize << 20;
+        let mk_layer = |stamp0: u64, stamp1: u64, pins: i32| SparseLayer {
+            n_experts: 2,
+            spans: vec![(0, gran as u64), (gran as u64, gran as u64)],
+            stride: gran,
+            vmm: VmmRange::default(),
+            gran,
+            chunk_refs: vec![1, 1],
+            resident: vec![true, true],
+            stamps: vec![stamp0, stamp1],
+            last_used: Instant::now(),
+            pins,
+        };
+        let cfg = ExpertCacheConfig {
+            min_free_mib: 100,
+            min_slots: 1,
+            evict: true,
+            ..ExpertCacheConfig::default()
+        };
+        let probe = crate::probe::MockMemProbe::new(105 << 20);
+        let mut cache = SparseVmmExpertCache {
+            layers: vec![
+                mk_layer(10, 40, 0), // layer 0: unpinned, expert 0 coldest
+                mk_layer(1, 2, 1),   // layer 1: pinned (must survive even though older)
+            ],
+            config: cfg,
+            mem_probe: Box::new(probe.clone()),
+            stamp_clock: 50,
+            hits: 0,
+            misses: 0,
+            evictions: 0,
+            staging: Vec::new(),
+        };
+
+        // Headroom 105 MiB vs floor 100 MiB + 2 MiB need = 102 MiB -> no eviction.
+        assert_eq!(cache.enforce_min_free(2 << 20).bytes, 0);
+
+        // Drop available to 99 MiB: need 2 MiB -> deficit = 100 + 2 - 99 = 3 MiB -> 2 chunks (4 MiB).
+        probe.set_available_bytes(99 << 20);
+        let rep = cache.enforce_min_free(2 << 20);
+        assert_eq!(rep.slots, 2);
+        assert_eq!(rep.bytes, 4 << 20);
+        // Layer 0 evicted; pinned layer 1 untouched.
+        assert!(!cache.layers[0].resident[0] && !cache.layers[0].resident[1]);
+        assert!(cache.layers[1].resident[0] && cache.layers[1].resident[1]);
+    }
+
+    #[test]
+    fn direct_and_sharded_expert_source_round_trip_unaligned() {
+        let dir = std::path::PathBuf::from("/tmp/opencode")
+            .join(format!("talus_direct_io_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("experts.bin");
+        let data: Vec<u8> = (0..(16384 + 333)).map(|i| (i * 37 % 251) as u8).collect();
+        std::fs::write(&path, &data).unwrap();
+
+        // Variable unaligned spans tested under both Auto (pread+fadvise) and Direct (O_DIRECT/fallback).
+        let spans = vec![vec![(123u64, 517usize), (4090u64, 5000usize)]];
+        for mode in [ExpertIoMode::Auto, ExpertIoMode::Direct] {
+            let mut src = FileExpertSource::open_variable(&path, spans.clone(), mode).unwrap();
+            let mut out = vec![0u8; 5000];
+            src.read_into(0, 0, &mut out[..517]).unwrap();
+            assert_eq!(&out[..517], &data[123..123 + 517]);
+            src.read_into(0, 1, &mut out[..5000]).unwrap();
+            assert_eq!(&out[..5000], &data[4090..4090 + 5000]);
+        }
+
+        // ShardedExpertSource reading fixed-stride unaligned offset with Direct mode.
+        let mut sh = ShardedExpertSource::open(
+            std::slice::from_ref(&path),
+            vec![(0, 777u64, 3, 1500)],
+            ExpertIoMode::Direct,
+        )
+        .unwrap();
+        let mut out = vec![0u8; 1500];
+        sh.read_into(0, 2, &mut out).unwrap();
+        let s = 777 + 2 * 1500;
+        assert_eq!(&out, &data[s..s + 1500]);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
