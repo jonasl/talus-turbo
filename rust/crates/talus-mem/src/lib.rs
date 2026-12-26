@@ -45,9 +45,9 @@ pub use probe::{
     MeminfoStats, MemoryProbePaths, MemorySource, MockMemProbe, ProcMemFigures,
 };
 pub use sparse_expert_cache::{
-    fadvise_dontneed, parse_expert_cache_arg, ExpertCacheConfig, ExpertCacheMode, ExpertCacheStats,
-    ExpertIoMode, ExpertSource, FileExpertSource, SparseVmmExpertCache,
-    DEFAULT_EXPERT_MIN_FREE_MIB,
+    fadvise_dontneed, parse_expert_cache_arg, AnyExpertSource, ExpertCacheConfig, ExpertCacheMode,
+    ExpertCacheStats, ExpertIoMode, ExpertSource, FileExpertSource, ShardedExpertSource,
+    SparseVmmExpertCache, DEFAULT_EXPERT_MIN_FREE_MIB,
 };
 
 /// Crate identifier.

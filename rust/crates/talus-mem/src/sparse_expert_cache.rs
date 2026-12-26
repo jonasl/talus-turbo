@@ -626,7 +626,118 @@ impl SparseVmmExpertCache {
     }
 }
 
-/// Hints the kernel to drop page-cache pages for `[offset, offset + len)` after copying an expert
+/// Multi-shard file-backed [`ExpertSource`] reading `(layer, expert)` blobs via `pread` +
+/// optional `POSIX_FADV_DONTNEED` (for single- or multi-shard GGUF files).
+pub struct ShardedExpertSource {
+    files: Vec<std::fs::File>,
+    /// Per-layer `(shard_idx, base_file_offset, n_experts, expert_bytes)`.
+    layout: Vec<(usize, u64, usize, usize)>,
+    drop_page_cache: bool,
+}
+
+impl ShardedExpertSource {
+    pub fn open(
+        shard_paths: &[std::path::PathBuf],
+        layout: Vec<(usize, u64, usize, usize)>,
+        io: ExpertIoMode,
+    ) -> Result<Self, String> {
+        let mut files = Vec::with_capacity(shard_paths.len());
+        for p in shard_paths {
+            let f = std::fs::File::open(p)
+                .map_err(|e| format!("ShardedExpertSource: open {}: {e}", p.display()))?;
+            files.push(f);
+        }
+        let drop_page_cache = !matches!(io, ExpertIoMode::Mmap);
+        Ok(Self {
+            files,
+            layout,
+            drop_page_cache,
+        })
+    }
+}
+
+impl ExpertSource for ShardedExpertSource {
+    fn n_layers(&self) -> usize {
+        self.layout.len()
+    }
+
+    fn n_experts(&self) -> usize {
+        self.layout.first().map_or(0, |&(_, _, n, _)| n)
+    }
+
+    fn blob_bytes(&self, layer: usize, _expert: usize) -> usize {
+        self.layout.get(layer).map_or(0, |&(_, _, _, b)| b)
+    }
+
+    #[cfg(unix)]
+    fn read_into(&mut self, layer: usize, expert: usize, dst: &mut [u8]) -> Result<(), String> {
+        use std::os::unix::fs::FileExt;
+        let &(shard_idx, base_off, n_exp, blob_b) = self
+            .layout
+            .get(layer)
+            .ok_or_else(|| format!("ShardedExpertSource: layer {layer} out of range"))?;
+        if expert >= n_exp {
+            return Err(format!("ShardedExpertSource: expert {expert} >= {n_exp}"));
+        }
+        if dst.len() < blob_b {
+            return Err(format!(
+                "ShardedExpertSource: buffer {} < blob {blob_b}",
+                dst.len()
+            ));
+        }
+        let file = self
+            .files
+            .get(shard_idx)
+            .ok_or_else(|| format!("ShardedExpertSource: shard {shard_idx} out of range"))?;
+        let off = base_off.saturating_add((expert as u64) * (blob_b as u64));
+        file.read_exact_at(&mut dst[..blob_b], off)
+            .map_err(|e| format!("ShardedExpertSource: pread ({layer}, {expert}): {e}"))?;
+        if self.drop_page_cache {
+            fadvise_dontneed(file, off, blob_b);
+        }
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    fn read_into(&mut self, _layer: usize, _expert: usize, _dst: &mut [u8]) -> Result<(), String> {
+        Err("ShardedExpertSource requires unix pread".into())
+    }
+}
+
+/// Unified enum wrapping either single-file or multi-shard file-backed expert sources.
+pub enum AnyExpertSource {
+    Single(FileExpertSource),
+    Sharded(ShardedExpertSource),
+}
+
+impl ExpertSource for AnyExpertSource {
+    fn n_layers(&self) -> usize {
+        match self {
+            Self::Single(s) => s.n_layers(),
+            Self::Sharded(s) => s.n_layers(),
+        }
+    }
+    fn n_experts(&self) -> usize {
+        match self {
+            Self::Single(s) => s.n_experts(),
+            Self::Sharded(s) => s.n_experts(),
+        }
+    }
+    fn blob_bytes(&self, layer: usize, expert: usize) -> usize {
+        match self {
+            Self::Single(s) => s.blob_bytes(layer, expert),
+            Self::Sharded(s) => s.blob_bytes(layer, expert),
+        }
+    }
+    fn read_into(&mut self, layer: usize, expert: usize, dst: &mut [u8]) -> Result<(), String> {
+        match self {
+            Self::Single(s) => s.read_into(layer, expert, dst),
+            Self::Sharded(s) => s.read_into(layer, expert, dst),
+        }
+    }
+}
+
+/// Hint the kernel to drop page-cache pages for `[offset, offset + len)` after copying an expert
 /// into VMM so unified LPDDR5X systems do not double-buffer cold experts in the OS page cache.
 #[cfg(unix)]
 pub fn fadvise_dontneed(file: &std::fs::File, offset: u64, len: usize) {
