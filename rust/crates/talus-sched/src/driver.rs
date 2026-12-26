@@ -230,6 +230,14 @@ pub trait EngineCore {
     fn exact_coalesce_window(&self) -> Option<(Duration, Duration)> {
         None
     }
+    /// Returns `true` if `tok` is an EOS/stop token for `slot` (respecting per-request
+    /// `ignore_eos`), used during exact-hit coalescing flush.
+    fn is_slot_eos(&self, _slot: &DriverSlot<Self::SlotState>, _tok: i32) -> bool {
+        false
+    }
+    /// Informs cores with a separate [`SlotId::Main`] lane whether it is currently active
+    /// before eviction or shrink callbacks run.
+    fn sync_main_active(&mut self, _active: bool) {}
     /// Returns `(cells, free, main, slots, kv_mib)` for the `POOL` wire gauge.
     fn pool_report(&self) -> (u64, u64, u64, Vec<u64>, u64);
     /// Total live KV token count across sessions.
@@ -1135,6 +1143,7 @@ impl<E: EngineCore> BatchedEngineBackend for BatchedEngineDriver<E> {
     }
 
     fn evict_idle(&mut self, now: Instant, out: &mut dyn Write) -> io::Result<()> {
+        self.core.sync_main_active(self.main_slot.is_some());
         let busy = self.busy_mask();
         for s in self.core.evict_idle(now, &busy) {
             write_bevict_line(out, s)?;
@@ -1187,6 +1196,7 @@ impl<E: EngineCore> BatchedEngineBackend for BatchedEngineDriver<E> {
                 }
             }
             SlotCommand::Evict => {
+                self.core.sync_main_active(self.main_slot.is_some());
                 let busy = self.busy_mask();
                 let (is_busy, evicted, vrow) = self.core.evict_now(&busy);
                 for s in evicted {
@@ -1204,6 +1214,7 @@ impl<E: EngineCore> BatchedEngineBackend for BatchedEngineDriver<E> {
                 target_bytes,
                 classes,
             } => {
+                self.core.sync_main_active(self.main_slot.is_some());
                 let busy = self.busy_mask();
                 let (freed, avail, evicted, vrow) = self.core.shrink(target_bytes, classes, &busy);
                 if let Some(v) = vrow {
@@ -1293,7 +1304,7 @@ impl<E: EngineCore> BatchedEngineBackend for BatchedEngineDriver<E> {
                     let mut st = self.slots[idx].take().unwrap();
                     let tok = st.exact_tok.take();
                     flushed = true;
-                    let hit_eos = false;
+                    let hit_eos = tok.is_some_and(|t| self.core.is_slot_eos(&st, t));
                     self.settle_first_token(
                         st,
                         FirstTokenOutcome {
@@ -1518,6 +1529,7 @@ mod tests {
         chunk_size: usize,
         reuse_next: usize,
         exact_next: Option<i32>,
+        eos_tok: Option<i32>,
         pending_vis: Vec<VisionPollOutcome<Vec<i32>>>,
     }
 
@@ -1531,6 +1543,7 @@ mod tests {
                 chunk_size: 4,
                 reuse_next: 0,
                 exact_next: None,
+                eos_tok: None,
                 pending_vis: Vec::new(),
             }
         }
@@ -1557,6 +1570,10 @@ mod tests {
 
         fn exact_coalesce_window(&self) -> Option<(Duration, Duration)> {
             self.coalesce
+        }
+
+        fn is_slot_eos(&self, _slot: &DriverSlot<Self::SlotState>, tok: i32) -> bool {
+            self.eos_tok == Some(tok)
         }
 
         fn pool_report(&self) -> (u64, u64, u64, Vec<u64>, u64) {
@@ -1722,6 +1739,20 @@ mod tests {
         assert!(out.contains("BPT 0 42\n"), "{out}");
         assert!(out.contains("BPDONE 0 3 0.0 0.0 length 3 0\n"), "{out}");
         assert!(out.contains("BPADMIT 0 0\n"), "{out}");
+
+        // Exact hit matching EOS closes with stop + BPADMIT 0 even when max_new > 1.
+        let mut eos_core = MockCore::new(2);
+        eos_core.reuse_next = 3;
+        eos_core.exact_next = Some(99);
+        eos_core.eos_tok = Some(99);
+        eos_core.coalesce = Some((Duration::from_millis(1), Duration::from_millis(2)));
+        let eos_out = run_script(eos_core, &["BPREFILL 0 8 1,2,3", "QUIT"]);
+        assert!(eos_out.contains("BPT 0 99\n"), "{eos_out}");
+        assert!(
+            eos_out.contains("BPDONE 0 3 0.0 0.0 stop 3 0\n"),
+            "{eos_out}"
+        );
+        assert!(eos_out.contains("BPADMIT 0 0\n"), "{eos_out}");
     }
 
     #[test]
