@@ -36,7 +36,7 @@ pub use telemetry::{
     write_bevict_line, write_bp_err_line, write_bpadmit_line, write_bpdone_line, write_bpp_line,
     write_bpresume_line, write_bpt_line, write_bt_line, write_evict_reply, write_mem_line,
     write_pool_line, write_shrunk_line, write_slot_err_line, write_vms_line, write_vrow_line,
-    BatchDraftStats, BatchPrefillDoneStats,
+    BatchDraftStats, BatchPrefillDoneStats, FinishReason,
 };
 pub use vision_worker::{AsyncVisionWorker, LruRowCache, RowBuf};
 
@@ -631,31 +631,37 @@ pub fn write_ready_line(out: &mut dyn Write, ctx: i32) -> std::io::Result<()> {
 }
 
 /// Emits `RESUME <reuse>\n` and flushes `out`.
-pub fn write_resume_line(out: &mut dyn Write, reuse: usize) -> std::io::Result<()> {
+pub fn write_resume_line(out: &mut (impl Write + ?Sized), reuse: usize) -> std::io::Result<()> {
     writeln!(out, "RESUME {reuse}")?;
     out.flush()
 }
 
-/// Emits `PP <done> <fresh> <ms:.0> <tok_per_s:.1>\n` and flushes `out`.
+/// Emits `PP <done_fresh> <total_prompt> <ms:.0> <tok_per_s:.1>\n` and flushes `out`.
+///
+/// The server adds `RESUME` to `done_fresh` itself and compares against `total_prompt`.
 pub fn write_pp_line(
-    out: &mut dyn Write,
-    done: i64,
-    fresh: i64,
+    out: &mut (impl Write + ?Sized),
+    done_fresh: i64,
+    total_prompt: i64,
     elapsed_ms: f64,
 ) -> std::io::Result<()> {
-    let tok_per_s = (done as f64) / (elapsed_ms / 1000.0).max(1e-9);
-    writeln!(out, "PP {done} {fresh} {:.0} {:.1}", elapsed_ms, tok_per_s)?;
+    let tok_per_s = (done_fresh as f64) / (elapsed_ms / 1000.0).max(1e-9);
+    writeln!(
+        out,
+        "PP {done_fresh} {total_prompt} {:.0} {:.1}",
+        elapsed_ms, tok_per_s
+    )?;
     out.flush()
 }
 
 /// Emits `T <tok>\n` and flushes `out`.
-pub fn write_token_line(out: &mut dyn Write, token: i32) -> std::io::Result<()> {
+pub fn write_token_line(out: &mut (impl Write + ?Sized), token: i32) -> std::io::Result<()> {
     writeln!(out, "T {token}")?;
     out.flush()
 }
 
 /// Emits `DONE <produced> <prompt_tokens> <prompt_ms:.1> <decode_ms:.1> <finish> <accepted> <offered> <reuse> 0 0 0 0 0.0 <fresh> 0\n` and flushes `out`.
-pub fn write_done_line(out: &mut dyn Write, stats: &DoneStats) -> std::io::Result<()> {
+pub fn write_done_line(out: &mut (impl Write + ?Sized), stats: &DoneStats) -> std::io::Result<()> {
     writeln!(
         out,
         "DONE {} {} {:.1} {:.1} {} {} {} {} 0 0 0 0 0.0 {} 0",

@@ -16,8 +16,8 @@ use talus_sched::{
     write_bpadmit_line, write_bpdone_line, write_bpp_line, write_bpresume_line, write_bpt_line,
     write_bt_line, write_done_line, write_evict_reply, write_mem_line, write_pool_line,
     write_pp_line, write_resume_line, write_shrunk_line, write_slot_err_line, write_token_line,
-    BatchDraftStats, BatchPrefillDoneStats, DecodeInterleaver, DoneStats, InputQueue, PrefillCand,
-    PrefillScheduler,
+    BatchDraftStats, BatchPrefillDoneStats, DecodeInterleaver, DoneStats, FinishReason, InputQueue,
+    PrefillCand, PrefillScheduler,
 };
 use talus_spec::confpre::ConfPrefix;
 use talus_spec::copy::{adaptive_copy_window_cap, copy_env_f64, CopyMatch};
@@ -913,7 +913,7 @@ fn done_stats_for(
     st: &ActiveSlot,
     prompt_ms: f64,
     decode_ms: f64,
-    reason: &'static str,
+    reason: FinishReason,
 ) -> DoneStats {
     let prompt_tokens = st.prompt.len();
     DoneStats {
@@ -921,7 +921,7 @@ fn done_stats_for(
         prompt_tokens,
         prompt_ms,
         decode_ms,
-        finish: reason,
+        finish: reason.as_str(),
         accepted: st.spec_accepted,
         offered: st.spec_offered,
         reuse: st.reuse,
@@ -1135,7 +1135,7 @@ impl Inkling2Backend {
     fn admit_bprefill(
         &mut self,
         slot: usize,
-        finish: &'static str,
+        finish: FinishReason,
         cont: bool,
         out: &mut dyn Write,
     ) -> io::Result<()> {
@@ -1166,7 +1166,7 @@ impl Inkling2Backend {
     fn close_bgen_admission(
         &mut self,
         slot: usize,
-        finish: &'static str,
+        finish: FinishReason,
         prompt_ms: f64,
         out: &mut dyn Write,
     ) -> io::Result<()> {
@@ -1184,7 +1184,7 @@ impl Inkling2Backend {
     fn finish_slot(
         &mut self,
         slot: usize,
-        reason: &'static str,
+        reason: FinishReason,
         out: &mut dyn Write,
     ) -> io::Result<()> {
         if let Some(st) = self.slots[slot].take() {
@@ -1258,7 +1258,7 @@ impl Inkling2Backend {
             self.mem_dirty = true;
             write_slot_err_line(out, slot, false, msg)
         } else if is_batch {
-            self.finish_slot(slot, "error", out)
+            self.finish_slot(slot, FinishReason::Error, out)
         } else {
             self.slots[slot] = None;
             self.mem_dirty = true;
@@ -1303,16 +1303,16 @@ impl BatchedEngineBackend for Inkling2Backend {
         match cmd {
             SlotCommand::Quit => return Ok(false),
             SlotCommand::Stop => {
-                self.finish_slot(0, "stop", out)?;
+                self.finish_slot(0, FinishReason::Cancel, out)?;
             }
             SlotCommand::BStop(Some(s)) => {
                 if s < self.slots.len() {
-                    self.finish_slot(s, "cancel", out)?;
+                    self.finish_slot(s, FinishReason::Cancel, out)?;
                 }
             }
             SlotCommand::BStop(None) => {
                 for s in 0..self.slots.len() {
-                    self.finish_slot(s, "cancel", out)?;
+                    self.finish_slot(s, FinishReason::Cancel, out)?;
                 }
             }
             SlotCommand::Clear | SlotCommand::Reset => {
@@ -1465,13 +1465,16 @@ impl BatchedEngineBackend for Inkling2Backend {
             SlotCommand::BPrefill(rest) => {
                 let mut parts = rest.split_whitespace();
                 let Some(slot_str) = parts.next() else {
-                    writeln!(out, "ERR BPREFILL: missing slot")?;
-                    out.flush()?;
+                    write_slot_err_line(out, 0, false, "BPREFILL: missing slot")?;
                     return Ok(true);
                 };
                 let Ok(slot) = slot_str.parse::<usize>() else {
-                    writeln!(out, "ERR BPREFILL: invalid slot {slot_str}")?;
-                    out.flush()?;
+                    write_slot_err_line(
+                        out,
+                        0,
+                        false,
+                        &format!("BPREFILL: invalid slot {slot_str}"),
+                    )?;
                     return Ok(true);
                 };
                 if slot >= self.slots.len() {
@@ -1539,7 +1542,7 @@ impl BatchedEngineBackend for Inkling2Backend {
 
         // 1. Advance one prefill chunk selected by PrefillScheduler when not yielding to decode
         if !run_decode_first {
-            if let Some((s, _fast)) = self.pf_sched.select(&pf_cands, kv_pool_cap, active_kv) {
+            if let Some((s, fast)) = self.pf_sched.select(&pf_cands, kv_pool_cap, active_kv) {
                 let chunk_t0 = Instant::now();
                 let chunk_cap = self.eng.opts.max_chunk;
                 let (slice, is_last, total_prompt) = {
@@ -1553,7 +1556,7 @@ impl BatchedEngineBackend for Inkling2Backend {
                 };
                 let res = self.eng.prefill_chunk(s, &slice, is_last, None);
                 let chunk_ms = chunk_t0.elapsed().as_secs_f64() * 1000.0;
-                self.interleaver.on_prefill_work(chunk_ms, has_dec, false);
+                self.interleaver.on_prefill_work(chunk_ms, fast, has_dec);
                 match res {
                     Ok(maybe_logits) => {
                         let a = self.slots[s].as_mut().unwrap();
@@ -1572,11 +1575,11 @@ impl BatchedEngineBackend for Inkling2Backend {
                             a.decode_t0 = Some(Instant::now());
                             if a.max_new == 0 {
                                 if a.is_prefill_only {
-                                    self.admit_bprefill(s, "length", false, out)?;
+                                    self.admit_bprefill(s, FinishReason::Length, false, out)?;
                                 } else if a.is_batch {
-                                    self.close_bgen_admission(s, "length", ms, out)?;
+                                    self.close_bgen_admission(s, FinishReason::Length, ms, out)?;
                                 } else {
-                                    self.finish_slot(s, "length", out)?;
+                                    self.finish_slot(s, FinishReason::Length, out)?;
                                 }
                                 return Ok(());
                             }
@@ -1591,11 +1594,16 @@ impl BatchedEngineBackend for Inkling2Backend {
                                 match tok {
                                     None => {
                                         if a.is_prefill_only {
-                                            self.admit_bprefill(s, "stop", false, out)?;
+                                            self.admit_bprefill(s, FinishReason::Stop, false, out)?;
                                         } else if a.is_batch {
-                                            self.close_bgen_admission(s, "stop", ms, out)?;
+                                            self.close_bgen_admission(
+                                                s,
+                                                FinishReason::Stop,
+                                                ms,
+                                                out,
+                                            )?;
                                         } else {
-                                            self.finish_slot(s, "stop", out)?;
+                                            self.finish_slot(s, FinishReason::Stop, out)?;
                                         }
                                     }
                                     Some(t) => {
@@ -1616,19 +1624,24 @@ impl BatchedEngineBackend for Inkling2Backend {
                                             if cont {
                                                 a.next_tok = Some(t);
                                             }
-                                            let finish = if hit_eos { "stop" } else { "length" };
+                                            let finish = if hit_eos {
+                                                FinishReason::Stop
+                                            } else {
+                                                FinishReason::Length
+                                            };
                                             self.admit_bprefill(s, finish, cont, out)?;
                                         } else if hit_eos {
                                             if a.is_batch {
                                                 write_token_line(out, t)?;
-                                                let mut stats = done_stats_for(a, ms, 0.0, "stop");
+                                                let mut stats =
+                                                    done_stats_for(a, ms, 0.0, FinishReason::Stop);
                                                 stats.produced = 1;
                                                 write_done_line(out, &stats)?;
                                                 write_badm_line(out, s, false)?;
                                                 self.slots[s] = None;
                                                 self.mem_dirty = true;
                                             } else {
-                                                self.finish_slot(s, "stop", out)?;
+                                                self.finish_slot(s, FinishReason::Stop, out)?;
                                             }
                                         } else {
                                             if let Some(m) = a.matcher.as_mut() {
@@ -1641,7 +1654,12 @@ impl BatchedEngineBackend for Inkling2Backend {
                                             write_token_line(out, t)?;
                                             if a.is_batch {
                                                 let cont = a.generated.len() < a.max_new;
-                                                let stats = done_stats_for(a, ms, 0.0, "length");
+                                                let stats = done_stats_for(
+                                                    a,
+                                                    ms,
+                                                    0.0,
+                                                    FinishReason::Length,
+                                                );
                                                 write_done_line(out, &stats)?;
                                                 write_badm_line(out, s, cont)?;
                                                 if cont {
@@ -1651,7 +1669,7 @@ impl BatchedEngineBackend for Inkling2Backend {
                                                     self.mem_dirty = true;
                                                 }
                                             } else if a.generated.len() >= a.max_new {
-                                                self.finish_slot(s, "length", out)?;
+                                                self.finish_slot(s, FinishReason::Length, out)?;
                                             } else {
                                                 a.next_tok = Some(t);
                                             }
@@ -1659,11 +1677,11 @@ impl BatchedEngineBackend for Inkling2Backend {
                                     }
                                 }
                             } else if a.is_prefill_only {
-                                self.admit_bprefill(s, "stop", false, out)?;
+                                self.admit_bprefill(s, FinishReason::Stop, false, out)?;
                             } else if a.is_batch {
-                                self.close_bgen_admission(s, "stop", ms, out)?;
+                                self.close_bgen_admission(s, FinishReason::Stop, ms, out)?;
                             } else {
-                                self.finish_slot(s, "stop", out)?;
+                                self.finish_slot(s, FinishReason::Stop, out)?;
                             }
                         }
                     }
@@ -2007,7 +2025,14 @@ impl BatchedEngineBackend for Inkling2Backend {
                         }
                     }
                     if let Some(reason) = outcome.stop_reason {
-                        self.finish_slot(s, reason, out)?;
+                        let fin = match reason {
+                            "length" => FinishReason::Length,
+                            "cancel" => FinishReason::Cancel,
+                            "error" => FinishReason::Error,
+                            "nonfinite" => FinishReason::NonFinite,
+                            _ => FinishReason::Stop,
+                        };
+                        self.finish_slot(s, fin, out)?;
                     } else if let Some(&last_t) = outcome.emitted.last() {
                         self.slots[s].as_mut().unwrap().next_tok = Some(last_t);
                     }
@@ -2020,7 +2045,7 @@ impl BatchedEngineBackend for Inkling2Backend {
 
         match self.eng.decode_slots(&dec_slots, &dec_toks) {
             Ok(logits_batch) => {
-                let mut to_finish: Vec<(usize, &'static str)> = Vec::new();
+                let mut to_finish: Vec<(usize, FinishReason)> = Vec::new();
                 for (&s, logits) in dec_slots.iter().zip(logits_batch.iter()) {
                     let a = self.slots[s].as_mut().unwrap();
                     let tok = sample_or_grammar(
@@ -2031,10 +2056,10 @@ impl BatchedEngineBackend for Inkling2Backend {
                         a.matcher.as_ref(),
                     );
                     match tok {
-                        None => to_finish.push((s, "stop")),
+                        None => to_finish.push((s, FinishReason::Stop)),
                         Some(t) => {
                             if !a.ignore_eos && a.eos_ids.contains(&t) {
-                                to_finish.push((s, "stop"));
+                                to_finish.push((s, FinishReason::Stop));
                             } else {
                                 if let Some(m) = a.matcher.as_mut() {
                                     let _ = m.advance(t as u32);
@@ -2049,7 +2074,7 @@ impl BatchedEngineBackend for Inkling2Backend {
                                     write_token_line(out, t)?;
                                 }
                                 if a.generated.len() >= a.max_new {
-                                    to_finish.push((s, "length"));
+                                    to_finish.push((s, FinishReason::Length));
                                 } else {
                                     a.next_tok = Some(t);
                                 }
@@ -2097,13 +2122,13 @@ impl BatchedEngineBackend for Inkling2Backend {
 
     fn note_cancel(&mut self, slot: usize, out: &mut dyn Write) -> io::Result<()> {
         if slot < self.slots.len() {
-            self.finish_slot(slot, "cancel", out)?;
+            self.finish_slot(slot, FinishReason::Cancel, out)?;
         }
         Ok(())
     }
 
     fn note_stop(&mut self, out: &mut dyn Write) -> io::Result<()> {
-        self.finish_slot(0, "stop", out)
+        self.finish_slot(0, FinishReason::Cancel, out)
     }
 
     fn emit_mem(&self, out: &mut dyn Write) -> io::Result<()> {

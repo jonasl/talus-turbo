@@ -110,6 +110,39 @@ pub fn write_badm_line(
     out.flush()
 }
 
+/// Canonical terminal reason emitted on `DONE`, `BPDONE`, and `BDONE` lines.
+///
+/// Using this enum at engine call sites prevents non-canonical strings (such as `"eos"` instead
+/// of `"stop"`, or `"stop"` on a cancellation) from drifting across engines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FinishReason {
+    Stop,
+    Length,
+    Cancel,
+    Error,
+    NonFinite,
+}
+
+impl FinishReason {
+    /// Returns the canonical lowercase wire token for this reason.
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Stop => "stop",
+            Self::Length => "length",
+            Self::Cancel => "cancel",
+            Self::Error => "error",
+            Self::NonFinite => "nonfinite",
+        }
+    }
+}
+
+impl std::fmt::Display for FinishReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// The completion census for a `BPREFILL` admission.
 ///
 /// `prompt_tokens` is the complete prompt length, while `reuse` and `fresh` describe how that
@@ -120,7 +153,7 @@ pub struct BatchPrefillDoneStats {
     pub prompt_tokens: usize,
     pub prefill_ms: f64,
     pub decode_ms: f64,
-    pub finish: &'static str,
+    pub finish: FinishReason,
     pub reuse: usize,
     pub fresh: usize,
 }
@@ -180,7 +213,7 @@ pub fn write_bpdone_line(
         stats.prompt_tokens,
         stats.prefill_ms,
         stats.decode_ms,
-        stats.finish,
+        stats.finish.as_str(),
         stats.reuse,
         stats.fresh
     )?;
@@ -235,11 +268,15 @@ pub fn write_bdone_line(
     out: &mut (impl Write + ?Sized),
     slot: usize,
     gen_tokens: usize,
-    reason: &str,
+    reason: FinishReason,
     gen_ms: f64,
     draft: Option<BatchDraftStats>,
 ) -> std::io::Result<()> {
-    write!(out, "BDONE {slot} {gen_tokens} {reason} {gen_ms:.1}")?;
+    write!(
+        out,
+        "BDONE {slot} {gen_tokens} {} {gen_ms:.1}",
+        reason.as_str()
+    )?;
     if let Some(draft) = draft {
         write!(out, " {} {}", draft.accepted, draft.offered)?;
     }
@@ -333,7 +370,7 @@ mod tests {
                 prompt_tokens: 2048,
                 prefill_ms: 1000.0,
                 decode_ms: 2.5,
-                finish: "length",
+                finish: FinishReason::Length,
                 reuse: 512,
                 fresh: 1536,
             },
@@ -346,7 +383,7 @@ mod tests {
             &mut buf,
             1,
             16,
-            "stop",
+            FinishReason::Stop,
             250.5,
             Some(BatchDraftStats {
                 accepted: 3,
@@ -354,7 +391,7 @@ mod tests {
             }),
         )
         .unwrap();
-        write_bdone_line(&mut buf, 2, 4, "length", 10.0, None).unwrap();
+        write_bdone_line(&mut buf, 2, 4, FinishReason::Length, 10.0, None).unwrap();
         write_bp_err_line(&mut buf, 3, "prefill failed").unwrap();
         write_bevict_line(&mut buf, 1).unwrap();
         write_slot_err_line(&mut buf, 1, true, "oops").unwrap();
@@ -378,5 +415,131 @@ mod tests {
              EVICTED\n\
              EVICT_BUSY\n"
         );
+    }
+
+    #[test]
+    fn finish_reason_canonical_strings() {
+        assert_eq!(FinishReason::Stop.as_str(), "stop");
+        assert_eq!(FinishReason::Length.as_str(), "length");
+        assert_eq!(FinishReason::Cancel.as_str(), "cancel");
+        assert_eq!(FinishReason::Error.as_str(), "error");
+        assert_eq!(FinishReason::NonFinite.as_str(), "nonfinite");
+        assert_eq!(format!("{}", FinishReason::Stop), "stop");
+    }
+
+    #[test]
+    fn wire_conformance_bprefill_and_bgen_sequences() {
+        // Cold BPREFILL -> continue decode -> natural stop with draft stats
+        let mut cold = Vec::new();
+        write_bpresume_line(&mut cold, 0, 0).unwrap();
+        write_bpp_line(&mut cold, 0, 1024, 1024, 250.0, 0).unwrap();
+        write_bpt_line(&mut cold, 0, 99).unwrap();
+        write_bpdone_line(
+            &mut cold,
+            0,
+            &BatchPrefillDoneStats {
+                prompt_tokens: 1024,
+                prefill_ms: 250.0,
+                decode_ms: 0.0,
+                finish: FinishReason::Length,
+                reuse: 0,
+                fresh: 1024,
+            },
+        )
+        .unwrap();
+        write_bpadmit_line(&mut cold, 0, true).unwrap();
+        write_bt_line(&mut cold, 0, 100).unwrap();
+        write_bdone_line(
+            &mut cold,
+            0,
+            2,
+            FinishReason::Stop,
+            15.2,
+            Some(BatchDraftStats {
+                accepted: 1,
+                offered: 2,
+            }),
+        )
+        .unwrap();
+        let cold_s = String::from_utf8(cold).unwrap();
+        let cold_lines: Vec<&str> = cold_s.lines().collect();
+        assert_eq!(
+            cold_lines,
+            vec![
+                "BPRESUME 0 0",
+                "BPP 0 1024 1024 250.0 4096.0",
+                "BPT 0 99",
+                "BPDONE 0 1024 250.0 0.0 length 0 1024",
+                "BPADMIT 0 1",
+                "BT 0 100",
+                "BDONE 0 2 stop 15.2 1 2",
+            ]
+        );
+        // Every BPDONE must carry all 8 whitespace-separated tokens (verb + 7 fields).
+        assert_eq!(cold_lines[3].split_whitespace().count(), 8);
+
+        // Warm BPREFILL cancelled mid-prefill: reuse-aware BPP TPS and 8-token cancel BPDONE.
+        let mut cancel = Vec::new();
+        write_bpresume_line(&mut cancel, 2, 1000).unwrap();
+        write_bpp_line(&mut cancel, 2, 1000, 3000, 0.0, 1000).unwrap();
+        write_bpp_line(&mut cancel, 2, 1500, 3000, 250.0, 1000).unwrap();
+        write_bpdone_line(
+            &mut cancel,
+            2,
+            &BatchPrefillDoneStats {
+                prompt_tokens: 3000,
+                prefill_ms: 250.0,
+                decode_ms: 0.0,
+                finish: FinishReason::Cancel,
+                reuse: 1000,
+                fresh: 2000,
+            },
+        )
+        .unwrap();
+        write_bpadmit_line(&mut cancel, 2, false).unwrap();
+        assert_eq!(
+            String::from_utf8(cancel).unwrap(),
+            "BPRESUME 2 1000\n\
+             BPP 2 1000 3000 0.0 0.0\n\
+             BPP 2 1500 3000 250.0 2000.0\n\
+             BPDONE 2 3000 250.0 0.0 cancel 1000 2000\n\
+             BPADMIT 2 0\n"
+        );
+
+        // Control-line BGEN admission: RESUME + PP (fresh_read, total_prompt) + T + DONE + BADM.
+        let mut bgen = Vec::new();
+        crate::write_resume_line(&mut bgen, 512).unwrap();
+        crate::write_pp_line(&mut bgen, 512, 1024, 100.0).unwrap();
+        crate::write_token_line(&mut bgen, 7).unwrap();
+        crate::write_done_line(
+            &mut bgen,
+            &crate::DoneStats {
+                produced: 1,
+                prompt_tokens: 1024,
+                prompt_ms: 100.0,
+                decode_ms: 0.0,
+                finish: FinishReason::Length.as_str(),
+                accepted: 0,
+                offered: 0,
+                reuse: 512,
+                fresh: 512,
+            },
+        )
+        .unwrap();
+        write_badm_line(&mut bgen, 1, true).unwrap();
+        let bgen_s = String::from_utf8(bgen).unwrap();
+        let bgen_lines: Vec<&str> = bgen_s.lines().collect();
+        assert_eq!(
+            bgen_lines,
+            vec![
+                "RESUME 512",
+                "PP 512 1024 100 5120.0",
+                "T 7",
+                "DONE 1 1024 100.0 0.0 length 0 0 512 0 0 0 0 0.0 512 0",
+                "BADM 1 1",
+            ]
+        );
+        // Full DONE carries 16 whitespace-separated tokens (verb + 15 fields).
+        assert_eq!(bgen_lines[3].split_whitespace().count(), 16);
     }
 }
