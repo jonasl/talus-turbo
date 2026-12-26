@@ -24,9 +24,9 @@ pub use batch::{
     IdleEvictTimer, PoolReportTimer, PrefillCand, PrefillSchedMode, SlotCommand,
 };
 pub use driver::{
-    AdmitOutcome, BatchedEngineDriver, ClearOutcome, DecodeStepEvent, DriverSlot, DriverSlotPhase,
-    EngineCore, FirstTokenOutcome, PrefillChunkOutcome, PrefillError, SessionCommandOutcome,
-    SlotId, VisionPollOutcome,
+    apply_yield_decode_events, AdmitOutcome, BatchedEngineDriver, ClearOutcome, DecodeStepEvent,
+    DriverSlot, DriverSlotPhase, EngineCore, FirstTokenOutcome, PrefillChunkOutcome, PrefillError,
+    SessionCommandOutcome, SlotId, VisionPollOutcome,
 };
 pub use framing::{
     frame_len, parse_img_bytes, parse_img_key_list, parse_img_px, read_frame,

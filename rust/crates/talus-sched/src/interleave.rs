@@ -419,32 +419,34 @@ impl ChunkYieldSession {
 ///
 /// Credits `prefill_slice_ms`, debits `first_decode_ms` (when `ran_first` is true), accumulates
 /// total decode wall time into `decode_in_chunk_ms`, and drains any remaining earned decode
-/// credit across additional decode rounds. Returns `(prefill_slice_ms, keep_yielding)`.
+/// credit across additional decode rounds. `step_decode` returns `(ran, decode_ms, still_dec)`.
+/// Returns `(prefill_slice_ms, keep_yielding)`.
 pub fn drain_layer_yield_decode(
     interleaver: &mut DecodeInterleaver,
     prefill_slice_ms: f64,
     first_decode_ms: f64,
     ran_first: bool,
+    still_dec_after_first: bool,
     decode_in_chunk_ms: &mut f64,
-    mut has_decoders: impl FnMut() -> bool,
-    mut step_decode: impl FnMut() -> (bool, f64),
+    mut step_decode: impl FnMut() -> (bool, f64, bool),
 ) -> (f64, bool) {
     if !ran_first {
         return (prefill_slice_ms, false);
     }
     *decode_in_chunk_ms += first_decode_ms;
-    let still_dec = has_decoders();
+    let mut still_dec = still_dec_after_first;
     interleaver.on_prefill_work(prefill_slice_ms, false, still_dec);
     interleaver.on_decode_work(first_decode_ms);
-    while has_decoders() && interleaver.credit_ms() > 0.0 {
-        let (ran, dms) = step_decode();
+    while still_dec && interleaver.credit_ms() > 0.0 {
+        let (ran, dms, has_more) = step_decode();
         *decode_in_chunk_ms += dms;
+        still_dec = has_more;
         if !ran {
             break;
         }
         interleaver.on_decode_work(dms);
     }
-    let keep = has_decoders() && interleaver.decode_share() > 0.0;
+    let keep = still_dec && interleaver.decode_share() > 0.0;
     (prefill_slice_ms, keep)
 }
 
@@ -521,18 +523,11 @@ mod tests {
         let mut il = DecodeInterleaver::new(0.5, DEFAULT_MAX_CREDIT_MS);
         let mut dec_ms = 0.0;
         let steps = std::cell::Cell::new(0usize);
-        let (pf, keep) = drain_layer_yield_decode(
-            &mut il,
-            100.0,
-            25.0,
-            true,
-            &mut dec_ms,
-            || steps.get() < 5,
-            || {
+        let (pf, keep) =
+            drain_layer_yield_decode(&mut il, 100.0, 25.0, true, true, &mut dec_ms, || {
                 steps.set(steps.get() + 1);
-                (true, 30.0)
-            },
-        );
+                (true, 30.0, steps.get() < 5)
+            });
         assert!((pf - 100.0).abs() < 1e-6);
         assert!(keep);
         // Earned 100ms credit, debited 25ms first step, then 3 steps x 30ms (90ms >= 75ms remaining).
@@ -541,15 +536,10 @@ mod tests {
         assert_eq!(il.credit_ms(), 0.0);
 
         let mut dec_ms2 = 0.0;
-        let (pf2, keep2) = drain_layer_yield_decode(
-            &mut il,
-            50.0,
-            0.0,
-            false,
-            &mut dec_ms2,
-            || true,
-            || (true, 10.0),
-        );
+        let (pf2, keep2) =
+            drain_layer_yield_decode(&mut il, 50.0, 0.0, false, true, &mut dec_ms2, || {
+                (true, 10.0, true)
+            });
         assert!((pf2 - 50.0).abs() < 1e-6);
         assert!(!keep2);
         assert_eq!(dec_ms2, 0.0);

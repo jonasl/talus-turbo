@@ -422,6 +422,44 @@ pub struct BatchedEngineDriver<E: EngineCore> {
     coalesce_cap: Option<Instant>,
 }
 
+/// Emits `BT`/`BDONE` lines for decode events produced inside an intra-chunk
+/// layer-yield callback and retires finished slots from `siblings`.
+pub fn apply_yield_decode_events<S>(
+    events: Vec<DecodeStepEvent>,
+    siblings: &mut [Option<DriverSlot<S>>],
+    out: &mut dyn Write,
+    mut on_finish: impl FnMut(DriverSlot<S>, FinishReason),
+) -> io::Result<()> {
+    for ev in events {
+        let Some(batch_idx) = ev.id.batch_index() else {
+            continue;
+        };
+        let Some(slot) = siblings.get_mut(batch_idx).and_then(Option::as_mut) else {
+            continue;
+        };
+        for &tok in &ev.tokens {
+            write_bt_line(out, batch_idx, tok)?;
+        }
+        slot.emitted += ev.tokens.len();
+        slot.accepted += ev.accepted_delta;
+        slot.offered += ev.offered_delta;
+        if let Some(reason) = ev.finish {
+            let decode_ms = slot
+                .decode_t0
+                .map_or(0.0, |t0| t0.elapsed().as_secs_f64() * 1000.0);
+            let draft = (slot.offered > 0).then_some(BatchDraftStats {
+                accepted: slot.accepted,
+                offered: slot.offered,
+            });
+            write_bdone_line(out, batch_idx, slot.emitted, reason, decode_ms, draft)?;
+            if let Some(done_slot) = siblings[batch_idx].take() {
+                on_finish(done_slot, reason);
+            }
+        }
+    }
+    Ok(())
+}
+
 impl<E: EngineCore> BatchedEngineDriver<E> {
     pub fn new(core: E, input: Arc<InputQueue>) -> Self {
         let n = core.n_slots();

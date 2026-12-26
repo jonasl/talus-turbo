@@ -57,6 +57,7 @@ impl VisionPic {
 
 /// A picture's placement in the expanded prompt: `pos` is the first soft row slot
 /// (the token after the start marker), `n` rows follow.
+#[derive(Clone)]
 pub struct PicSpan {
     pub pos: usize,
     pub n: usize,
