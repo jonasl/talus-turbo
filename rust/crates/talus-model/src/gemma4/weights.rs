@@ -566,6 +566,9 @@ impl Gemma4Model {
                                    scale_name: Option<&str>|
          -> Result<Option<(DevTensor, u64, usize, usize)>> {
             let t = tensor(name)?;
+            // Wire type 30 may carry BF16 (2 B/elem), which has no GPU matvec/MMvQ lane and
+            // must be requantized host-side to Q8_0 (see `upload_tensor`). Raw FileExpertSource
+            // copies bytes verbatim without transcoding, so BF16 expert slabs stay eager.
             if t.qtype == QuantType::BF16 {
                 return Ok(None);
             }

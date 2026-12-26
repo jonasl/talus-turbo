@@ -1143,9 +1143,15 @@ impl Gemma4Engine {
         // K-pad the grouped down slabs (see `dn_pad`): one host-side repack at
         // load, 2816×128 rows/layer of `f/32` Q5_1 blocks + zero tail.  MMQ-only
         // (the f16 WMMA body reads the raw slabs); a Q4_0 pair never fits MMQ.
+        // When sparse VMM expert caching is active and `n_ffn_expert` requires
+        // K-padding (`% 256 != 0`), skip `dn_pad` and disable `mmq_ok` so we do
+        // not double expert VRAM with an eager contiguous copy; grouped prefill
+        // runs on `experts_grouped_f16` (raw slabs, zero K-padding).
+        let needs_dn_pad = model.meta.n_ffn_expert % 256 != 0;
+        let mmq_sparse_ok = expert_cache.is_none() || !needs_dn_pad;
         let mut dn_pad: Vec<DevBuf> = Vec::new();
         let mut dn_kpad = 0usize;
-        if mmq_fits && expert_cache.is_none() {
+        if mmq_fits && mmq_sparse_ok {
             let (f, h, ne) = (
                 model.meta.n_ffn_expert,
                 model.meta.n_embd,
@@ -1370,7 +1376,7 @@ impl Gemma4Engine {
                 .is_some_and(|v| v == "0"),
             dn_pad,
             dn_kpad,
-            mmq_ok: mmq_fits && !has_sparse_experts,
+            mmq_ok: mmq_fits && (!has_sparse_experts || !needs_dn_pad),
             mtp: None,
             mem_dirty: false,
             conv_cache,
@@ -6635,15 +6641,27 @@ impl Gemma4Engine {
             if let (Some(ec), Some(es)) = (ec_g.as_mut(), es_g.as_mut()) {
                 let n_ids = t * K_TOP_K;
                 let mut h_ids = vec![0i32; n_ids];
-                unsafe {
-                    let _ = hip_sys::hipMemcpyAsync(
+                let cp_rc = unsafe {
+                    hip_sys::hipMemcpyAsync(
                         h_ids.as_mut_ptr() as *mut c_void,
                         self.sc.ids.as_ptr(),
                         n_ids * 4,
                         hip_sys::hipMemcpyDeviceToHost,
                         self.stream as _,
-                    );
-                    let _ = hip_sys::hipStreamSynchronize(self.stream as _);
+                    )
+                };
+                if cp_rc != hip_sys::hipSuccess {
+                    return Err(CoreError::HipError {
+                        code: cp_rc.0,
+                        message: "gemma4 sparse route ids hipMemcpyAsync D2H".into(),
+                    });
+                }
+                let sy_rc = unsafe { hip_sys::hipStreamSynchronize(self.stream as _) };
+                if sy_rc != hip_sys::hipSuccess {
+                    return Err(CoreError::HipError {
+                        code: sy_rc.0,
+                        message: "gemma4 sparse route ids hipStreamSynchronize".into(),
+                    });
                 }
                 h_ids.sort_unstable();
                 h_ids.dedup();
@@ -6676,11 +6694,15 @@ impl Gemma4Engine {
         } else {
             self.experts_pertoken(il, t)
         };
+        let mut post_sync_err = None;
         if sparse_pinned {
-            unsafe {
-                let _ = hip_sys::hipStreamSynchronize(self.stream as _);
-            }
-            if let Ok(mut ec_g) = self.expert_cache.lock() {
+            let sy_rc = unsafe { hip_sys::hipStreamSynchronize(self.stream as _) };
+            if sy_rc != hip_sys::hipSuccess {
+                post_sync_err = Some(CoreError::HipError {
+                    code: sy_rc.0,
+                    message: "gemma4 sparse unpin hipStreamSynchronize".into(),
+                });
+            } else if let Ok(mut ec_g) = self.expert_cache.lock() {
                 if let Some(ec) = ec_g.as_mut() {
                     ec.unpin_layer(2 * il);
                     ec.unpin_layer(2 * il + 1);
@@ -6688,6 +6710,9 @@ impl Gemma4Engine {
             }
         }
         exp_res?;
+        if let Some(err) = post_sync_err {
+            return Err(err);
+        }
         if ph_probe {
             unsafe { hip_sys::hipDeviceSynchronize() };
             eprintln!(
