@@ -175,6 +175,8 @@ pub struct Inkling2Options {
     pub conv_cache_slots: usize,
     /// Optional unified RAM+disk+async conversation cache config (overrides legacy fields above).
     pub conv_cache_config: Option<ConvCacheCliConfig>,
+    /// Optional unified MoE expert cache config (`--expert-cache auto|off|SLOTS`).
+    pub expert_cache_config: Option<talus_mem::ExpertCacheConfig>,
     pub dspark_path: Option<PathBuf>,
 }
 
@@ -193,6 +195,7 @@ impl Default for Inkling2Options {
             conv_cache_mib: talus_state::DEFAULT_CONV_CACHE_MIB,
             conv_cache_slots: talus_state::DEFAULT_CONV_CACHE_SLOTS,
             conv_cache_config: None,
+            expert_cache_config: None,
             dspark_path: None,
         }
     }
@@ -1108,6 +1111,8 @@ pub struct Inkling2Engine {
     use_graphs: bool,
     pub sessions: Vec<Inkling2Session>,
     pub kv_ledger: KvPoolLedger,
+    pub expert_cache: Option<talus_mem::SparseVmmExpertCache>,
+    pub expert_cache_cfg: talus_mem::ExpertCacheConfig,
     pub conv_cache: TieredConvCache<Inkling2ParkedState>,
     pub dspark: Option<Inkling2Drafter>,
     fv51_npu: Option<Fv51NpuState>,
@@ -1202,6 +1207,7 @@ impl Inkling2Engine {
             ),
             desc: format!("inkling2-{}-kv{}", weights.meta.arch, opts.kv_format),
         };
+        let expert_cache_cfg = opts.expert_cache_config.clone().unwrap_or_default();
         let conv_cache = TieredConvCache::from_cli_config(
             &cc_cfg,
             disk_ident,
@@ -1260,6 +1266,8 @@ impl Inkling2Engine {
             use_graphs,
             sessions,
             kv_ledger,
+            expert_cache: None,
+            expert_cache_cfg,
             conv_cache,
             dspark,
             fv51_npu,
@@ -1312,6 +1320,23 @@ impl Inkling2Engine {
 
     pub fn blas_handle(&self) -> *mut c_void {
         self.blas_handle
+    }
+
+    /// Live MoE expert-cache statistics (honest `reclaimable_bytes = 0` when eager/non-VMM).
+    pub fn expert_cache_stats(&self) -> talus_mem::ExpertCacheStats {
+        self.expert_cache
+            .as_ref()
+            .map(talus_mem::SparseVmmExpertCache::stats)
+            .unwrap_or_default()
+    }
+
+    /// Reclaims up to `target_bytes` of cold unpinned VMM expert chunks (`ShedClass::ExpertCache`).
+    pub fn shrink_expert_cache(&mut self, target_bytes: u64) -> u64 {
+        let Some(ref mut ec) = self.expert_cache else {
+            return 0;
+        };
+        let rep = ec.evict_coldest(target_bytes);
+        rep.bytes
     }
 
     pub fn mem_figures(&self) -> Inkling2MemFigures {

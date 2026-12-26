@@ -476,6 +476,8 @@ pub struct Gemma4Options {
     pub kv_config: Option<talus_mem::KvConfig>,
     /// Optional unified RAM+disk+async conversation cache config.
     pub conv_cache_config: Option<talus_state::ConvCacheCliConfig>,
+    /// Optional unified MoE expert cache config (`--expert-cache auto|off|SLOTS`).
+    pub expert_cache_config: Option<talus_mem::ExpertCacheConfig>,
     /// Prefill chunk size (≤ [`MAX_CHUNK`]).
     pub chunk: usize,
     /// HIP device ordinal.
@@ -497,6 +499,7 @@ impl Default for Gemma4Options {
             kv_format: None,
             kv_config: None,
             conv_cache_config: None,
+            expert_cache_config: None,
             chunk: 1024,
             device: 0,
         }
@@ -866,6 +869,8 @@ pub struct Gemma4Engine {
     /// single-session serve path).  All pool/position access goes through it.
     sessions: Vec<SessionKV>,
     pub kv_ledger: KvPoolLedger,
+    pub expert_cache: Option<talus_mem::SparseVmmExpertCache>,
+    pub expert_cache_cfg: talus_mem::ExpertCacheConfig,
     cur: usize,
     sc: Scratch,
     /// ω (inverse-frequency) vectors per layer type (index = is_full):
@@ -1292,6 +1297,7 @@ impl Gemma4Engine {
             std::sync::Arc::new(encode_gemma4_parked_payload),
             std::sync::Arc::new(decode_gemma4_parked_payload),
         );
+        let expert_cache_cfg = opts.expert_cache_config.clone().unwrap_or_default();
         let mut eng = Self {
             attn_layer_t: 0.0,
             mlp_layer_t: 0.0,
@@ -1321,6 +1327,8 @@ impl Gemma4Engine {
                 pinned: false,
             }],
             kv_ledger,
+            expert_cache: None,
+            expert_cache_cfg,
             cur: 0,
             sc,
             rope_dev: [None, None],
@@ -1907,6 +1915,26 @@ impl Gemma4Engine {
     #[inline]
     pub fn session_count(&self) -> usize {
         self.sessions.len()
+    }
+
+    /// Live MoE expert-cache statistics (honest `reclaimable_bytes = 0` when eager/non-VMM).
+    pub fn expert_cache_stats(&self) -> talus_mem::ExpertCacheStats {
+        self.expert_cache
+            .as_ref()
+            .map(talus_mem::SparseVmmExpertCache::stats)
+            .unwrap_or_default()
+    }
+
+    /// Reclaims up to `target_bytes` of cold unpinned VMM expert chunks (`ShedClass::ExpertCache`).
+    pub fn shrink_expert_cache(&mut self, target_bytes: u64) -> u64 {
+        let Some(ref mut ec) = self.expert_cache else {
+            return 0;
+        };
+        let rep = ec.evict_coldest(target_bytes);
+        if rep.bytes > 0 {
+            self.mem_dirty = true;
+        }
+        rep.bytes
     }
 
     /// Total host-RAM bytes held by parked conversations (`talus-state`).

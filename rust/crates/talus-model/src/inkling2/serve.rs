@@ -50,6 +50,7 @@ struct Inkling2Cli {
     kv_config: KvConfig,
     kv_format: i32,
     conv_cache_config: talus_state::ConvCacheCliConfig,
+    expert_cache_config: talus_mem::ExpertCacheConfig,
     dspark: Option<PathBuf>,
     mmproj: Option<PathBuf>,
     serve: bool,
@@ -70,6 +71,7 @@ fn parse_args(argv: &[String]) -> Result<Inkling2Cli, String> {
     let mut batch: usize = 1;
     let mut kv_config = KvConfig::default();
     let mut conv_cache_config = talus_state::ConvCacheCliConfig::from_env();
+    let mut expert_cache_config = talus_mem::ExpertCacheConfig::from_env();
     let mut dspark: Option<PathBuf> = std::env::var_os("TALUS_DSPARK_GGUF")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
@@ -192,6 +194,12 @@ fn parse_args(argv: &[String]) -> Result<Inkling2Cli, String> {
                 &mut i,
                 &mut conv_cache_config,
             )? => {}
+            _ if talus_mem::parse_expert_cache_arg(
+                "talus-inkling2",
+                argv,
+                &mut i,
+                &mut expert_cache_config,
+            )? => {}
             "--dspark" | "--dspark-gguf" | "--draft" | "--drafter-weights" => {
                 dspark = Some(PathBuf::from(next(&mut i, a)?));
             }
@@ -252,6 +260,7 @@ fn parse_args(argv: &[String]) -> Result<Inkling2Cli, String> {
         kv_config,
         kv_format,
         conv_cache_config,
+        expert_cache_config,
         dspark: if no_spec { None } else { dspark },
         mmproj,
         serve,
@@ -1636,9 +1645,12 @@ impl EngineCore for Inkling2Core {
 
     fn emit_mem(&self, out: &mut dyn Write) -> io::Result<()> {
         let m = self.eng.mem_figures();
+        let ec = self.eng.expert_cache_stats();
         let pf = probe_mem_figures();
         let fields = [
             ("weights", m.weights as u64),
+            ("expert_cache", ec.mapped_bytes),
+            ("expert_reclaimable", ec.reclaimable_bytes),
             ("packed", m.packed as u64),
             ("drafter", m.drafter as u64),
             ("kv", m.kv as u64),
@@ -2073,7 +2085,11 @@ impl EngineCore for Inkling2Core {
                     freed = freed.saturating_add(kv_freed);
                     evicted.extend(ev);
                 }
-                ShedClass::ExpertCache | ShedClass::PromptSnapshots => {}
+                ShedClass::ExpertCache => {
+                    let rel = self.eng.shrink_expert_cache(rem as u64) as usize;
+                    freed = freed.saturating_add(rel);
+                }
+                ShedClass::PromptSnapshots => {}
             }
         }
         let avail = std::fs::read_to_string("/proc/meminfo")
@@ -2198,6 +2214,7 @@ pub fn run(argv: &[String], parse_ids: fn(&str) -> std::result::Result<Vec<i32>,
         conv_cache_mib: cli.conv_cache_config.ram_mib,
         conv_cache_slots: cli.conv_cache_config.max_slots,
         conv_cache_config: Some(cli.conv_cache_config.clone()),
+        expert_cache_config: Some(cli.expert_cache_config.clone()),
         dspark_path: cli.dspark.clone(),
     };
     let eng = match Inkling2Engine::open(opts) {

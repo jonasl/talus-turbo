@@ -146,6 +146,8 @@ pub struct NemochonkOptions {
     pub kv_config: Option<talus_mem::KvConfig>,
     /// Optional unified RAM+disk+async conversation cache config.
     pub conv_cache_config: Option<talus_state::ConvCacheCliConfig>,
+    /// Optional unified MoE expert cache config (`--expert-cache auto|off|SLOTS`).
+    pub expert_cache_config: Option<talus_mem::ExpertCacheConfig>,
     /// Optional path to NemoChonk MTP GGUF (`--mtp-gguf PATH`).
     pub mtp_gguf: Option<PathBuf>,
     /// Draft vocabulary size used for MTP LM head (`0` = full `n_vocab`, default `49152`).
@@ -192,6 +194,7 @@ impl Default for NemochonkOptions {
             kv_idle_evict_s: 0,
             kv_config: None,
             conv_cache_config: None,
+            expert_cache_config: None,
             mtp_gguf: None,
             mtp_draft_vocab: 49152,
             mtp_draft_vocab_en: true,
@@ -1011,6 +1014,8 @@ pub struct NemochonkEngine {
     // Per-session persistent states
     sessions: Vec<SessionState>,
     pub kv_ledger: KvPoolLedger,
+    pub expert_cache: Option<talus_mem::SparseVmmExpertCache>,
+    pub expert_cache_cfg: talus_mem::ExpertCacheConfig,
     active_session: usize,
     /// Sessions that must not be released by shared-pool pressure eviction.  The serve loop
     /// refreshes this set from its active decode/prefill/vision state before every quantum.
@@ -1983,6 +1988,8 @@ impl NemochonkEngine {
             mem_dirty: true,
             sessions,
             kv_ledger,
+            expert_cache: None,
+            expert_cache_cfg: opt.expert_cache_config.clone().unwrap_or_default(),
             active_session: 0,
             pressure_protected: Vec::new(),
             pressure_eviction_enabled: false,
@@ -2662,6 +2669,26 @@ impl NemochonkEngine {
 
     pub fn total_pos(&self) -> usize {
         self.sessions.iter().map(|s| s.pos).sum()
+    }
+
+    /// Live MoE expert-cache statistics (honest `reclaimable_bytes = 0` when eager/non-VMM).
+    pub fn expert_cache_stats(&self) -> talus_mem::ExpertCacheStats {
+        self.expert_cache
+            .as_ref()
+            .map(talus_mem::SparseVmmExpertCache::stats)
+            .unwrap_or_default()
+    }
+
+    /// Reclaims up to `target_bytes` of cold unpinned VMM expert chunks (`ShedClass::ExpertCache`).
+    pub fn shrink_expert_cache(&mut self, target_bytes: u64) -> u64 {
+        let Some(ref mut ec) = self.expert_cache else {
+            return 0;
+        };
+        let rep = ec.evict_coldest(target_bytes);
+        if rep.bytes > 0 {
+            self.mem_dirty = true;
+        }
+        rep.bytes
     }
 
     pub fn conv_cache_bytes(&self) -> usize {

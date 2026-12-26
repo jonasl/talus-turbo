@@ -51,6 +51,7 @@ struct NemochonkCli {
     batch: usize,
     kv_config: talus_mem::KvConfig,
     conv_cache_config: talus_state::ConvCacheCliConfig,
+    expert_cache_config: talus_mem::ExpertCacheConfig,
     kv_format: u32,
     mtp_gguf: Option<PathBuf>,
     mtp_depth: usize,
@@ -85,6 +86,7 @@ fn parse_args(argv: &[String]) -> Result<NemochonkCli, String> {
     let mut batch: usize = 1;
     let mut kv_config = talus_mem::KvConfig::default();
     let mut conv_cache_config = talus_state::ConvCacheCliConfig::from_env();
+    let mut expert_cache_config = talus_mem::ExpertCacheConfig::from_env();
     let mut mtp_gguf: Option<PathBuf> = None;
     let mut mtp_depth: Option<usize> = None;
     let mut mtp_draft_vocab: usize = 49152;
@@ -168,6 +170,12 @@ fn parse_args(argv: &[String]) -> Result<NemochonkCli, String> {
                 argv,
                 &mut i,
                 &mut conv_cache_config,
+            )? => {}
+            _ if talus_mem::parse_expert_cache_arg(
+                "talus-nemochonk",
+                argv,
+                &mut i,
+                &mut expert_cache_config,
             )? => {}
             "--mtp-gguf" => {
                 mtp_gguf = Some(PathBuf::from(next(&mut i, a)?));
@@ -388,6 +396,7 @@ fn parse_args(argv: &[String]) -> Result<NemochonkCli, String> {
         batch,
         kv_config,
         conv_cache_config,
+        expert_cache_config,
         kv_format,
         mtp_gguf,
         mtp_depth,
@@ -455,10 +464,13 @@ fn samp_from_cmd(cmd: &GenCommand) -> SampCfg {
 
 fn emit_mem_only(eng: &NemochonkEngine, out: &mut (impl Write + ?Sized)) {
     let mf = probe_mem_figures();
+    let ec = eng.expert_cache_stats();
     let _ = write_mem_line(
         out,
         &[
             ("weights", eng.weights_bytes() as u64),
+            ("expert_cache", ec.mapped_bytes),
+            ("expert_reclaimable", ec.reclaimable_bytes),
             ("mtp", eng.mtp_bytes() as u64),
             ("conv_cache", eng.conv_cache_bytes() as u64),
             ("fp_mib", mf.fp_mib),
@@ -3073,7 +3085,11 @@ impl EngineCore for NemochonkCore<'_> {
                     freed = freed.saturating_add(kv_freed);
                     evicted.extend(ev);
                 }
-                ShedClass::DecodeGraphs | ShedClass::ExpertCache | ShedClass::PromptSnapshots => {}
+                ShedClass::ExpertCache => {
+                    let rel = self.eng.shrink_expert_cache(rem);
+                    freed = freed.saturating_add(rel);
+                }
+                ShedClass::DecodeGraphs | ShedClass::PromptSnapshots => {}
             }
         }
         let avail = talus_mem::probe::LinuxProcMemProbe::new()
@@ -3662,6 +3678,7 @@ pub fn run(argv: &[String], parse_ids: fn(&str) -> Result<Vec<i32>, String>) -> 
         kv_idle_evict_s: cfg.kv_config.idle_evict_s,
         kv_config: Some(cfg.kv_config.clone()),
         conv_cache_config: Some(cfg.conv_cache_config.clone()),
+        expert_cache_config: Some(cfg.expert_cache_config.clone()),
         mtp_gguf: cfg.mtp_gguf.clone(),
         mtp_draft_vocab: cfg.mtp_draft_vocab,
         mtp_draft_vocab_en: cfg.mtp_draft_vocab_en,

@@ -264,13 +264,17 @@ fn emit_mem_only(engine: &Gemma4Engine, out: &mut (impl Write + ?Sized)) -> io::
         // reporting them as file-resident too would double-count.
         file_kib = 0;
     }
+    let ec = engine.expert_cache_stats();
     write_mem_line(
         out,
         &[
             ("weights", f.weights as u64),
+            ("expert_cache", ec.mapped_bytes),
+            ("expert_reclaimable", ec.reclaimable_bytes),
             ("mtp", f.mtp as u64),
             ("packed", f.packed as u64),
             ("scratch", f.scratch as u64),
+            ("conv_cache", engine.conv_cache_bytes() as u64),
             ("slots", engine.kv_slots_bytes() as u64),
             ("gtt_mib", rss_kib / 1024),
             ("anon_mib", anon_kib / 1024),
@@ -1365,7 +1369,11 @@ impl EngineCore for Gemma4Core<'_> {
                         }
                     }
                 }
-                ShedClass::DecodeGraphs | ShedClass::ExpertCache | ShedClass::PromptSnapshots => {}
+                ShedClass::ExpertCache => {
+                    let rel = self.engine.shrink_expert_cache(rem);
+                    freed = freed.saturating_add(rel);
+                }
+                ShedClass::DecodeGraphs | ShedClass::PromptSnapshots => {}
             }
         }
         let avail = talus_mem::probe::LinuxProcMemProbe::new()
@@ -1567,11 +1575,14 @@ pub fn serve_main(args: impl Iterator<Item = String>) -> Result<i32> {
     let mut opts = Gemma4Options::default();
     let mut kv_cfg = talus_mem::KvConfig::default();
     let mut conv_cfg = talus_state::ConvCacheCliConfig::from_env();
+    let mut exp_cfg = talus_mem::ExpertCacheConfig::from_env();
     let mut i = 0;
     while i < argv.len() {
         if talus_mem::parse_kv_arg("talus-gemma4", &argv, &mut i, &mut kv_cfg)
             .map_err(|reason| talus_core_api::CoreError::InvalidArgument { reason })?
             || talus_state::parse_conv_cache_arg("talus-gemma4", &argv, &mut i, &mut conv_cfg)
+                .map_err(|reason| talus_core_api::CoreError::InvalidArgument { reason })?
+            || talus_mem::parse_expert_cache_arg("talus-gemma4", &argv, &mut i, &mut exp_cfg)
                 .map_err(|reason| talus_core_api::CoreError::InvalidArgument { reason })?
         {
             i += 1;
@@ -1623,6 +1634,7 @@ pub fn serve_main(args: impl Iterator<Item = String>) -> Result<i32> {
     }
     opts.kv_config = Some(kv_cfg);
     opts.conv_cache_config = Some(conv_cfg);
+    opts.expert_cache_config = Some(exp_cfg);
     let mut engine = Gemma4Engine::new(opts)?;
     serve(&mut engine, &[1])?;
     Ok(0)
