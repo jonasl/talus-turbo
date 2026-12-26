@@ -7,6 +7,7 @@
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/kv_q4.hpp"
+#include "talus_kv_codec.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -1454,6 +1455,38 @@ __device__ __forceinline__ wh8 pa_v16_to_h(const uint32_t* d) {
     for (int m = 0; m < 8; ++m) o[m] = pa_mag2h(__builtin_amdgcn_perm(d[2 * m + 1], d[2 * m], sel) ^ 0x64806480u);
     return __builtin_bit_cast(wh8, o);
 }
+// 16 consecutive 4-bit Lloyd-Max codes (2 dwords w0, w1) -> 16 FP16 fragment values.
+__device__ __forceinline__ wh8 pa_k16_lm4_to_h(uint32_t w0, uint32_t w1) {
+    wh8 o;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) o[i] = static_cast<_Float16>(talus::kv::lm4_dequant(static_cast<uint8_t>((w0 >> (i * 4)) & 0x0Fu)));
+#pragma unroll
+    for (int i = 0; i < 8; ++i) o[8 + i] = static_cast<_Float16>(talus::kv::lm4_dequant(static_cast<uint8_t>((w1 >> (i * 4)) & 0x0Fu)));
+    return o;
+}
+// 16 consecutive 2-bit Lloyd-Max codes (1 dword w0) -> 16 FP16 fragment values.
+__device__ __forceinline__ wh8 pa_k16_lm2_to_h(uint32_t w0) {
+    wh8 o;
+#pragma unroll
+    for (int i = 0; i < 16; ++i) o[i] = static_cast<_Float16>(talus::kv::lm2_dequant(static_cast<uint8_t>((w0 >> (i * 2)) & 3u)));
+    return o;
+}
+// Nibble J (0..3) of 16 cells' 16-bit LM4 V words d[0..15] -> 16 FP16 fragment values.
+template <int J>
+__device__ __forceinline__ wh8 pa_v16_lm4_to_h(const uint32_t* d) {
+    wh8 o;
+#pragma unroll
+    for (int c = 0; c < 16; ++c) o[c] = static_cast<_Float16>(talus::kv::lm4_dequant(static_cast<uint8_t>((d[c] >> (J * 4)) & 0x0Fu)));
+    return o;
+}
+// 2-bit field J (0..3) of 16 cells' 8-bit LM2 V words d[0..15] -> 16 FP16 fragment values.
+template <int J>
+__device__ __forceinline__ wh8 pa_v16_lm2_to_h(const uint32_t* d) {
+    wh8 o;
+#pragma unroll
+    for (int c = 0; c < 16; ++c) o[c] = static_cast<_Float16>(talus::kv::lm2_dequant(static_cast<uint8_t>((d[c] >> (J * 2)) & 3u)));
+    return o;
+}
 // W2 A7b (SHARE): the other half-wave's value of each lane (lane l <- lane l ^ 16)
 __device__ __forceinline__ uint32_t pa_swap(uint32_t x) {
     return __builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false);
@@ -1509,7 +1542,7 @@ struct alignas(16) SmemPipe {
 // TRIM (STRATA_PA_TRIM, default on): SmemPipe holds the 12 real head rows; the softmax passes on rows 12..15 (the
 // whole fourth wave, so the shuffles stay uniform), the q.k stage skips their partial writes, and p.v's A-fragment
 // reads of those rows pick zeros. The kept rows' arithmetic and order are untouched: the same output bits.
-template <bool SPLIT, bool GATE, bool SHARE, bool K8V4 = false, bool TRIM = false>
+template <bool SPLIT, bool GATE, bool SHARE, bool K8V4 = false, bool TRIM = false, int RHT_MODE = 0>
 __global__ void __launch_bounds__(THREADS) prompt_attn_wmma_pipe_kernel(const float* __restrict__ q, QsaAttnPools p,
                                                                         const int32_t* __restrict__ ids,
                                                                         const int32_t* __restrict__ steps,
@@ -1549,7 +1582,14 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_wmma_pipe_kernel(const fl
         if constexpr (SHARE) return page >= 0 ? (page * n_kv_heads + kvh) * page_size + (id & (page_size - 1)) : -1;
         else return page >= 0 ? (page * n_kv_heads + kvh) * page_size + (id % page_size) : -1;
     };
-    const __amdgpu_buffer_rsrc_t krsrc = __builtin_amdgcn_make_buffer_rsrc(const_cast<int8_t*>(p.k_q), (short) 0, (int) 0x7fffffff, 0x31004000);
+    constexpr bool K_LM4 = (RHT_MODE == 4 || RHT_MODE == 5);
+    constexpr bool K_LM2 = (RHT_MODE == 6);
+    constexpr bool V_LM4 = (RHT_MODE == 4);
+    constexpr bool V_LM2 = (RHT_MODE == 5 || RHT_MODE == 6);
+    const __amdgpu_buffer_rsrc_t krsrc = __builtin_amdgcn_make_buffer_rsrc(
+        K_LM4 ? reinterpret_cast<void*>(const_cast<uint8_t*>(p.k_q4))
+              : reinterpret_cast<void*>(const_cast<int8_t*>(p.k_q)),
+        (short) 0, (int) 0x7fffffff, 0x31004000);
     const __amdgpu_buffer_rsrc_t ksrsrc = __builtin_amdgcn_make_buffer_rsrc(const_cast<uint16_t*>(p.k_scale), (short) 0, (int) 0x7fffffff, 0x31004000);
     const __amdgpu_buffer_rsrc_t vsrsrc = __builtin_amdgcn_make_buffer_rsrc(
         K8V4 ? nullptr : const_cast<uint16_t*>(p.v_scale), (short) 0, (int) 0x7fffffff, 0x31004000);
@@ -1565,41 +1605,45 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_wmma_pipe_kernel(const fl
                             : 0.0f;
         }
     };
-    uint4 kx[2][4];
+    uint4 kx[2][K_LM2 ? 1 : (K_LM4 ? 2 : 4)];
     float ksc[2];
     auto load_k = [&](int row) {
+        constexpr int K_ROW_B = K_LM2 ? (HD / 4) : (K_LM4 ? (HD / 2) : HD);
+        constexpr int K_U4S   = K_LM2 ? 1 : (K_LM4 ? 2 : 4);
+        const int k_dim_off   = K_LM2 ? (dim0 >> 2) : (K_LM4 ? (dim0 >> 1) : dim0);
         if constexpr (SHARE) {   // kx[0] / ksc[0]: this lane's own cell (lane = cell)
             ksc[0] = __half2float(__ushort_as_half((unsigned short) __builtin_amdgcn_raw_buffer_load_b16(ksrsrc, row * (2 * (HD / KV_Q8_GROUP)) + gscale, 0, 0)));
-            const int off = row * HD + dim0;
+            const int off = row * K_ROW_B + k_dim_off;
 #pragma unroll
-            for (int kk = 0; kk < 4; ++kk) {
+            for (int kk = 0; kk < K_U4S; ++kk) {
                 const auto r = __builtin_amdgcn_raw_buffer_load_b128(krsrc, off + kk * 16, 0, 0);
                 kx[0][kk] = make_uint4(r[0], r[1], r[2], r[3]);
             }
             return;
         }
+        const uint8_t* k_ptr = K_LM4 ? p.k_q4 : reinterpret_cast<const uint8_t*>(p.k_q);
 #pragma unroll
         for (int nt = 0; nt < 2; ++nt) {
             const int rr = __shfl(row, nt * 16 + col);
             ksc[nt] = rr >= 0 ? __half2float(__ushort_as_half(__ldg(p.k_scale + (size_t) rr * (HD / KV_Q8_GROUP) + warp)))
                               : 0.0f;
-            const uint4* src = reinterpret_cast<const uint4*>(p.k_q + (size_t) (rr >= 0 ? rr : 0) * HD + dim0);
+            const uint4* src = reinterpret_cast<const uint4*>(k_ptr + (size_t) (rr >= 0 ? rr : 0) * K_ROW_B + k_dim_off);
 #pragma unroll
-            for (int kk = 0; kk < 4; ++kk) kx[nt][kk] = rr >= 0 ? __ldg(src + kk) : make_uint4(0, 0, 0, 0);
+            for (int kk = 0; kk < K_U4S; ++kk) kx[nt][kk] = rr >= 0 ? __ldg(src + kk) : make_uint4(0, 0, 0, 0);
         }
     };
-    uint32_t vd[WCH];   // per cell: V codes (int8: 4 bytes of dims dim0 + 4*col .. +3; k8v4: 4 packed q4 bytes)
+    uint32_t vd[WCH];   // per cell: V codes (int8: 4B, lm4: 2B, lm2: 1B, k8v4: 4B q4)
     float vds[K8V4 ? (SHARE ? WCH / 2 : WCH) : 1];   // k8v4: block_q4_0 FP16 scale per cell for this lane's 32-dim block
     constexpr int Q4_BYTES = (HD / QK4_0) * (int) sizeof(block_q4_0);
     const int q4_blk_off = (2 * warp + (col >> 3)) * (int) sizeof(block_q4_0);
     const int q4_lane_off = q4_blk_off + 2 + 4 * (col & 3);
-    // V codes through a buffer resource over the V pool: the row offset (wave-uniform) goes in soffset and the lane's
-    // byte offset in voffset, so a load costs no VALU address math. 32-bit offsets: a pool row is (page * n_kv_heads
-    // + kvh) * page_size + slot, so row * HD stays below the 2^31 bound up to 4M cells of context.
     const __amdgpu_buffer_rsrc_t vrsrc = __builtin_amdgcn_make_buffer_rsrc(
-        K8V4 ? reinterpret_cast<void*>(const_cast<uint8_t*>(p.v_q4)) : reinterpret_cast<void*>(const_cast<int8_t*>(p.v_q)),
+        (K8V4 || V_LM4) ? reinterpret_cast<void*>(const_cast<uint8_t*>(p.v_q4))
+                        : reinterpret_cast<void*>(const_cast<int8_t*>(p.v_q)),
         (short) 0, (int) 0x7fffffff, 0x31004000);
-    const int vlane = __builtin_amdgcn_readfirstlane(dim0) + 4 * col;
+    const int vlane = V_LM2 ? (__builtin_amdgcn_readfirstlane(dim0 >> 2) + col)
+                    : (V_LM4 ? (__builtin_amdgcn_readfirstlane(dim0 >> 1) + 2 * col)
+                             : (__builtin_amdgcn_readfirstlane(dim0) + 4 * col));
     auto load_v = [&](int row) {
         if constexpr (K8V4) {
             if constexpr (SHARE) {
@@ -1639,13 +1683,19 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_wmma_pipe_kernel(const fl
             }
             return;
         }
+        constexpr int V_ROW_B = V_LM2 ? (HD / 4) : (V_LM4 ? (HD / 2) : HD);
+        auto vload_one = [&](int voff, int soff) -> uint32_t {
+            if constexpr (V_LM2) return static_cast<uint32_t>(__builtin_amdgcn_raw_buffer_load_b8(vrsrc, voff, soff, 0));
+            else if constexpr (V_LM4) return static_cast<uint32_t>(__builtin_amdgcn_raw_buffer_load_b16(vrsrc, voff, soff, 0));
+            else return static_cast<uint32_t>(__builtin_amdgcn_raw_buffer_load_b32(vrsrc, voff, soff, 0));
+        };
         if constexpr (SHARE) {   // vd[0..15]: this half's 16 cells (a negative row reads 0)
-            const int rb = row * HD;
+            const int rb = row * V_ROW_B;
 #pragma unroll
             for (int c = 0; c < WCH / 2; ++c) {
                 const uint32_t n = (uint32_t) c * 0x11111111u;   // every lane of the half reads lane c's row
                 const int ro = (int) __builtin_amdgcn_permlane16((uint32_t) rb, (uint32_t) rb, n, n, false, false);
-                vd[c] = (uint32_t) __builtin_amdgcn_raw_buffer_load_b32(vrsrc, ro + vlane, 0, 0);
+                vd[c] = vload_one(ro + vlane, 0);
             }
             return;
         }
@@ -1653,13 +1703,13 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_wmma_pipe_kernel(const fl
 #pragma unroll
             for (int c = 0; c < WCH; ++c) {
                 const int rc = __builtin_amdgcn_readlane(row, c);
-                vd[c] = (uint32_t) __builtin_amdgcn_raw_buffer_load_b32(vrsrc, vlane, rc * HD, 0);
+                vd[c] = vload_one(vlane, rc * V_ROW_B);
             }
         } else {
 #pragma unroll
             for (int c = 0; c < WCH; ++c) {
                 const int rc = __builtin_amdgcn_readlane(row, c);
-                vd[c] = rc >= 0 ? (uint32_t) __builtin_amdgcn_raw_buffer_load_b32(vrsrc, vlane, rc * HD, 0) : 0u;
+                vd[c] = rc >= 0 ? vload_one(vlane, rc * V_ROW_B) : 0u;
             }
         }
     };
@@ -1738,13 +1788,25 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_wmma_pipe_kernel(const fl
             S.vsv[warp][lane] = vsc * vup;
         }
         const uint32_t valid = (uint32_t) __ballot(row_c >= 0);
+        auto unpack_k = [&](int nt, int kk) -> wh8 {
+            if constexpr (K_LM2) {
+                const uint4 u = kx[nt][0];
+                const uint32_t w = (kk == 0) ? u.x : ((kk == 1) ? u.y : ((kk == 2) ? u.z : u.w));
+                return pa_k16_lm2_to_h(w);
+            } else if constexpr (K_LM4) {
+                const uint4 u = kx[nt][kk >> 1];
+                return (kk & 1) ? pa_k16_lm4_to_h(u.z, u.w) : pa_k16_lm4_to_h(u.x, u.y);
+            } else {
+                return pa_k16_to_h(kx[nt][kk]);
+            }
+        };
         // q.k over this wave's 64 dims for two 16-cell tiles, times the cell's K scale for this group
         if constexpr (SHARE) {
             wf8 s0 = wf8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f}, s1 = s0;
 #pragma unroll
             for (int kk = 0; kk < 4; ++kk) {
                 wh8 b0, b1;
-                pa_share(pa_k16_to_h(kx[0][kk]), half, b0, b1);
+                pa_share(unpack_k(0, kk), half, b0, b1);
                 s0 = wmma_f16(qh[kk], b0, s0);
                 if constexpr (SPLIT) s0 = wmma_f16(ql[kk], b0, s0);
                 s1 = wmma_f16(qh[kk], b1, s1);
@@ -1765,7 +1827,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_wmma_pipe_kernel(const fl
             wf8 s = wf8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 #pragma unroll
             for (int kk = 0; kk < 4; ++kk) {
-                const wh8 b = pa_k16_to_h(kx[nt][kk]);
+                const wh8 b = unpack_k(nt, kk);
                 s = wmma_f16(qh[kk], b, s);
                 if constexpr (SPLIT) s = wmma_f16(ql[kk], b, s);
             }
@@ -1932,10 +1994,16 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_wmma_pipe_kernel(const fl
                     tj = wmma_f16(ah1, b1, tj);
                     if constexpr (SPLIT) tj = wmma_f16(al1, b1, tj);
                 };
-                pv_tile(tmp[0], pa_v16_to_h<0>(vd));
-                pv_tile(tmp[1], pa_v16_to_h<1>(vd));
-                pv_tile(tmp[2], pa_v16_to_h<2>(vd));
-                pv_tile(tmp[3], pa_v16_to_h<3>(vd));
+                auto unpack_v = [&](auto j_tag, const uint32_t* dv) -> wh8 {
+                    constexpr int J = decltype(j_tag)::value;
+                    if constexpr (V_LM2) return pa_v16_lm2_to_h<J>(dv);
+                    else if constexpr (V_LM4) return pa_v16_lm4_to_h<J>(dv);
+                    else return pa_v16_to_h<J>(dv);
+                };
+                pv_tile(tmp[0], unpack_v(std::integral_constant<int, 0>{}, vd));
+                pv_tile(tmp[1], unpack_v(std::integral_constant<int, 1>{}, vd));
+                pv_tile(tmp[2], unpack_v(std::integral_constant<int, 2>{}, vd));
+                pv_tile(tmp[3], unpack_v(std::integral_constant<int, 3>{}, vd));
             } else
 #pragma unroll
             for (int ks = 0; ks < 2; ++ks) {
@@ -1945,17 +2013,23 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_wmma_pipe_kernel(const fl
                 wh8 al;
                 if constexpr (SPLIT) al = col < G || !TRIM ? *reinterpret_cast<const wh8*>(&S.ph[SPLIT ? 1 : 0][warp][col][ks * 16]) : zero_h;
                 const uint32_t* d = vd + ks * 16;
+                auto unpack_v = [&](auto j_tag, const uint32_t* dv) -> wh8 {
+                    constexpr int J = decltype(j_tag)::value;
+                    if constexpr (V_LM2) return pa_v16_lm2_to_h<J>(dv);
+                    else if constexpr (V_LM4) return pa_v16_lm4_to_h<J>(dv);
+                    else return pa_v16_to_h<J>(dv);
+                };
                 wh8 b;
-                b = pa_v16_to_h<0>(d);
+                b = unpack_v(std::integral_constant<int, 0>{}, d);
                 tmp[0] = wmma_f16(ah, b, tmp[0]);
                 if constexpr (SPLIT) tmp[0] = wmma_f16(al, b, tmp[0]);
-                b = pa_v16_to_h<1>(d);
+                b = unpack_v(std::integral_constant<int, 1>{}, d);
                 tmp[1] = wmma_f16(ah, b, tmp[1]);
                 if constexpr (SPLIT) tmp[1] = wmma_f16(al, b, tmp[1]);
-                b = pa_v16_to_h<2>(d);
+                b = unpack_v(std::integral_constant<int, 2>{}, d);
                 tmp[2] = wmma_f16(ah, b, tmp[2]);
                 if constexpr (SPLIT) tmp[2] = wmma_f16(al, b, tmp[2]);
-                b = pa_v16_to_h<3>(d);
+                b = unpack_v(std::integral_constant<int, 3>{}, d);
                 tmp[3] = wmma_f16(ah, b, tmp[3]);
                 if constexpr (SPLIT) tmp[3] = wmma_f16(al, b, tmp[3]);
             }
@@ -2082,22 +2156,41 @@ bool launch_wmma(const float* q, const QsaAttnPools& pools, const int32_t* ids, 
         float* at = attn ? attn + q0 * s.n_head * HD : nullptr;
         const float* gq = o16 ? qf + q0 * s.n_head * 2 * HD : nullptr;
         uint16_t* oo = o16 ? o16 + q0 * ld16 : nullptr;
-        const bool k8v4 = (pools.v_q4 != nullptr && pools.v_q == nullptr);
+        const int rht_mode = (pools.k_q4 != nullptr && pools.k_scale != nullptr && pools.v_scale != nullptr)
+                                 ? (pools.k_q != nullptr ? 6 : (pools.v_q != nullptr ? 5 : 4))
+                                 : 0;
+        const bool k8v4 = (rht_mode == 0 && pools.v_q4 != nullptr && pools.v_q == nullptr);
         // STRATA_PA_TRIM (default on; =0 the 16-row buffers): the trimmed kernel keeps 12 rows of part / ph in LDS
         static const bool pa_trim = [] { const char* e = std::getenv("STRATA_PA_TRIM"); return e == nullptr || e[0] != '0'; }();
         const bool rpf = pa_rpf();
 #define PA_PIPE_ARGS qq, pools, ii, ss, kvn, pl, scale_log2, at, ic, gq, oo, ld16, rpf
 #define PA_K8V4_ARGS qq, pools, ii, ss, kvn, pl, scale_log2, at, ic, nullptr, nullptr, 0, rpf
 #define PA_LAUNCH_PIPE(SP, GT, SH) do { \
-        if (pa_trim) prompt_attn_wmma_pipe_kernel<SP, GT, SH, false, true><<<grid, THREADS, 0, st>>>(PA_PIPE_ARGS); \
-        else prompt_attn_wmma_pipe_kernel<SP, GT, SH, false, false><<<grid, THREADS, 0, st>>>(PA_PIPE_ARGS); \
+        if (pa_trim) prompt_attn_wmma_pipe_kernel<SP, GT, SH, false, true, 0><<<grid, THREADS, 0, st>>>(PA_PIPE_ARGS); \
+        else prompt_attn_wmma_pipe_kernel<SP, GT, SH, false, false, 0><<<grid, THREADS, 0, st>>>(PA_PIPE_ARGS); \
     } while (0)
 #define PA_LAUNCH_K8V4(SP, SH) do { \
-        if (pa_trim) prompt_attn_wmma_pipe_kernel<SP, false, SH, true, true><<<grid, THREADS, 0, st>>>(PA_K8V4_ARGS); \
-        else prompt_attn_wmma_pipe_kernel<SP, false, SH, true, false><<<grid, THREADS, 0, st>>>(PA_K8V4_ARGS); \
+        if (pa_trim) prompt_attn_wmma_pipe_kernel<SP, false, SH, true, true, 0><<<grid, THREADS, 0, st>>>(PA_K8V4_ARGS); \
+        else prompt_attn_wmma_pipe_kernel<SP, false, SH, true, false, 0><<<grid, THREADS, 0, st>>>(PA_K8V4_ARGS); \
+    } while (0)
+#define PA_LAUNCH_RHT(RM, SP, SH) do { \
+        if (pa_trim) prompt_attn_wmma_pipe_kernel<SP, false, SH, false, true, RM><<<grid, THREADS, 0, st>>>(PA_K8V4_ARGS); \
+        else prompt_attn_wmma_pipe_kernel<SP, false, SH, false, false, RM><<<grid, THREADS, 0, st>>>(PA_K8V4_ARGS); \
     } while (0)
         // SPLIT keeps the unshared loads: the shared variant spills 45 VGPRs there and runs slower
-        if (k8v4 && pipe == 2 && f) PA_LAUNCH_K8V4(false, true);
+        if (rht_mode == 4) {
+            if (pipe == 2 && f) PA_LAUNCH_RHT(4, false, true);
+            else if (f) PA_LAUNCH_RHT(4, false, false);
+            else PA_LAUNCH_RHT(4, true, false);
+        } else if (rht_mode == 5) {
+            if (pipe == 2 && f) PA_LAUNCH_RHT(5, false, true);
+            else if (f) PA_LAUNCH_RHT(5, false, false);
+            else PA_LAUNCH_RHT(5, true, false);
+        } else if (rht_mode == 6) {
+            if (pipe == 2 && f) PA_LAUNCH_RHT(6, false, true);
+            else if (f) PA_LAUNCH_RHT(6, false, false);
+            else PA_LAUNCH_RHT(6, true, false);
+        } else if (k8v4 && pipe == 2 && f) PA_LAUNCH_K8V4(false, true);
         else if (k8v4 && f) PA_LAUNCH_K8V4(false, false);
         else if (k8v4) PA_LAUNCH_K8V4(true, false);
         else if (o16 != nullptr && pipe == 2 && f) PA_LAUNCH_PIPE(false, true, true);
@@ -2106,6 +2199,7 @@ bool launch_wmma(const float* q, const QsaAttnPools& pools, const int32_t* ids, 
         else if (pipe == 2 && f) PA_LAUNCH_PIPE(false, false, true);
         else if (pipe >= 1 && f) PA_LAUNCH_PIPE(false, false, false);
         else if (pipe >= 1) PA_LAUNCH_PIPE(true, false, false);
+#undef PA_LAUNCH_RHT
 #undef PA_LAUNCH_K8V4
 #undef PA_LAUNCH_PIPE
         else if (fast && n_q >= min_t)
@@ -2196,12 +2290,17 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
         turing = cc[dev] < 80;
     }
 #if defined(__HIPCC__)
-    // the tensor-core kernels are compiled out on AMD (its major version is not a CUDA sm); RDNA4 has its own int8-KV
-    // matrix-core kernel, opt-in (STRATA_HIP_WMMA=1); everything else keeps the old kernel
+    // the tensor-core kernels are compiled out on AMD (its major version is not a CUDA sm); RDNA3.5/4 has its own
+    // matrix-core kernel (STRATA_HIP_WMMA=1) supporting INT8, K8V4, and RHT_K4V4/K4V2/K2V2.
     (void) turing; (void) volta;
-    if (pools.k_q != nullptr && pools.k_scale != nullptr && pools.k_q4 == nullptr &&
+    const bool hip_int8_or_k8v4 =
+        pools.k_q != nullptr && pools.k_scale != nullptr && pools.k_q4 == nullptr &&
         ((pools.v_q != nullptr && pools.v_scale != nullptr && pools.v_q4 == nullptr) ||
-         (pools.v_q == nullptr && pools.v_q4 != nullptr && pipe_mode((int) s.page_size) >= 1)) &&
+         (pools.v_q == nullptr && pools.v_q4 != nullptr && pipe_mode((int) s.page_size) >= 1));
+    const bool hip_rht =
+        pools.k_q4 != nullptr && pools.k_scale != nullptr && pools.v_scale != nullptr &&
+        (pools.v_q4 != nullptr || pools.v_q != nullptr) && pipe_mode((int) s.page_size) >= 1;
+    if ((hip_int8_or_k8v4 || hip_rht) &&
         s.head_dim == HD && s.n_head == (int64_t) G * s.n_head_kv &&
         cap > 0 && ids && steps && pools.page_table && hip_wmma_usable())
         return launch_wmma(q, pools, ids, steps, cap, s, attn, n_q, (cudaStream_t) stream);
