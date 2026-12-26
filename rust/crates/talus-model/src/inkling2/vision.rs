@@ -108,6 +108,10 @@ struct Inkling2VitGpu {
     mm2_w: DevBuf, // [2304, 4096] BF16
 }
 
+// Device allocations are owned exclusively by `Inkling2Vision` and moved once onto the
+// dedicated `talus_sched::AsyncVisionWorker` thread; they are never shared concurrently.
+unsafe impl Send for Inkling2VitGpu {}
+
 impl Inkling2VitGpu {
     fn load(path: &Path, n_layers: usize) -> Result<Self> {
         let gm = GgufModel::open(path)?;

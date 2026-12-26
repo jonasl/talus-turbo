@@ -3,21 +3,23 @@
 //! Rides `talus_sched::batch::serve_batched_stdio` (`BatchedEngineBackend`), `PrefillScheduler`,
 //! `DecodeInterleaver`, `talus_model::grammar::GrammarCtx`, and `talus_spec::sampling`.
 
+use std::ffi::c_void;
 use std::io::{self, Write};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
+use hip_sys::{hipStreamCreate, hipStreamDestroy, hipStream_t};
 use talus_core_api::KvFormat;
 use talus_mem::probe::{parse_meminfo, probe_mem_figures};
 use talus_sched::write_mem_line;
 use talus_sched::{
     apply_yield_decode_events,
     batch::{serve_batched_stdio, LoopTimers, ServeStartup},
-    drain_layer_yield_decode, AdmitOutcome, BatchedEngineDriver, ClearOutcome, DecodeInterleaver,
-    DecodeStepEvent, DriverSlot, DriverSlotPhase, EngineCore, FinishReason, FirstTokenOutcome,
-    InputQueue, LayerYieldPlanner, PrefillChunkOutcome, PrefillError, SessionCommandOutcome,
-    SlotId, SlotRequest, SlotRequestError,
+    drain_layer_yield_decode, parse_img_px, AdmitOutcome, AsyncVisionWorker, BatchedEngineDriver,
+    ClearOutcome, DecodeInterleaver, DecodeStepEvent, DriverSlot, DriverSlotPhase, EngineCore,
+    FinishReason, FirstTokenOutcome, InputQueue, LayerYieldPlanner, PrefillChunkOutcome,
+    PrefillError, SessionCommandOutcome, SlotId, SlotRequest, SlotRequestError, VisionPollOutcome,
 };
 use talus_spec::confpre::ConfPrefix;
 use talus_spec::copy::{adaptive_copy_window_cap, copy_env_f64, CopyMatch};
@@ -35,8 +37,8 @@ use crate::inkling2::engine::{
     Inkling2Engine, Inkling2Options, MAX_BATCH_SLOTS, MAX_VERIFY_TOKENS,
 };
 use crate::inkling2::feag3::FEAG3_MAX_DRAFT_K;
-use crate::inkling2::ffi::TKI_KV_F16;
-use crate::inkling2::vision::Inkling2Vision;
+use crate::inkling2::ffi::{Tki, TKI_KV_F16};
+use crate::inkling2::vision::{Inkling2Vision, Inkling2VisionPic};
 
 #[derive(Debug, Clone)]
 struct Inkling2Cli {
@@ -509,6 +511,53 @@ impl TreeSpecCfg {
     }
 }
 
+struct VisionWorkerGpu {
+    tki: Tki,
+    blas: *mut c_void,
+    stream: hipStream_t,
+}
+
+// Created, used, and dropped exclusively on the dedicated AsyncVisionWorker thread.
+unsafe impl Send for VisionWorkerGpu {}
+
+impl VisionWorkerGpu {
+    fn open() -> Result<Self, String> {
+        let tki = Tki::load().map_err(|e| e.to_string())?;
+        let mut stream: hipStream_t = std::ptr::null_mut();
+        let rc = unsafe { hipStreamCreate(&mut stream) };
+        if !rc.is_success() {
+            return Err(format!(
+                "inkling2-vit hipStreamCreate failed: {}",
+                hip_sys::error_string(rc)
+            ));
+        }
+        let mut blas: *mut c_void = std::ptr::null_mut();
+        let brc = unsafe { (tki.tki_blas_create)(&mut blas) };
+        if brc != 0 {
+            unsafe {
+                let _ = hipStreamDestroy(stream);
+            }
+            return Err(format!("inkling2-vit tki_blas_create failed: {brc}"));
+        }
+        Ok(Self { tki, blas, stream })
+    }
+}
+
+impl Drop for VisionWorkerGpu {
+    fn drop(&mut self) {
+        if !self.blas.is_null() {
+            unsafe {
+                let _ = (self.tki.tki_blas_destroy)(self.blas);
+            }
+        }
+        if !self.stream.is_null() {
+            unsafe {
+                let _ = hipStreamDestroy(self.stream);
+            }
+        }
+    }
+}
+
 struct TreeVerifyOutcome {
     accepted: usize,
     path_nodes: Vec<usize>,
@@ -862,6 +911,170 @@ impl AdaptiveCopy {
     }
 }
 
+
+type Inkling2VisionEncodeRes = Result<(Vec<Arc<Inkling2VisionPic>>, f64, f64, String), String>;
+
+enum Inkling2VisionJob {
+    Encode {
+        slot: usize,
+        img_keys: Option<String>,
+        img_px: Option<String>,
+        frame: Option<Vec<u8>>,
+    },
+    Clear {
+        reply: Arc<(Mutex<Option<String>>, Condvar)>,
+    },
+    Trim {
+        target_bytes: usize,
+        reply: Arc<(Mutex<Option<(usize, String)>>, Condvar)>,
+    },
+}
+
+struct Inkling2VisionDone {
+    slot: usize,
+    res: Inkling2VisionEncodeRes,
+}
+
+/// Dedicated background vision worker owning `Inkling2Vision` (backed by
+/// `talus_sched::AsyncVisionWorker` so ViT encoding overlaps LLM prefill/decode
+/// and cache clearing/trimming stays FIFO-serialized against in-flight encodes).
+struct Inkling2VisionWorker {
+    vgeom_line: String,
+    inner: AsyncVisionWorker<Inkling2VisionJob, Inkling2VisionDone>,
+}
+
+impl Inkling2VisionWorker {
+    fn spawn(mut vis: Inkling2Vision) -> Self {
+        let vgeom_line = vis.vgeom_line();
+        let inner = AsyncVisionWorker::spawn("talus-inkling2-vision", || {}, {
+            let mut gpu: Option<VisionWorkerGpu> = None;
+            move |job: Inkling2VisionJob| match job {
+                Inkling2VisionJob::Clear { reply } => {
+                    vis.cache.clear();
+                    *reply.0.lock().unwrap() = Some(vis.vrow_line());
+                    reply.1.notify_one();
+                    None
+                }
+                Inkling2VisionJob::Trim {
+                    target_bytes,
+                    reply,
+                } => {
+                    let freed = vis.trim_cache(target_bytes);
+                    *reply.0.lock().unwrap() = Some((freed, vis.vrow_line()));
+                    reply.1.notify_one();
+                    None
+                }
+                Inkling2VisionJob::Encode {
+                    slot,
+                    img_keys,
+                    img_px,
+                    frame,
+                } => {
+                    let res = (|| -> Inkling2VisionEncodeRes {
+                        let t0 = Instant::now();
+                        let Some(px_str) = img_px.as_deref() else {
+                            return Err(
+                                "inkling2 vision: @px RGB frame with img_px required".to_string()
+                            );
+                        };
+                        let spec = parse_img_px(px_str)
+                            .ok_or_else(|| format!("inkling2 vision: invalid img_px={px_str:?}"))?;
+                        let data = frame
+                            .as_deref()
+                            .ok_or_else(|| "inkling2 vision: missing frame bytes".to_string())?;
+                        if data.len() < spec.bytes {
+                            return Err(format!(
+                                "inkling2 vision: truncated frame ({} < {})",
+                                data.len(),
+                                spec.bytes
+                            ));
+                        }
+                        let keys: Vec<&str> = img_keys
+                            .as_deref()
+                            .map(|s| s.split(',').collect())
+                            .unwrap_or_default();
+                        if gpu.is_none() {
+                            gpu = Some(VisionWorkerGpu::open()?);
+                        }
+                        let g = gpu.as_ref().unwrap();
+                        let prep_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                        let mut pics = Vec::with_capacity(spec.sizes.len());
+                        let mut off = 0usize;
+                        for (i, &(w, h)) in spec.sizes.iter().enumerate() {
+                            let len = (w as usize) * (h as usize) * 3;
+                            let slice = &data[off..off + len];
+                            off += len;
+                            let key = keys.get(i).copied().unwrap_or("");
+                            let pic = vis
+                                .encode_rgb(
+                                    slice, w as usize, h as usize, key, &g.tki, g.blas, g.stream,
+                                )
+                                .map_err(|e| e.to_string())?;
+                            pics.push(pic);
+                        }
+                        let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                        Ok((pics, total_ms, prep_ms, vis.vrow_line()))
+                    })();
+                    Some(Inkling2VisionDone { slot, res })
+                }
+            }
+        });
+        Self { vgeom_line, inner }
+    }
+
+    fn submit_async(
+        &self,
+        slot: usize,
+        img_keys: Option<String>,
+        img_px: Option<String>,
+        frame: Option<Vec<u8>>,
+    ) {
+        self.inner.submit(Inkling2VisionJob::Encode {
+            slot,
+            img_keys,
+            img_px,
+            frame,
+        });
+    }
+
+    fn try_take_done(&self) -> Option<Inkling2VisionDone> {
+        self.inner.try_recv()
+    }
+
+    fn clear_sync(&self) -> String {
+        let reply = Arc::new((Mutex::new(None), Condvar::new()));
+        self.inner.submit(Inkling2VisionJob::Clear {
+            reply: Arc::clone(&reply),
+        });
+        let (mu, cv) = &*reply;
+        let mut g = mu.lock().unwrap();
+        while g.is_none() {
+            g = cv.wait(g).unwrap();
+        }
+        g.take().unwrap()
+    }
+
+    fn trim_sync(&self, target_bytes: usize) -> (usize, String) {
+        let reply = Arc::new((Mutex::new(None), Condvar::new()));
+        self.inner.submit(Inkling2VisionJob::Trim {
+            target_bytes,
+            reply: Arc::clone(&reply),
+        });
+        let (mu, cv) = &*reply;
+        let mut g = mu.lock().unwrap();
+        while g.is_none() {
+            g = cv.wait(g).unwrap();
+        }
+        g.take().unwrap()
+    }
+}
+
+struct PendingInkling2Vision {
+    prompt_ids: Vec<i32>,
+    use_cache: bool,
+    state: Inkling2SlotState,
+}
+
 struct Inkling2SlotState {
     generated: Vec<i32>,
     next_tok: Option<i32>,
@@ -871,14 +1084,18 @@ struct Inkling2SlotState {
     eos_ids: Vec<i32>,
     matcher: Option<Matcher>,
     copy_proposer: Option<AdaptiveCopy>,
+    vision_pics: Vec<Arc<Inkling2VisionPic>>,
+    vision_row_off: usize,
 }
 
 struct Inkling2Core {
     eng: Inkling2Engine,
     eos_ids: Vec<i32>,
     grammar_ctx: Option<GrammarCtx>,
-    vision: Option<Inkling2Vision>,
     tree_cfg: TreeSpecCfg,
+    vision_worker: Option<Inkling2VisionWorker>,
+    pending_vision: Vec<Option<PendingInkling2Vision>>,
+    img_tok: Option<i32>,
     mem_dirty: bool,
 }
 
@@ -887,16 +1104,85 @@ impl Inkling2Core {
         eng: Inkling2Engine,
         eos_ids: Vec<i32>,
         grammar_ctx: Option<GrammarCtx>,
-        vision: Option<Inkling2Vision>,
+        vision_worker: Option<Inkling2VisionWorker>,
     ) -> Self {
+        let n_slots = eng.sessions.len();
+        let img_tok = std::env::var("TALUS_INKLING2_IMG_TOK")
+            .ok()
+            .and_then(|v| v.trim().parse::<i32>().ok());
         Self {
             eng,
             eos_ids,
             grammar_ctx,
-            vision,
             tree_cfg: TreeSpecCfg::from_env(),
+            vision_worker,
+            pending_vision: (0..n_slots).map(|_| None).collect(),
+            img_tok,
             mem_dirty: true,
         }
+    }
+
+    fn prepare_prefix_for_slot(
+        &mut self,
+        slot: usize,
+        prompt_ids: &[i32],
+        use_cache: bool,
+        busy_slots: &[bool],
+        allow_sibling_swap: bool,
+    ) -> std::result::Result<usize, String> {
+        let mut reuse = if use_cache {
+            let seen = &self.eng.sessions[slot].seen_tokens;
+            if !seen.is_empty()
+                && prompt_ids.len() > seen.len()
+                && prompt_ids[..seen.len()] == seen[..]
+            {
+                seen.len()
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        if allow_sibling_swap && use_cache && reuse == 0 {
+            let mut best_other: Option<(usize, usize)> = None;
+            for (other, &active) in busy_slots.iter().enumerate() {
+                if other == slot || active {
+                    continue;
+                }
+                let seen = &self.eng.sessions[other].seen_tokens;
+                if !seen.is_empty()
+                    && prompt_ids.len() > seen.len()
+                    && prompt_ids[..seen.len()] == seen[..]
+                    && best_other.is_none_or(|(_, bl)| seen.len() > bl)
+                {
+                    best_other = Some((other, seen.len()));
+                }
+            }
+            if let Some((other, len)) = best_other {
+                self.eng.swap_slots(slot, other);
+                reuse = len;
+                self.mem_dirty = true;
+            }
+        }
+        if reuse == 0 {
+            let _ = self.eng.park_slot(slot);
+            if use_cache {
+                if let Ok(n) = self.eng.try_restore_parked(slot, prompt_ids) {
+                    if n > 0 {
+                        reuse = n;
+                        self.mem_dirty = true;
+                    }
+                }
+            }
+            if reuse == 0 {
+                self.eng.reset_slot(slot).map_err(|e| e.to_string())?;
+            }
+        }
+        if reuse >= prompt_ids.len() || (reuse > 0 && self.eng.sessions[slot].n_seen != reuse) {
+            self.eng.reset_slot(slot).map_err(|e| e.to_string())?;
+            reuse = 0;
+        }
+        Ok(reuse)
     }
 }
 
@@ -1343,7 +1629,7 @@ impl EngineCore for Inkling2Core {
     }
 
     fn vision_enabled(&self) -> bool {
-        self.vision.is_some()
+        self.vision_worker.is_some()
     }
 
     fn pool_report(&self) -> (u64, u64, u64, Vec<u64>, u64) {
@@ -1408,75 +1694,17 @@ impl EngineCore for Inkling2Core {
         &mut self,
         id: SlotId,
         req: SlotRequest,
-        _frame: Option<Vec<u8>>,
+        frame: Option<Vec<u8>>,
         busy_slots: &[bool],
     ) -> std::result::Result<AdmitOutcome<Self::SlotState>, SlotRequestError> {
         let slot = id.batch_index().unwrap_or(0);
         let is_bp = req.is_bprefill();
+        let is_vis = req.is_vision();
+        let img_keys = req.img_keys;
+        let img_px = req.img_px;
         let parsed = req.gen;
         if parsed.prompt_ids.is_empty() {
             return Err(SlotRequestError::new(Some(slot), is_bp, "empty prompt"));
-        }
-
-        // Strict prefix reuse check (ShortConv-4 and SWA rings are causal/rolling).
-        // If `slot` misses, check idle siblings for an O(1) zero-copy swap first.
-        let mut reuse = if parsed.use_cache {
-            let seen = &self.eng.sessions[slot].seen_tokens;
-            if !seen.is_empty()
-                && parsed.prompt_ids.len() > seen.len()
-                && parsed.prompt_ids[..seen.len()] == seen[..]
-            {
-                seen.len()
-            } else {
-                0
-            }
-        } else {
-            0
-        };
-        if parsed.use_cache && reuse == 0 {
-            let mut best_other: Option<(usize, usize)> = None;
-            for (other, &active) in busy_slots.iter().enumerate() {
-                if other == slot || active {
-                    continue;
-                }
-                let seen = &self.eng.sessions[other].seen_tokens;
-                if !seen.is_empty()
-                    && parsed.prompt_ids.len() > seen.len()
-                    && parsed.prompt_ids[..seen.len()] == seen[..]
-                    && best_other.is_none_or(|(_, bl)| seen.len() > bl)
-                {
-                    best_other = Some((other, seen.len()));
-                }
-            }
-            if let Some((other, len)) = best_other {
-                self.eng.swap_slots(slot, other);
-                reuse = len;
-                self.mem_dirty = true;
-            }
-        }
-        if reuse == 0 {
-            let _ = self.eng.park_slot(slot);
-            if parsed.use_cache {
-                if let Ok(n) = self.eng.try_restore_parked(slot, &parsed.prompt_ids) {
-                    if n > 0 {
-                        reuse = n;
-                        self.mem_dirty = true;
-                    }
-                }
-            }
-            if reuse == 0 {
-                if let Err(e) = self.eng.reset_slot(slot) {
-                    return Err(SlotRequestError::new(Some(slot), is_bp, e.to_string()));
-                }
-            }
-        }
-        if reuse >= parsed.prompt_ids.len()
-            || (reuse > 0 && self.eng.sessions[slot].n_seen != reuse)
-        {
-            if let Err(e) = self.eng.reset_slot(slot) {
-                return Err(SlotRequestError::new(Some(slot), is_bp, e.to_string()));
-            }
-            reuse = 0;
         }
 
         let samp = SampCfg {
@@ -1519,20 +1747,115 @@ impl EngineCore for Inkling2Core {
             None
         };
 
+        let state = Inkling2SlotState {
+            generated: Vec::new(),
+            next_tok: None,
+            samp,
+            rng,
+            ignore_eos: parsed.ignore_eos,
+            eos_ids: self.eos_ids.clone(),
+            matcher,
+            copy_proposer,
+            vision_pics: Vec::new(),
+            vision_row_off: 0,
+        };
+
+        if is_vis {
+            let Some(ref vw) = self.vision_worker else {
+                return Err(SlotRequestError::new(
+                    Some(slot),
+                    is_bp,
+                    "vision tower not loaded",
+                ));
+            };
+            self.pending_vision[slot] = Some(PendingInkling2Vision {
+                prompt_ids: parsed.prompt_ids,
+                use_cache: parsed.use_cache,
+                state,
+            });
+            vw.submit_async(slot, img_keys, img_px, frame);
+            return Ok(AdmitOutcome::PendingVision {
+                state: Inkling2SlotState {
+                    generated: Vec::new(),
+                    next_tok: None,
+                    samp: SampCfg::default(),
+                    rng: Mt19937_64::default(),
+                    ignore_eos: parsed.ignore_eos,
+                    eos_ids: self.eos_ids.clone(),
+                    matcher: None,
+                    copy_proposer: None,
+                    vision_pics: Vec::new(),
+                    vision_row_off: 0,
+                },
+            });
+        }
+
+        let reuse = self
+            .prepare_prefix_for_slot(slot, &parsed.prompt_ids, parsed.use_cache, busy_slots, true)
+            .map_err(|e| SlotRequestError::new(Some(slot), is_bp, e))?;
+
         Ok(AdmitOutcome::Prefill {
             reuse,
             exact_tok: None,
-            state: Inkling2SlotState {
-                generated: Vec::new(),
-                next_tok: None,
-                samp,
-                rng,
-                ignore_eos: parsed.ignore_eos,
-                eos_ids: self.eos_ids.clone(),
-                matcher,
-                copy_proposer,
-            },
+            state,
         })
+    }
+
+    fn poll_vision(&mut self) -> Vec<VisionPollOutcome<Self::SlotState>> {
+        let mut out = Vec::new();
+        let Some(vw) = self.vision_worker.as_ref() else {
+            return out;
+        };
+        let mut ready_jobs = Vec::new();
+        while let Some(done) = vw.try_take_done() {
+            ready_jobs.push(done);
+        }
+        for done in ready_jobs {
+            let Some(mut pv) = self.pending_vision[done.slot].take() else {
+                continue;
+            };
+            match done.res {
+                Err(error) => out.push(VisionPollOutcome::Failed {
+                    slot: done.slot,
+                    error,
+                }),
+                Ok((pics, vision_total_ms, vision_prep_ms, vrow_line)) => {
+                    let reuse = match self.prepare_prefix_for_slot(
+                        done.slot,
+                        &pv.prompt_ids,
+                        pv.use_cache,
+                        &[],
+                        false,
+                    ) {
+                        Ok(r) => r,
+                        Err(error) => {
+                            out.push(VisionPollOutcome::Failed {
+                                slot: done.slot,
+                                error,
+                            });
+                            continue;
+                        }
+                    };
+                    if let Some(img_tok) = self.img_tok {
+                        pv.state.vision_row_off = pv.prompt_ids[..reuse]
+                            .iter()
+                            .filter(|&&id| id == img_tok)
+                            .count();
+                    }
+                    pv.state.vision_pics = pics;
+                    out.push(VisionPollOutcome::Ready {
+                        slot: done.slot,
+                        vrow_line: Some(vrow_line),
+                        vision_total_ms,
+                        vision_prep_ms,
+                        reuse,
+                        exact_tok: None,
+                        state: pv.state,
+                    });
+                }
+            }
+        }
+        out
     }
 
     fn prefill_chunk(
@@ -1592,12 +1915,49 @@ impl EngineCore for Inkling2Core {
                 }
                 Ok((0.0, keep))
             };
+        let mut flat_rows: Vec<(usize, usize, usize)> = Vec::new(); // (local_idx, pic_idx, row_off)
+        if let Some(img_tok) = self.img_tok {
+            if !slot.state.vision_pics.is_empty() {
+                let cur_row = slot.state.vision_row_off;
+                let mut next_row = cur_row;
+                let mut pic_idx = 0usize;
+                let mut rem_skip = cur_row;
+                while pic_idx < slot.state.vision_pics.len()
+                    && rem_skip >= slot.state.vision_pics[pic_idx].n_rows
+                {
+                    rem_skip -= slot.state.vision_pics[pic_idx].n_rows;
+                    pic_idx += 1;
+                }
+                let mut in_pic_off = rem_skip;
+                for (li, &tok) in slice.iter().enumerate() {
+                    if tok == img_tok && pic_idx < slot.state.vision_pics.len() {
+                        let pic = &slot.state.vision_pics[pic_idx];
+                        flat_rows.push((li, pic_idx, in_pic_off));
+                        in_pic_off += 1;
+                        next_row += 1;
+                        if in_pic_off >= pic.n_rows {
+                            in_pic_off = 0;
+                            pic_idx += 1;
+                        }
+                    }
+                }
+                slot.state.vision_row_off = next_row;
+            }
+        }
+        let vision_overrides: Vec<(usize, &[f32])> = flat_rows
+            .iter()
+            .map(|&(li, pi, ro)| {
+                let pic = &slot.state.vision_pics[pi];
+                let d = pic.hidden;
+                (li, &pic.embeds[ro * d..(ro + 1) * d])
+            })
+            .collect();
         let outcome = self
             .eng
             .prefill_chunk_with_vision_yield(
                 s,
                 slice,
-                &[],
+                &vision_overrides,
                 is_last,
                 None,
                 yield_planner,
@@ -1693,13 +2053,10 @@ impl EngineCore for Inkling2Core {
         }
         let (evicted, _) = self.eng.shrink_idle(0, busy);
         let _ = self.eng.conv_cache.clear();
-        let vrow = self.vision.as_mut().and_then(|vis| {
-            if vis.trim_cache(0) > 0 {
-                Some(vis.vrow_line())
-            } else {
-                None
-            }
-        });
+        let vrow = self
+            .vision_worker
+            .as_ref()
+            .map(Inkling2VisionWorker::clear_sync);
         self.mem_dirty = true;
         (false, evicted, vrow)
     }
@@ -1712,10 +2069,10 @@ impl EngineCore for Inkling2Core {
     ) -> (u64, u64, Vec<usize>, Option<String>) {
         self.eng.drop_graphs();
         let mut freed = 0usize;
-        let vrow = self.vision.as_mut().and_then(|vis| {
-            let vf = vis.trim_cache((target_bytes as usize).saturating_sub(freed));
+        let vrow = self.vision_worker.as_ref().and_then(|vw| {
+            let (vf, line) = vw.trim_sync((target_bytes as usize).saturating_sub(freed));
             freed += vf;
-            (vf > 0).then(|| vis.vrow_line())
+            (vf > 0).then_some(line)
         });
         let rem_cc = (target_bytes as usize).saturating_sub(freed);
         if target_bytes == 0 || rem_cc > 0 {
@@ -1738,6 +2095,9 @@ impl EngineCore for Inkling2Core {
     }
 
     fn clear_all(&mut self) -> ClearOutcome {
+        for pv in &mut self.pending_vision {
+            *pv = None;
+        }
         for s in 0..self.eng.sessions.len() {
             let _ = self.eng.reset_slot(s);
         }
@@ -1745,6 +2105,14 @@ impl EngineCore for Inkling2Core {
         ClearOutcome {
             cleared_tokens: 0,
             reply_line: None,
+        }
+    }
+
+    fn on_slot_finished(&mut self, slot: DriverSlot<Self::SlotState>, _reason: FinishReason) {
+        if let Some(s) = slot.id.batch_index() {
+            if let Some(pv) = self.pending_vision.get_mut(s) {
+                *pv = None;
+            }
         }
     }
 
@@ -1764,9 +2132,9 @@ impl EngineCore for Inkling2Core {
 
     fn vgeom_line(&self) -> Option<String> {
         Some(
-            self.vision
+            self.vision_worker
                 .as_ref()
-                .map_or_else(|| "VGEOM 0 0 0".to_string(), Inkling2Vision::vgeom_line),
+                .map_or_else(|| "VGEOM 0 0 0".to_string(), |vw| vw.vgeom_line.clone()),
         )
     }
 
@@ -1861,12 +2229,14 @@ pub fn run(argv: &[String], parse_ids: fn(&str) -> std::result::Result<Vec<i32>,
             .as_deref()
             .and_then(|p| Inkling2Vision::open(p, 512 * 1024 * 1024).ok());
         let vrow = vision.as_ref().map(Inkling2Vision::vrow_line);
+        let vision_worker = vision.map(Inkling2VisionWorker::spawn);
         let kv_str = KvFormat::from_tki_abi(cli.kv_format).as_str();
         let info = format!(
-            "INFO engine=inkling2 arch={} visits={} batch_slots={} slot_cache=1 slot_prefill=1 kv={} dspark={} grammar={}",
+            "INFO engine=inkling2 arch={} visits={} batch_slots={} slot_cache=1 slot_prefill=1 slot_prefill_vision={} kv={} dspark={} grammar={}",
             eng.meta().arch,
             eng.meta().n_visits,
             eng.sessions.len(),
+            usize::from(vision_worker.is_some()),
             kv_str,
             if eng.dspark.is_some() { 1 } else { 0 },
             if has_grammar { "json_schema" } else { "none" }
@@ -1874,7 +2244,7 @@ pub fn run(argv: &[String], parse_ids: fn(&str) -> std::result::Result<Vec<i32>,
         let ready = format!("{} stop", eng.opts.max_ctx);
         let input = Arc::new(InputQueue::new());
         let mut backend = BatchedEngineDriver::new(
-            Inkling2Core::new(eng, eos_ids, grammar_ctx, vision),
+            Inkling2Core::new(eng, eos_ids, grammar_ctx, vision_worker),
             Arc::clone(&input),
         );
         let startup = ServeStartup {
