@@ -42,6 +42,9 @@ const NONE: u32 = u32::MAX;
 /// Masks kept per compiled schema (each is n_vocab bits).
 const MEMO_CAP: usize = 128;
 
+/// Supported JSON Schema keywords (matches `talus-bench-core/src/jsonschema.rs`).
+pub const SUPPORTED_KEYWORDS: &[&str] = KEYWORDS;
+
 const KEYWORDS: &[&str] = &[
     "type",
     "enum",
@@ -131,6 +134,27 @@ pub struct Grammar {
     props: Vec<(u32, u32)>,
     root: u32,
     memo: Mutex<HashMap<State, Arc<Vec<u64>>>>,
+}
+
+impl Grammar {
+    /// Approximate heap bytes retained by this compiled grammar and its memoized vocab masks.
+    pub fn approx_bytes(&self) -> usize {
+        use std::mem::size_of;
+        let tables = self.nodes.len() * size_of::<Node>()
+            + self.alts.len() * size_of::<u32>()
+            + self.lit_ids.len() * size_of::<u32>()
+            + self.text_off.len() * size_of::<u32>()
+            + self.text.len()
+            + self.nums.len() * size_of::<NumNode>()
+            + self.objs.len() * size_of::<ObjNode>()
+            + self.props.len() * size_of::<(u32, u32)>();
+        let memo_bytes: usize = self
+            .memo
+            .lock()
+            .map(|m| m.values().map(|v| v.len() * size_of::<u64>()).sum())
+            .unwrap_or(0);
+        tables.saturating_add(memo_bytes)
+    }
 }
 
 impl std::fmt::Debug for Grammar {

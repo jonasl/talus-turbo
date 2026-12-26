@@ -1088,6 +1088,7 @@ struct Inkling2SlotState {
 
 struct Inkling2Core {
     eng: Inkling2Engine,
+    model_path: PathBuf,
     eos_ids: Vec<i32>,
     grammar_ctx: Option<GrammarCtx>,
     tree_cfg: TreeSpecCfg,
@@ -1100,8 +1101,8 @@ struct Inkling2Core {
 impl Inkling2Core {
     fn new(
         eng: Inkling2Engine,
+        model_path: PathBuf,
         eos_ids: Vec<i32>,
-        grammar_ctx: Option<GrammarCtx>,
         vision_worker: Option<Inkling2VisionWorker>,
     ) -> Self {
         let n_slots = eng.sessions.len();
@@ -1110,8 +1111,9 @@ impl Inkling2Core {
             .and_then(|v| v.trim().parse::<i32>().ok());
         Self {
             eng,
+            model_path,
             eos_ids,
-            grammar_ctx,
+            grammar_ctx: None,
             tree_cfg: TreeSpecCfg::from_env(),
             vision_worker,
             pending_vision: (0..n_slots).map(|_| None).collect(),
@@ -1700,28 +1702,17 @@ impl EngineCore for Inkling2Core {
         let mut rng = Mt19937_64::default();
         rng.seed(parsed.seed);
 
-        let matcher = if let Some(ref schema_json) = parsed.json_schema {
-            match self.grammar_ctx.as_mut() {
-                Some(gctx) => match gctx.matcher(schema_json) {
-                    Ok(m) => Some(m),
-                    Err(e) => {
-                        return Err(SlotRequestError::new(
-                            Some(slot),
-                            is_bp,
-                            format!("json_schema: {e}"),
-                        ));
-                    }
-                },
-                None => {
-                    return Err(SlotRequestError::new(
-                        Some(slot),
-                        is_bp,
-                        "json_schema unavailable",
-                    ));
-                }
+        let matcher = match GrammarCtx::compile_lazy(
+            &mut self.grammar_ctx,
+            &self.model_path,
+            self.eng.meta().vocab_unpadded,
+            &self.eos_ids,
+            parsed.json_schema.as_deref(),
+        ) {
+            Ok(m) => m,
+            Err(e) => {
+                return Err(SlotRequestError::new(Some(slot), is_bp, e));
             }
-        } else {
-            None
         };
 
         let copy_proposer = if copy_enabled() {
@@ -2052,7 +2043,9 @@ impl EngineCore for Inkling2Core {
         classes: &str,
         busy: &[bool],
     ) -> (u64, u64, Vec<usize>, Option<String>) {
-        use talus_mem::pressure::{shrink_by_classes, trim_host_heap, ShedClass, ShrinkReport, ShrinkTarget};
+        use talus_mem::pressure::{
+            shrink_by_classes, trim_host_heap, ShedClass, ShrinkReport, ShrinkTarget,
+        };
 
         struct Target<'a> {
             core: &'a mut Inkling2Core,
@@ -2062,6 +2055,11 @@ impl EngineCore for Inkling2Core {
             fn shrink_class(&mut self, cls: ShedClass, rem: u64, out: &mut ShrinkReport) {
                 match cls {
                     ShedClass::TransientArenas => {
+                        if let Some(gc) = self.core.grammar_ctx.as_mut() {
+                            out.freed_bytes = out
+                                .freed_bytes
+                                .saturating_add(gc.reclaim_bytes(rem as usize) as u64);
+                        }
                         out.freed_bytes = out.freed_bytes.saturating_add(trim_host_heap());
                     }
                     ShedClass::DecodeGraphs => {
@@ -2083,7 +2081,8 @@ impl EngineCore for Inkling2Core {
                             .core
                             .eng
                             .conv_cache
-                            .evict_unpinned_bytes(rem as usize, true) as u64;
+                            .evict_unpinned_bytes(rem as usize, true)
+                            as u64;
                         out.freed_bytes = out.freed_bytes.saturating_add(rel);
                     }
                     ShedClass::KvPoolIdle => {
@@ -2101,7 +2100,12 @@ impl EngineCore for Inkling2Core {
         }
         let rep = shrink_by_classes(target_bytes, classes, &mut Target { core: self, busy });
         self.mem_dirty = true;
-        (rep.freed_bytes, rep.avail_bytes, rep.evicted_slots, rep.vrow_line)
+        (
+            rep.freed_bytes,
+            rep.avail_bytes,
+            rep.evicted_slots,
+            rep.vrow_line,
+        )
     }
 
     fn clear_all(&mut self) -> ClearOutcome {
@@ -2235,8 +2239,6 @@ pub fn run(argv: &[String], parse_ids: fn(&str) -> std::result::Result<Vec<i32>,
     };
 
     if cli.serve {
-        let grammar_ctx = GrammarCtx::load(&cli.model, eng.meta().vocab_unpadded, &eos_ids).ok();
-        let has_grammar = grammar_ctx.is_some();
         let vision = cli
             .mmproj
             .as_deref()
@@ -2245,19 +2247,18 @@ pub fn run(argv: &[String], parse_ids: fn(&str) -> std::result::Result<Vec<i32>,
         let vision_worker = vision.map(Inkling2VisionWorker::spawn);
         let kv_str = KvFormat::from_tki_abi(cli.kv_format).as_str();
         let info = format!(
-            "INFO engine=inkling2 arch={} visits={} batch_slots={} slot_cache=1 slot_prefill=1 slot_prefill_vision={} kv={} dspark={} grammar={}",
+            "INFO engine=inkling2 arch={} visits={} batch_slots={} slot_cache=1 slot_prefill=1 slot_prefill_vision={} kv={} dspark={} grammar=json_schema",
             eng.meta().arch,
             eng.meta().n_visits,
             eng.sessions.len(),
             usize::from(vision_worker.is_some()),
             kv_str,
             if eng.dspark.is_some() { 1 } else { 0 },
-            if has_grammar { "json_schema" } else { "none" }
         );
         let ready = format!("{} stop", eng.opts.max_ctx);
         let input = Arc::new(InputQueue::new());
         let mut backend = BatchedEngineDriver::new(
-            Inkling2Core::new(eng, eos_ids, grammar_ctx, vision_worker),
+            Inkling2Core::new(eng, cli.model.clone(), eos_ids, vision_worker),
             Arc::clone(&input),
         );
         let startup = ServeStartup {

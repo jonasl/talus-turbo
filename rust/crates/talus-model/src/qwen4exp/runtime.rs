@@ -9090,6 +9090,11 @@ impl talus_sched::EngineCore for Qwen4Core<'_> {
                         }
                     }
                     ShedClass::TransientArenas => {
+                        if let Some(gc) = self.core.grammar_ctx.as_mut() {
+                            out.freed_bytes = out
+                                .freed_bytes
+                                .saturating_add(gc.reclaim_bytes(rem as usize) as u64);
+                        }
                         out.freed_bytes = out.freed_bytes.saturating_add(trim_host_heap());
                     }
                     ShedClass::VisionCache => {
@@ -9104,7 +9109,8 @@ impl talus_sched::EngineCore for Qwen4Core<'_> {
                             .core
                             .rt
                             .conv_cache
-                            .evict_unpinned_bytes(rem as usize, true) as u64;
+                            .evict_unpinned_bytes(rem as usize, true)
+                            as u64;
                         if rel > 0 {
                             out.freed_bytes = out.freed_bytes.saturating_add(rel);
                         }

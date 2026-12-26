@@ -1319,6 +1319,11 @@ impl EngineCore for Gemma4Core<'_> {
             fn shrink_class(&mut self, cls: ShedClass, rem: u64, out: &mut ShrinkReport) {
                 match cls {
                     ShedClass::TransientArenas => {
+                        if let Some(gc) = self.core.grammar_ctx.as_mut() {
+                            out.freed_bytes = out
+                                .freed_bytes
+                                .saturating_add(gc.reclaim_bytes(rem as usize) as u64);
+                        }
                         out.freed_bytes = out.freed_bytes.saturating_add(trim_host_heap());
                     }
                     ShedClass::VisionCache => {
@@ -1338,10 +1343,8 @@ impl EngineCore for Gemma4Core<'_> {
                         let protected: Vec<usize> = (0..self.core.n_slots)
                             .filter(|&s| self.busy.get(s).copied().unwrap_or(false))
                             .collect();
-                        let (ev, delta) = self
-                            .core
-                            .engine
-                            .shrink_idle_sessions_lru(rem, &protected);
+                        let (ev, delta) =
+                            self.core.engine.shrink_idle_sessions_lru(rem, &protected);
                         out.freed_bytes = out.freed_bytes.saturating_add(delta);
                         for s in ev {
                             if s < self.core.n_slots {

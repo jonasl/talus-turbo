@@ -3090,7 +3090,9 @@ impl EngineCore for NemochonkCore<'_> {
         classes: &str,
         busy: &[bool],
     ) -> (u64, u64, Vec<usize>, Option<String>) {
-        use talus_mem::pressure::{shrink_by_classes, trim_host_heap, ShedClass, ShrinkReport, ShrinkTarget};
+        use talus_mem::pressure::{
+            shrink_by_classes, trim_host_heap, ShedClass, ShrinkReport, ShrinkTarget,
+        };
 
         struct Target<'a, 'e> {
             core: &'a mut NemochonkCore<'e>,
@@ -3100,6 +3102,11 @@ impl EngineCore for NemochonkCore<'_> {
             fn shrink_class(&mut self, cls: ShedClass, rem: u64, out: &mut ShrinkReport) {
                 match cls {
                     ShedClass::TransientArenas => {
+                        if let Some(gc) = self.core.grammar_ctx.as_mut() {
+                            out.freed_bytes = out
+                                .freed_bytes
+                                .saturating_add(gc.reclaim_bytes(rem as usize) as u64);
+                        }
                         out.freed_bytes = out.freed_bytes.saturating_add(trim_host_heap());
                     }
                     ShedClass::VisionCache => {
@@ -3135,7 +3142,12 @@ impl EngineCore for NemochonkCore<'_> {
             }
         }
         let rep = shrink_by_classes(target_bytes, classes, &mut Target { core: self, busy });
-        (rep.freed_bytes, rep.avail_bytes, rep.evicted_slots, rep.vrow_line)
+        (
+            rep.freed_bytes,
+            rep.avail_bytes,
+            rep.evicted_slots,
+            rep.vrow_line,
+        )
     }
 
     fn clear_all(&mut self) -> ClearOutcome {

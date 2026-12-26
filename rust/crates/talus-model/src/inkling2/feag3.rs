@@ -24,7 +24,7 @@ use talus_hip::DevBuf;
 use talus_kernels::FfiKernelBackend;
 use talus_spec::sampling::{draw_dist_sparse, make_dist_sparse, Mt19937_64, SampCfg};
 use talus_spec::tree::SpecTree;
-use talus_text::json_grammar::{mask_has, Matcher};
+use talus_text::json_grammar::Matcher;
 
 use crate::inkling2::ffi::{check_tki, Tki, TkiFeagSparseOut};
 use crate::inkling2::fv51::Fv51GlobalWeights;
@@ -1721,17 +1721,11 @@ impl Feag3Runtime {
                 // guaranteed grammar-legal (and any valid q stays 100% lossless in rejection sampling).
                 if s == 0 {
                     if let Some(m) = matcher {
-                        let mask = m.mask();
-                        let mut any = false;
-                        for (sub_i, slot_v) in logits_host.iter_mut().enumerate() {
-                            let tid = self.vocab_ids_host[sub_i];
-                            if tid >= 0 && mask_has(&mask, tid as usize) {
-                                any = true;
-                            } else {
-                                *slot_v = f32::NEG_INFINITY;
-                            }
-                        }
-                        if !any {
+                        if !crate::grammar::mask_sparse_logits(
+                            m,
+                            &mut logits_host,
+                            &self.vocab_ids_host[..n_short],
+                        ) {
                             break;
                         }
                     }
@@ -2288,17 +2282,11 @@ impl Feag3Runtime {
                 }
                 if apply_grammar {
                     if let Some(m) = matcher {
-                        let mask = m.mask();
-                        let mut any = false;
-                        for (sub_i, slot_v) in logits_host.iter_mut().enumerate() {
-                            let tid = self.vocab_ids_host[sub_i];
-                            if tid >= 0 && mask_has(&mask, tid as usize) {
-                                any = true;
-                            } else {
-                                *slot_v = f32::NEG_INFINITY;
-                            }
-                        }
-                        if !any {
+                        if !crate::grammar::mask_sparse_logits(
+                            m,
+                            &mut logits_host,
+                            &self.vocab_ids_host[..n_short],
+                        ) {
                             return Ok(None);
                         }
                     }
