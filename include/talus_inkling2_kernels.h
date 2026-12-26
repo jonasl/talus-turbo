@@ -639,6 +639,47 @@ int tki_feag_shortlist_top1(const float* logits, const int32_t* vocab_ids,
                             int n_vocab, float softcap,
                             int32_t* out_tok, float* out_conf, void* stream);
 
+/* Fused single-row RMSNorm -> optional FP16 and/or F32 outputs (eliminates D2D copy + f32_to_f16). */
+int tki_feag_rms_norm_out(const float* src, const float* w,
+                          void* dst_f16, float* dst_f32,
+                          int D, float rms_eps, void* stream);
+
+/* Fused single-token NF4-g128 Q+K+V projection (writes K/V directly to draft KV slots). */
+int tki_feag_qkv_nf4(const void* q_pay, const void* q_sc,
+                     const void* k_pay, const void* k_sc,
+                     const void* v_pay, const void* v_sc,
+                     const void* x_f16,
+                     float* q_out, float* k_out, float* v_out,
+                     int d, int q_dim, int kv_dim, void* stream);
+
+/* Fused single-token per-head RMSNorm + NeoX half-split RoPE for both Q and K. */
+int tki_feag_qk_rope(float* q, float* k,
+                     const float* q_norm, const float* k_norm,
+                     const int32_t* pos_dev, float rope_theta, float rms_eps,
+                     int n_head, int n_kv, int head_dim, void* stream);
+
+/* Causal single-token GQA attention writing FP16 directly for o_proj (skips f32_to_f16). */
+int tki_feag_attn_step_f16(const float* q, const void* ctx_k_f16, const void* ctx_v_f16,
+                           const float* draft_k, const float* draft_v,
+                           const int32_t* apos_dev, int n_draft, int ctx_cap,
+                           int n_head, int n_kv, int head_dim,
+                           void* out_f16, void* stream);
+
+/* Fused single-token NF4-g128 Gate+Up projection. */
+int tki_feag_gate_up_nf4(const void* g_pay, const void* g_sc,
+                         const void* u_pay, const void* u_sc,
+                         const void* x_f16, float* g_out, float* u_out,
+                         int d, int inter, void* stream);
+
+/* Fused SwiGLU -> FP16 output (eliminates f32_to_f16). */
+int tki_feag_swiglu_f16(const float* gate, const float* up, void* out_f16,
+                        int n, void* stream);
+
+/* Fused single-token NF4-g128 projection + residual add: accum_f32[col] += W @ x_f16. */
+int tki_feag_nf4_add(const void* pay, const void* sc_f16,
+                     const void* x_f16, float* accum_f32,
+                     int n_in, int n_out, void* stream);
+
 /* ---- 13. Neutrino-2 XDNA2 NPU hybrid GPU+NPU prefill helpers ---- */
 
 int tki_fv51_nf4_gemm_f16_cols(const void* pay, const void* sc_f16,

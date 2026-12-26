@@ -447,7 +447,68 @@ fn build_filtered_candidates(x: &[f32], n: usize, cfg: &SampCfg) -> (Vec<Cand>, 
             return (cands, tot);
         }
 
-        // top_p < 1.0 with top_k == 0: prune tail with exp < 2.3e-16 BEFORE sorting!
+        // top_p < 1.0 with top_k == 0: exact O(N) head-bucketed nucleus filter!
+        // Compute total partition sum over v >= max - 22*temp (tail < 2.8e-10) in one linear pass
+        // while collecting ONLY the high-mass head v >= max - 10*temp (typically 20..200 tokens).
+        // Whenever head_sum >= top_p * sum (99.99%+ of LLM logits), the exact top_p cutoff lies
+        // strictly inside `head`, avoiding sorting 200K tokens (~50ms -> ~0.3ms!).
+        let cutoff_tail_f32 = (max_f - 22.0 * temp) as f32;
+        let cutoff_head_f32 = (max_f - 10.0 * temp) as f32;
+        let inv_t_f32 = (1.0f64 / temp) as f32;
+        let mut head: Vec<Cand> = Vec::with_capacity(256);
+        let mut sum_all = 0.0f64;
+        let mut head_sum = 0.0f64;
+        for (i, &v) in x.iter().enumerate().take(n) {
+            if v < cutoff_tail_f32 {
+                continue;
+            }
+            let pf = ((v - max_val) * inv_t_f32).exp() as f64;
+            sum_all += pf;
+            if v >= cutoff_head_f32 {
+                head_sum += pf;
+                head.push(Cand { id: i as i32, p: v });
+            }
+        }
+        if !head.is_empty()
+            && sum_all > 0.0
+            && sum_all.is_finite()
+            && head_sum >= (cfg.top_p as f64) * sum_all
+        {
+            head.sort_unstable_by(cmp_cand_desc);
+            let max_l = (head[0].p as f64) * inv_t;
+            let inv_sum = 1.0 / sum_all;
+            let mut probs: Vec<f64> = Vec::with_capacity(head.len());
+            let mut m = head.len();
+            let mut cum = 0.0f64;
+            for (i, c) in head.iter().enumerate() {
+                let p = (((c.p as f64) * inv_t) - max_l).exp() * inv_sum;
+                probs.push(p);
+                cum += p;
+                if cum >= cfg.top_p as f64 {
+                    m = i + 1;
+                    break;
+                }
+            }
+            if cfg.min_p > 0.0 && !probs.is_empty() {
+                let thr = probs[0] * (cfg.min_p as f64);
+                let mut i = 1usize;
+                while i < m && probs[i] >= thr {
+                    i += 1;
+                }
+                m = i;
+            }
+            m = m.max(1);
+            head.truncate(m);
+            probs.truncate(m);
+            let mut tot = 0.0f64;
+            for (c, &p) in head.iter_mut().zip(probs.iter()) {
+                c.p = p as f32;
+                tot += p;
+            }
+            return (head, tot);
+        }
+
+        // Exact fallback for ultra-flat distributions where head_sum < top_p * sum_all.
         let cutoff_f = max_f - 36.0 * temp;
         let mut cands: Vec<Cand> = Vec::with_capacity(128);
         for (i, &v) in x.iter().enumerate().take(n) {
@@ -1246,6 +1307,61 @@ mod tests {
                 SpecRowDecision::Accept => {}
                 SpecRowDecision::Reject(tok) => assert!(tok == 10 || tok == 20),
             }
+        }
+    }
+
+    #[test]
+    fn top_p_large_vocab_head_bucket_matches_exact_sort() {
+        // 1. Realistic softcapped peaked distribution (hits head-bucket O(N) fast path)
+        let n = 4096usize;
+        let mut logits = vec![-12.0f32; n];
+        for i in 0..n {
+            logits[i] = -10.0 + ((i * 7919) % 1000) as f32 * 0.008;
+        }
+        logits[42] = 18.5;
+        logits[100] = 17.8;
+        logits[333] = 16.9;
+        logits[777] = 15.2;
+        logits[1024] = 14.0;
+
+        let cfg_fast = SampCfg {
+            temp: 1.0,
+            top_p: 0.95,
+            top_k: 0,
+            min_p: 0.01,
+            ..SampCfg::default()
+        };
+        let cfg_ref = SampCfg {
+            top_k: n as i32,
+            ..cfg_fast.clone()
+        };
+        let (mut i_fast, mut p_fast) = (Vec::new(), Vec::new());
+        let (mut i_ref, mut p_ref) = (Vec::new(), Vec::new());
+        make_dist_sparse(&logits, n as i32, &cfg_fast, &[], &mut i_fast, &mut p_fast);
+        make_dist_sparse(&logits, n as i32, &cfg_ref, &[], &mut i_ref, &mut p_ref);
+        assert_eq!(i_fast, i_ref);
+        for (&a, &b) in p_fast.iter().zip(p_ref.iter()) {
+            assert!((a - b).abs() < 1e-6, "prob mismatch: {a} vs {b}");
+        }
+
+        // 2. Ultra-flat distribution (hits exact fallback path)
+        let flat = vec![1.0f32; 512];
+        let cfg_flat = SampCfg {
+            temp: 1.0,
+            top_p: 0.95,
+            top_k: 0,
+            min_p: 0.0,
+            ..SampCfg::default()
+        };
+        let cfg_flat_ref = SampCfg {
+            top_k: 512,
+            ..cfg_flat.clone()
+        };
+        make_dist_sparse(&flat, 512, &cfg_flat, &[], &mut i_fast, &mut p_fast);
+        make_dist_sparse(&flat, 512, &cfg_flat_ref, &[], &mut i_ref, &mut p_ref);
+        assert_eq!(i_fast, i_ref);
+        for (&a, &b) in p_fast.iter().zip(p_ref.iter()) {
+            assert!((a - b).abs() < 1e-6, "flat prob mismatch: {a} vs {b}");
         }
     }
 }

@@ -1342,9 +1342,23 @@ impl BatchedEngineBackend for Inkling2Backend {
                     }
                 }
                 if !used_sampled_feag {
-                    if let Ok(Some((ds_ids, confs))) = self.eng.draft_dspark(s, anchor, pos0) {
+                    let cp_rule = ConfPrefix::from_env("INKLING2");
+                    let conf_thr = cp_rule.thr[usize::from(is_sampled)];
+                    let (ign_eos, eos_ref) = {
+                        let a = self.slots[s].as_ref().unwrap();
+                        (a.ignore_eos, a.eos_ids.clone())
+                    };
+                    if let Ok(Some((ds_ids, confs))) = self.eng.draft_dspark(
+                        s,
+                        anchor,
+                        pos0,
+                        max_d,
+                        conf_thr,
+                        if conf_thr > 0.0 { 0.50 } else { 0.0 },
+                        ign_eos,
+                        &eos_ref,
+                    ) {
                         let k = ds_ids.len().min(max_d);
-                        let cp_rule = ConfPrefix::from_env("INKLING2");
                         let keep = cp_rule.keep(&confs, k, is_sampled);
                         // On MoE targets, m=2 verify costs ~1.45x plain m=1 decode; skip verify if
                         // the drafter itself reports <50% confidence on token 0 (and decay EMA).
@@ -1708,7 +1722,18 @@ pub fn run(argv: &[String], parse_ids: fn(&str) -> std::result::Result<Vec<i32>,
                     }
                 }
             } else {
-                let (ds_ids, confs) = match eng.draft_dspark(0, anchor, pos0) {
+                let cp_rule = ConfPrefix::from_env("INKLING2");
+                let conf_thr = cp_rule.thr[0];
+                let (ds_ids, confs) = match eng.draft_dspark(
+                    0,
+                    anchor,
+                    pos0,
+                    max_d,
+                    conf_thr,
+                    if conf_thr > 0.0 { 0.50 } else { 0.0 },
+                    false,
+                    &eos_ids,
+                ) {
                     Ok(Some(v)) => v,
                     Ok(None) => (Vec::new(), Vec::new()),
                     Err(e) => {
@@ -1717,7 +1742,6 @@ pub fn run(argv: &[String], parse_ids: fn(&str) -> std::result::Result<Vec<i32>,
                     }
                 };
                 let k = ds_ids.len().min(max_d);
-                let cp_rule = ConfPrefix::from_env("INKLING2");
                 let keep = cp_rule.keep(&confs, k, false);
                 let skip_low_conf = cp_rule.cuts(false)
                     && keep <= 1

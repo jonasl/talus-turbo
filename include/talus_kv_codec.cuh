@@ -414,7 +414,7 @@ __device__ __forceinline__ void load_kv4_lds128_t(
 template <int FMT, typename FragT>
 __device__ __forceinline__ void load_block16_wmma_k(
     const void* __restrict__ buf, float sc0, float sc1,
-    size_t base, int db, FragT& kf) {
+    size_t base, int db, float lm4_lut, FragT& kf) {
     const float sc = (db < 4) ? sc0 : sc1;
     if constexpr (FMT == TKV_FMT_INT8) {
         const uint4 v = reinterpret_cast<const uint4*>(static_cast<const int8_t*>(buf) + base)[db];
@@ -452,7 +452,7 @@ __device__ __forceinline__ void load_block16_wmma_k(
             const uint32_t u = w[j];
 #pragma unroll
             for (int n = 0; n < 8; ++n) {
-                kf[j * 8 + n] = static_cast<_Float16>(lm4_dequant((u >> (n * 4)) & 0x0Fu) * sc);
+                kf[j * 8 + n] = static_cast<_Float16>(lm4_dequant_shfl(lm4_lut, (u >> (n * 4)) & 0x0Fu) * sc);
             }
         }
     } else {
@@ -464,7 +464,7 @@ __device__ __forceinline__ void load_block16_wmma_k(
 template <int FMT>
 __device__ __forceinline__ void load_row128_wmma_v_t(
     const void* __restrict__ buf, const void* __restrict__ scale,
-    size_t row, int kvh, int n_kv, int l16,
+    size_t row, int kvh, int n_kv, int l16, float lm4_lut,
     _Float16 (&s_vt)[128][24]) {
     const size_t base = (row * static_cast<size_t>(n_kv) + static_cast<size_t>(kvh)) * 128u;
     const size_t sbase = (row * static_cast<size_t>(n_kv) + static_cast<size_t>(kvh)) * 2u;
@@ -531,7 +531,7 @@ __device__ __forceinline__ void load_row128_wmma_v_t(
                 const uint32_t u = w[j];
 #pragma unroll
                 for (int n = 0; n < 8; ++n) {
-                    s_vt[db * 16 + j * 8 + n][l16] = static_cast<_Float16>(lm4_dequant((u >> (n * 4)) & 0x0Fu) * sc);
+                    s_vt[db * 16 + j * 8 + n][l16] = static_cast<_Float16>(lm4_dequant_shfl(lm4_lut, (u >> (n * 4)) & 0x0Fu) * sc);
                 }
             }
         }

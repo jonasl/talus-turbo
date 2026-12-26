@@ -1973,11 +1973,17 @@ impl Inkling2Engine {
     }
 
     /// Draft speculative tokens using the loaded DSpark Block-8 or native FEAG3M01 drafter.
+    #[allow(clippy::too_many_arguments)]
     pub fn draft_dspark(
         &self,
         slot: usize,
         anchor_tok: i32,
         apos: usize,
+        max_k: usize,
+        conf_thr: f32,
+        skip_conf0: f32,
+        ignore_eos: bool,
+        eos_ids: &[i32],
     ) -> Result<Option<(Vec<i32>, Vec<f32>)>> {
         let Some(ref drafter) = self.dspark else {
             return Ok(None);
@@ -2015,6 +2021,11 @@ impl Inkling2Engine {
                     slot,
                     anchor_tok,
                     apos,
+                    max_k,
+                    conf_thr,
+                    skip_conf0,
+                    ignore_eos,
+                    eos_ids,
                     fv,
                     &self.weights.token_embd_norm,
                     &self.tki,
