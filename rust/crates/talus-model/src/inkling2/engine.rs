@@ -855,6 +855,140 @@ impl Fv51NpuState {
     }
 }
 
+/// Outcome returned by [`Inkling2Engine::prefill_chunk_with_vision_yield`].
+pub struct Inkling2PrefillOutcome {
+    pub logits: Option<Vec<f32>>,
+    /// Total wall/GPU milliseconds spent inside sibling decode callbacks yielded from this chunk.
+    pub decode_ms: f64,
+    /// Measured GPU time of the final un-yielded visit tail after the last yield (when yielded).
+    pub unyielded_tail_ms: Option<f64>,
+    pub yields_done: usize,
+}
+
+/// Device-side snapshot of live cross-visit prefill activations so sibling decode slots
+/// can safely reuse `self.sc` during intra-visit yields.
+struct PrefillYieldSnapshot {
+    pos_dev: DevBuf,
+    cur: DevBuf,
+    blocks: [DevBuf; 6],
+    prelude: DevBuf,
+    bank_b: DevBuf,
+    bank_out: DevBuf,
+    taps: [DevBuf; 4],
+    cap_tok: usize,
+    hidden: usize,
+}
+
+impl PrefillYieldSnapshot {
+    fn alloc(cap_tok: usize, hidden: usize) -> Result<Self> {
+        let bytes_td = (cap_tok * hidden * 4).max(64);
+        let mk = |n: usize| DevBuf::alloc(n.max(64));
+        Ok(Self {
+            pos_dev: mk(cap_tok * 4)?,
+            cur: mk(bytes_td)?,
+            blocks: [
+                mk(bytes_td)?,
+                mk(bytes_td)?,
+                mk(bytes_td)?,
+                mk(bytes_td)?,
+                mk(bytes_td)?,
+                mk(bytes_td)?,
+            ],
+            prelude: mk(bytes_td)?,
+            bank_b: mk(bytes_td)?,
+            bank_out: mk(bytes_td)?,
+            taps: [mk(bytes_td)?, mk(bytes_td)?, mk(bytes_td)?, mk(bytes_td)?],
+            cap_tok,
+            hidden,
+        })
+    }
+
+    #[allow(dead_code)]
+    fn byte_size(&self) -> usize {
+        self.cap_tok * 4 + 13 * self.cap_tok * self.hidden * 4
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn copy_between(
+        dst_is_snap: bool,
+        snap: &mut Self,
+        sc: &mut Inkling2Scratch,
+        n_tok: usize,
+        save_prelude: bool,
+        save_bank: bool,
+        save_taps: bool,
+        active_blocks: &[usize],
+        stream: hipStream_t,
+    ) -> Result<()> {
+        let bytes_pos = n_tok * 4;
+        let bytes_td = n_tok * snap.hidden * 4;
+        let copy_one = |s_buf: &mut DevBuf, c_buf: &mut DevBuf, bytes: usize, tag: &str| {
+            let (dst, src) = if dst_is_snap {
+                (s_buf.as_mut_ptr(), c_buf.as_ptr())
+            } else {
+                (c_buf.as_mut_ptr(), s_buf.as_ptr())
+            };
+            unsafe {
+                hip_ok(
+                    hipMemcpyAsync(dst, src, bytes, hipMemcpyDeviceToDevice, stream),
+                    tag,
+                )
+            }
+        };
+        copy_one(
+            &mut snap.pos_dev,
+            &mut sc.pos_dev,
+            bytes_pos,
+            "yield pos_dev",
+        )?;
+        copy_one(&mut snap.cur, &mut sc.cur, bytes_td, "yield cur")?;
+        for &bi in active_blocks {
+            if bi < 6 {
+                copy_one(
+                    &mut snap.blocks[bi],
+                    &mut sc.blocks[bi],
+                    bytes_td,
+                    "yield block",
+                )?;
+            }
+        }
+        if save_prelude {
+            copy_one(
+                &mut snap.prelude,
+                &mut sc.prelude,
+                bytes_td,
+                "yield prelude",
+            )?;
+        }
+        if save_bank {
+            copy_one(&mut snap.bank_b, &mut sc.bank_b, bytes_td, "yield bank_b")?;
+            copy_one(
+                &mut snap.bank_out,
+                &mut sc.bank_out,
+                bytes_td,
+                "yield bank_out",
+            )?;
+        }
+        if save_taps {
+            for ti in 0..4 {
+                copy_one(&mut snap.taps[ti], &mut sc.taps[ti], bytes_td, "yield tap")?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Optional intra-visit yield controller passed into `run_48_visits`.
+struct VisitYieldCtx<'a> {
+    planner: &'a mut talus_sched::LayerYieldPlanner,
+    sess: talus_sched::ChunkYieldSession,
+    n_visits: usize,
+    t_slice: Instant,
+    decode_ms: f64,
+    last_slice_ms: Option<f64>,
+    on_yield: &'a mut dyn FnMut(&mut Inkling2Engine, f64) -> Result<(f64, bool)>,
+}
+
 pub struct Inkling2Engine {
     pub opts: Inkling2Options,
     pub weights: Inkling2Weights,
@@ -872,6 +1006,7 @@ pub struct Inkling2Engine {
     pub dspark: Option<Inkling2Drafter>,
     fv51_npu: Option<Fv51NpuState>,
     sc: Inkling2Scratch,
+    yield_snap: Option<PrefillYieldSnapshot>,
 }
 
 impl Drop for Inkling2Engine {
@@ -998,6 +1133,7 @@ impl Inkling2Engine {
             dspark,
             fv51_npu,
             sc,
+            yield_snap: None,
         })
     }
 
@@ -1566,11 +1702,46 @@ impl Inkling2Engine {
         tokens: &[i32],
         vision_overrides: &[(usize, &[f32])],
         want_logits: bool,
-        mut on_visit: Option<&mut dyn FnMut(usize)>,
+        on_visit: Option<&mut dyn FnMut(usize)>,
     ) -> Result<Option<Vec<f32>>> {
+        let mut disabled = talus_sched::LayerYieldPlanner::new(0.0);
+        let outcome = self.prefill_chunk_with_vision_yield(
+            slot,
+            tokens,
+            vision_overrides,
+            want_logits,
+            on_visit,
+            &mut disabled,
+            false,
+            0.0,
+            None,
+        )?;
+        Ok(outcome.logits)
+    }
+
+    /// Chunked prefill with optional vision embedding overrides and full intra-visit
+    /// activation save/restore yielding so sibling decode slots can interleave mid-chunk.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prefill_chunk_with_vision_yield(
+        &mut self,
+        slot: usize,
+        tokens: &[i32],
+        vision_overrides: &[(usize, &[f32])],
+        want_logits: bool,
+        mut on_visit: Option<&mut dyn FnMut(usize)>,
+        yield_planner: &mut talus_sched::LayerYieldPlanner,
+        has_decoders: bool,
+        decode_share: f64,
+        on_yield: Option<&mut dyn FnMut(&mut Inkling2Engine, f64) -> Result<(f64, bool)>>,
+    ) -> Result<Inkling2PrefillOutcome> {
         let t_len = tokens.len();
         if t_len == 0 {
-            return Ok(None);
+            return Ok(Inkling2PrefillOutcome {
+                logits: None,
+                decode_ms: 0.0,
+                unyielded_tail_ms: None,
+                yields_done: 0,
+            });
         }
         if t_len > self.opts.max_chunk {
             return Err(invalid(format!(
@@ -1624,6 +1795,18 @@ impl Inkling2Engine {
         }
 
         let npu_was_healthy = self.fv51_npu.as_ref().is_some_and(|n| n.healthy(&self.tki));
+        let mut yield_ctx = on_yield.and_then(|cb| {
+            let sess = yield_planner.begin_chunk(t_len, meta.n_visits, has_decoders, decode_share);
+            sess.is_enabled().then(|| VisitYieldCtx {
+                planner: yield_planner,
+                sess,
+                n_visits: meta.n_visits,
+                t_slice: Instant::now(),
+                decode_ms: 0.0,
+                last_slice_ms: None,
+                on_yield: cb,
+            })
+        });
         self.run_48_visits(
             &[slot],
             Some((slot, pos0)),
@@ -1633,7 +1816,16 @@ impl Inkling2Engine {
             false,
             vision_overrides,
             &mut on_visit,
+            yield_ctx.as_mut(),
         )?;
+        let (decode_ms, unyielded_tail_ms, yields_done) = match yield_ctx {
+            Some(ctx) => {
+                let tail_ms = (ctx.sess.yields_done() > 0)
+                    .then(|| ctx.t_slice.elapsed().as_secs_f64() * 1000.0);
+                (ctx.decode_ms, tail_ms, ctx.sess.yields_done())
+            }
+            None => (0.0, None, 0),
+        };
 
         self.sessions[slot].n_seen = end_pos;
         self.sessions[slot].seen_tokens.extend_from_slice(tokens);
@@ -1682,7 +1874,78 @@ impl Inkling2Engine {
             }
         }
 
-        Ok(out)
+        Ok(Inkling2PrefillOutcome {
+            logits: out,
+            decode_ms,
+            unyielded_tail_ms,
+            yields_done,
+        })
+    }
+
+    /// Saves/restores cross-visit prefill activations around a yielded decode callback.
+    fn run_visit_yield(
+        &mut self,
+        ctx: &mut VisitYieldCtx<'_>,
+        visit: usize,
+        n_tok: usize,
+        save_prelude: bool,
+        save_bank: bool,
+        active_blocks: &[usize],
+    ) -> Result<()> {
+        if !ctx.sess.should_yield_after(visit, ctx.n_visits) {
+            return Ok(());
+        }
+        unsafe {
+            hip_ok(hipStreamSynchronize(self.stream), "yield pre-sync")?;
+        }
+        let slice_ms = ctx.t_slice.elapsed().as_secs_f64() * 1000.0;
+        let need_alloc = self
+            .yield_snap
+            .as_ref()
+            .is_none_or(|s| s.cap_tok < n_tok || s.hidden != self.weights.meta.hidden);
+        if need_alloc {
+            self.yield_snap = Some(PrefillYieldSnapshot::alloc(
+                self.opts.max_chunk.max(n_tok),
+                self.weights.meta.hidden,
+            )?);
+        }
+        let save_taps = self.dspark.is_some();
+        let mut snap = self.yield_snap.take().unwrap();
+        PrefillYieldSnapshot::copy_between(
+            true,
+            &mut snap,
+            &mut self.sc,
+            n_tok,
+            save_prelude,
+            save_bank,
+            save_taps,
+            active_blocks,
+            self.stream,
+        )?;
+        let res = (ctx.on_yield)(self, slice_ms);
+        let restore_res = PrefillYieldSnapshot::copy_between(
+            false,
+            &mut snap,
+            &mut self.sc,
+            n_tok,
+            save_prelude,
+            save_bank,
+            save_taps,
+            active_blocks,
+            self.stream,
+        );
+        self.yield_snap = Some(snap);
+        let (dec_ms, keep) = res?;
+        restore_res?;
+        ctx.decode_ms += dec_ms;
+        ctx.last_slice_ms = Some(slice_ms);
+        ctx.sess
+            .record_yield(ctx.planner, visit, ctx.n_visits, slice_ms);
+        if !keep {
+            ctx.sess = talus_sched::ChunkYieldSession::disabled();
+        }
+        ctx.t_slice = Instant::now();
+        Ok(())
     }
 
     /// Upload all 48-visit per-slot KV descriptors and ShortConv history pointers in one batch
@@ -1889,7 +2152,17 @@ impl Inkling2Engine {
                 }
                 let mut no_cb: Option<&mut dyn FnMut(usize)> = None;
                 let cap_res =
-                    self.run_48_visits(slot_ids, None, b_len, true, true, false, &[], &mut no_cb);
+                    self.run_48_visits(
+                        slot_ids,
+                        None,
+                        b_len,
+                        true,
+                        true,
+                        false,
+                        &[],
+                        &mut no_cb,
+                        None,
+                    );
                 unsafe {
                     let end_rc = hipStreamEndCapture(self.stream, &mut graph);
                     if cap_res.is_err() || !end_rc.is_success() || graph.is_null() {
@@ -1914,7 +2187,17 @@ impl Inkling2Engine {
             }
         } else {
             let mut no_cb: Option<&mut dyn FnMut(usize)> = None;
-            self.run_48_visits(slot_ids, None, b_len, true, true, false, &[], &mut no_cb)?;
+            self.run_48_visits(
+                slot_ids,
+                None,
+                b_len,
+                true,
+                true,
+                false,
+                &[],
+                &mut no_cb,
+                None,
+            )?;
         }
 
         for (&s, &tok) in slot_ids.iter().zip(tokens.iter()) {
@@ -2599,6 +2882,7 @@ impl Inkling2Engine {
                     false,
                     &[],
                     &mut no_cb,
+                    None,
                 );
                 unsafe {
                     let end_rc = hipStreamEndCapture(self.stream, &mut graph);
@@ -2616,6 +2900,7 @@ impl Inkling2Engine {
                             false,
                             &[],
                             &mut no_cb,
+                            None,
                         )?;
                     } else {
                         let inst_rc = hipGraphInstantiate(
@@ -2637,6 +2922,7 @@ impl Inkling2Engine {
                                 false,
                                 &[],
                                 &mut no_cb,
+                                None,
                             )?;
                         } else {
                             self.verify_graphs.insert(key, exec);
@@ -2659,6 +2945,7 @@ impl Inkling2Engine {
                 false,
                 &[],
                 &mut no_cb,
+                None,
             )?;
         }
 
@@ -2860,6 +3147,7 @@ impl Inkling2Engine {
                     true,
                     &[],
                     &mut no_cb,
+                    None,
                 );
                 unsafe {
                     let end_rc = hipStreamEndCapture(self.stream, &mut graph);
@@ -2877,6 +3165,7 @@ impl Inkling2Engine {
                             true,
                             &[],
                             &mut no_cb,
+                            None,
                         )?;
                     } else {
                         let inst_rc = hipGraphInstantiate(
@@ -2898,6 +3187,7 @@ impl Inkling2Engine {
                                 true,
                                 &[],
                                 &mut no_cb,
+                                None,
                             )?;
                         } else {
                             self.verify_tree_graphs.insert(key, exec);
@@ -2920,6 +3210,7 @@ impl Inkling2Engine {
                 true,
                 &[],
                 &mut no_cb,
+                None,
             )?;
         }
 
@@ -2957,8 +3248,10 @@ impl Inkling2Engine {
         tree_mode: bool,
         embed_overrides: &[(usize, &[f32])],
         on_visit: &mut Option<&mut dyn FnMut(usize)>,
+        mut yield_ctx: Option<&mut VisitYieldCtx<'_>>,
     ) -> Result<()> {
-        let meta = &self.weights.meta;
+        let meta = self.weights.meta.clone();
+        let meta = &meta;
         let d = meta.hidden;
         let kv_dim = meta.kv_dim();
         let tk = self.backend.lib();
@@ -5396,6 +5689,9 @@ impl Inkling2Engine {
             if let Some(cb) = on_visit.as_deref_mut() {
                 cb(visit);
             }
+            if let Some(ctx) = yield_ctx.as_deref_mut() {
+                self.run_visit_yield(ctx, visit, n_tok, false, false, &active_blocks)?;
+            }
             visit += 1;
         }
 
@@ -5484,6 +5780,9 @@ impl Inkling2Engine {
                 if let Some(cb) = on_visit.as_deref_mut() {
                     cb(visit);
                 }
+                if let Some(ctx) = yield_ctx.as_deref_mut() {
+                    self.run_visit_yield(ctx, visit, n_tok, true, p_idx > 0, &active_blocks)?;
+                }
                 visit += 1;
             }
             // Capture FEAG3M01 core_exit_post_l17 taps [17, 29, 41] after each core pass (HIP-graph safe).
@@ -5508,6 +5807,9 @@ impl Inkling2Engine {
             run_one_visit(self, ip, visit, false, &mut active_blocks)?;
             if let Some(cb) = on_visit.as_deref_mut() {
                 cb(visit);
+            }
+            if let Some(ctx) = yield_ctx.as_deref_mut() {
+                self.run_visit_yield(ctx, visit, n_tok, true, true, &active_blocks)?;
             }
             visit += 1;
         }
