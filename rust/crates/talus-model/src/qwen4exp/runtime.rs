@@ -6572,7 +6572,7 @@ impl StandaloneServeAdapter<'_> {
                 } else {
                     let idx = cand_lane - 1;
                     let _ = self.rt.reset_slot(idx);
-                    let _ = Self::emit(out, &format!("BEVICT {idx}"));
+                    let _ = talus_sched::write_bevict_line(out, idx);
                 }
                 if self
                     .rt
@@ -6672,41 +6672,73 @@ impl StandaloneServeAdapter<'_> {
         Ok(start_pos)
     }
 
-    fn format_done_line(slot: &OwnedBSlot, reason: &str, prompt_ms: f64, decode_ms: f64) -> String {
+    #[cfg(test)]
+    fn format_done_line(
+        slot: &OwnedBSlot,
+        reason: talus_sched::FinishReason,
+        prompt_ms: f64,
+        decode_ms: f64,
+    ) -> String {
+        let mut buf = Vec::new();
+        let _ = Self::write_done(slot, reason, prompt_ms, decode_ms, &mut buf);
+        String::from_utf8(buf)
+            .unwrap_or_default()
+            .trim_end_matches('\n')
+            .to_string()
+    }
+
+    fn write_done(
+        slot: &OwnedBSlot,
+        reason: talus_sched::FinishReason,
+        prompt_ms: f64,
+        decode_ms: f64,
+        out: &mut dyn std::io::Write,
+    ) -> std::io::Result<()> {
         let prompt_total = slot.prompt.len();
         let cache_n = slot.reused_tokens.min(prompt_total);
         let prompt_new = prompt_total.saturating_sub(cache_n);
-        // Wire contract (talus-server/src/engine.rs:1322 & batch.rs:739):
-        //   DONE  <predicted_n> <prompt_total> <prompt_ms> <decode_ms> <finish> <draft_accepted> <draft_offered> <cache_n> 0 0 0 0 0.0 <prompt_new>
-        //   BDONE <slot> <produced> <finish> <decode_ms> <draft_accepted> <draft_offered>
         match slot.slot_id {
-            None => format!(
-                "DONE {} {} {prompt_ms:.1} {decode_ms:.1} {reason} {} {} {} 0 0 0 0 0.0 {}",
-                slot.produced,
-                prompt_total,
-                slot.drafts_accepted,
-                slot.drafts_offered,
-                cache_n,
-                prompt_new
+            None => talus_sched::write_done_line(
+                out,
+                &talus_sched::DoneStats {
+                    produced: slot.produced as i64,
+                    prompt_tokens: prompt_total,
+                    prompt_ms,
+                    decode_ms,
+                    finish: reason.as_str(),
+                    accepted: slot.drafts_accepted as i64,
+                    offered: slot.drafts_offered as i64,
+                    reuse: cache_n,
+                    fresh: prompt_new as i64,
+                },
             ),
-            Some(s) => format!(
-                "BDONE {s} {} {reason} {decode_ms:.1} {} {}",
-                slot.produced, slot.drafts_accepted, slot.drafts_offered
-            ),
+            Some(s) => {
+                let draft = (slot.drafts_offered > 0).then_some(talus_sched::BatchDraftStats {
+                    accepted: slot.drafts_accepted as usize,
+                    offered: slot.drafts_offered as usize,
+                });
+                talus_sched::write_bdone_line(
+                    out,
+                    s,
+                    slot.produced.max(0) as usize,
+                    reason,
+                    decode_ms,
+                    draft,
+                )
+            }
         }
     }
 
     fn emit_done(
         slot: &OwnedBSlot,
-        reason: &str,
+        reason: talus_sched::FinishReason,
         out: &mut dyn std::io::Write,
     ) -> std::io::Result<()> {
         let now = std::time::Instant::now();
         let pf_end = slot.prefill_done_at.unwrap_or(now);
         let prompt_ms = pf_end.saturating_duration_since(slot.t0).as_secs_f64() * 1000.0;
         let decode_ms = now.saturating_duration_since(pf_end).as_secs_f64() * 1000.0;
-        let line = Self::format_done_line(slot, reason, prompt_ms, decode_ms);
-        Self::emit(out, &line)
+        Self::write_done(slot, reason, prompt_ms, decode_ms, out)
     }
 
     fn emit_tok(
@@ -6715,8 +6747,8 @@ impl StandaloneServeAdapter<'_> {
         out: &mut dyn std::io::Write,
     ) -> std::io::Result<()> {
         match slot_id {
-            None => Self::emit(out, &format!("T {tok}")),
-            Some(s) => Self::emit(out, &format!("BT {s} {tok}")),
+            None => talus_sched::write_token_line(out, tok),
+            Some(s) => talus_sched::write_bt_line(out, s, tok),
         }
     }
 
@@ -6726,8 +6758,8 @@ impl StandaloneServeAdapter<'_> {
         out: &mut dyn std::io::Write,
     ) -> std::io::Result<()> {
         match slot_id {
-            None => Self::emit(out, &format!("ERR {err}")),
-            Some(s) => Self::emit(out, &format!("BERR {s} {err}")),
+            None => talus_sched::write_slot_err_line(out, 0, false, err),
+            Some(s) => talus_sched::write_slot_err_line(out, s, true, err),
         }
     }
 
@@ -6740,7 +6772,7 @@ impl StandaloneServeAdapter<'_> {
         reuse: usize,
         out: &mut dyn std::io::Write,
     ) -> std::io::Result<()> {
-        Self::emit(out, &format!("BPRESUME {slot} {reuse}"))
+        talus_sched::write_bpresume_line(out, slot, reuse)
     }
 
     fn emit_prefill_progress(
@@ -6749,22 +6781,18 @@ impl StandaloneServeAdapter<'_> {
     ) -> std::io::Result<()> {
         let total = bslot.prompt.len();
         let done = bslot.prompt_pos.min(total);
-        let new_done = done.saturating_sub(bslot.reused_tokens.min(total));
+        let reuse = bslot.reused_tokens.min(total);
+        let new_done = done.saturating_sub(reuse);
         let ms = if bslot.pf_ms > 0.0 {
             bslot.pf_ms
         } else {
             bslot.t0.elapsed().as_secs_f64() * 1000.0
         };
-        let tps = if ms > 0.0 {
-            (new_done as f64) / (ms / 1000.0)
-        } else {
-            0.0
-        };
         match bslot.slot_id {
             Some(s) if bslot.from_bprefill => {
-                Self::emit(out, &format!("BPP {s} {done} {total} {ms:.0} {tps:.1}"))
+                talus_sched::write_bpp_line(out, s, done, total, ms, reuse)
             }
-            _ => Self::emit(out, &format!("PP {new_done} {total} {ms:.0} {tps:.1}")),
+            _ => talus_sched::write_pp_line(out, new_done as i64, total as i64, ms),
         }
     }
 
@@ -6775,7 +6803,7 @@ impl StandaloneServeAdapter<'_> {
         out: &mut dyn std::io::Write,
     ) -> std::io::Result<()> {
         match slot_id {
-            Some(s) if from_bprefill => Self::emit(out, &format!("BPERR {s} {err}")),
+            Some(s) if from_bprefill => talus_sched::write_bp_err_line(out, s, err),
             _ => Self::emit_err(slot_id, err, out),
         }
     }
@@ -6789,13 +6817,21 @@ impl StandaloneServeAdapter<'_> {
                 let prompt_total = bslot.prompt.len();
                 let cache_n = bslot.reused_tokens.min(prompt_total);
                 let prompt_ms = bslot.t0.elapsed().as_secs_f64() * 1000.0;
-                Self::emit(
+                talus_sched::write_bpdone_line(
                     out,
-                    &format!("BPDONE {s} {prompt_total} {prompt_ms:.1} 0.0 cancel {cache_n}"),
+                    s,
+                    &talus_sched::BatchPrefillDoneStats {
+                        prompt_tokens: prompt_total,
+                        prefill_ms: prompt_ms,
+                        decode_ms: 0.0,
+                        finish: talus_sched::FinishReason::Cancel,
+                        reuse: cache_n,
+                        fresh: prompt_total.saturating_sub(cache_n),
+                    },
                 )?;
-                Self::emit(out, &format!("BPADMIT {s} 0"))
+                talus_sched::write_bpadmit_line(out, s, false)
             }
-            _ => Self::emit_done(bslot, "stop", out),
+            _ => Self::emit_done(bslot, talus_sched::FinishReason::Cancel, out),
         }
     }
 }
@@ -7170,7 +7206,14 @@ impl StandaloneServeAdapter<'_> {
                                 }
                                 s.last_tok = preds[row0 + keep - 1];
                                 if let Some(reason) = done_reason {
-                                    Self::emit_done(s, reason, out)?;
+                                    let fin = match reason {
+                                        "length" => talus_sched::FinishReason::Length,
+                                        "cancel" => talus_sched::FinishReason::Cancel,
+                                        "error" => talus_sched::FinishReason::Error,
+                                        "nonfinite" => talus_sched::FinishReason::NonFinite,
+                                        _ => talus_sched::FinishReason::Stop,
+                                    };
+                                    Self::emit_done(s, fin, out)?;
                                     s.clear();
                                     if let Some(d) = rt.mtp_drafter.as_mut() {
                                         d.reset_slot(idx);
@@ -7349,7 +7392,11 @@ impl StandaloneServeAdapter<'_> {
                             s.copy_proposer.push(next_tok);
                             Self::emit_tok(Some(idx), next_tok, out)?;
                             if s.is_eos(next_tok) || s.produced >= s.max_new {
-                                let reason = if s.is_eos(next_tok) { "stop" } else { "length" };
+                                let reason = if s.is_eos(next_tok) {
+                                    talus_sched::FinishReason::Stop
+                                } else {
+                                    talus_sched::FinishReason::Length
+                                };
                                 Self::emit_done(s, reason, out)?;
                                 s.clear();
                                 rt.touch_lane(Some(idx));
@@ -7675,7 +7722,11 @@ impl StandaloneServeAdapter<'_> {
                     }
                     bslot.copy_proposer.observe(accepted as i32, t_mtp as i32);
                     if emitted_eos || bslot.produced >= bslot.max_new {
-                        let reason = if emitted_eos { "stop" } else { "length" };
+                        let reason = if emitted_eos {
+                            talus_sched::FinishReason::Stop
+                        } else {
+                            talus_sched::FinishReason::Length
+                        };
                         Self::emit_done(bslot, reason, out)?;
                         bslot.clear();
                         if let Some(d) = rt.mtp_drafter.as_mut() {
@@ -7846,7 +7897,7 @@ impl StandaloneServeAdapter<'_> {
                     (greedy_tok, false)
                 };
                 if grammar_stopped {
-                    Self::emit_done(bslot, "stop", out)?;
+                    Self::emit_done(bslot, talus_sched::FinishReason::Stop, out)?;
                     bslot.clear();
                     if let Some(d) = rt.mtp_drafter.as_mut() {
                         d.reset_slot(slot_id.unwrap_or(0));
@@ -7865,9 +7916,9 @@ impl StandaloneServeAdapter<'_> {
                 bslot.copy_proposer.push(next_tok);
                 if bslot.is_eos(next_tok) || bslot.produced >= bslot.max_new {
                     let reason = if bslot.is_eos(next_tok) {
-                        "stop"
+                        talus_sched::FinishReason::Stop
                     } else {
-                        "length"
+                        talus_sched::FinishReason::Length
                     };
                     Self::emit_done(bslot, reason, out)?;
                     bslot.clear();
@@ -8044,7 +8095,11 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
 
     fn note_stop(&mut self, out: &mut dyn std::io::Write) -> std::io::Result<()> {
         if self.batch.main_slot.active {
-            Self::emit_done(&self.batch.main_slot, "cancel", out)?;
+            Self::emit_done(
+                &self.batch.main_slot,
+                talus_sched::FinishReason::Cancel,
+                out,
+            )?;
             self.batch.main_slot.clear();
             self.rt.touch_lane(None);
         }
@@ -8112,7 +8167,7 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
                                     self.batch.main_slot.pic_mrope = mrope;
                                 }
                                 if reused > 0 {
-                                    Self::emit(out, &format!("REUSE {reused}"))?;
+                                    talus_sched::write_resume_line(out, reused)?;
                                 }
                             }
                             Err(e) => Self::emit(out, &format!("ERR {e}"))?,
@@ -8126,7 +8181,12 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
                 match parse_bgen_header(&line) {
                     Some(Ok((slot, max_new, inner))) => {
                         if is_img && !self.rt.plan.opts.vision {
-                            Self::emit(out, &format!("BERR {slot} vision not enabled (--vision)"))?;
+                            talus_sched::write_slot_err_line(
+                                out,
+                                slot,
+                                true,
+                                "vision not enabled (--vision)",
+                            )?;
                             return Ok(true);
                         }
                         match parse_serve_gen_line_v(&inner, 0.0, 0.0, self.rt.plan.opts.vision) {
@@ -8134,7 +8194,7 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
                                 let pic = match self.decode_geni_pictures(&req, frame.as_deref()) {
                                     Ok(p) => p,
                                     Err(e) => {
-                                        Self::emit(out, &format!("BERR {slot} {e}"))?;
+                                        talus_sched::write_slot_err_line(out, slot, true, &e)?;
                                         return Ok(true);
                                     }
                                 };
@@ -8155,10 +8215,12 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
                                             }
                                         }
                                     }
-                                    Err(e) => Self::emit(out, &format!("BERR {slot} {e}"))?,
+                                    Err(e) => {
+                                        talus_sched::write_slot_err_line(out, slot, true, &e)?
+                                    }
                                 }
                             }
-                            Err(e) => Self::emit(out, &format!("BERR {slot} {e}"))?,
+                            Err(e) => talus_sched::write_slot_err_line(out, slot, true, &e)?,
                         }
                     }
                     _ => Self::emit(out, "ERR BGEN: invalid header")?,
@@ -8193,16 +8255,21 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
                                     Self::emit_bprefill_resume(req.slot, s.reused_tokens, out)?;
                                 }
                             }
-                            Err(e) => Self::emit(out, &format!("BPERR {} {e}", req.slot))?,
+                            Err(e) => talus_sched::write_bp_err_line(out, req.slot, &e)?,
                         }
                     }
                     Err((slot, e)) => match slot {
-                        Some(s) if !e.starts_with("BPERR ") => {
-                            Self::emit(out, &format!("BPERR {s} {e}"))?
+                        Some(s) => {
+                            let msg = e
+                                .strip_prefix(&format!("BPERR {s} "))
+                                .or_else(|| e.strip_prefix("BPERR "))
+                                .unwrap_or(&e);
+                            talus_sched::write_bp_err_line(out, s, msg)?;
                         }
-                        Some(_) => Self::emit(out, &e)?,
-                        None if e.starts_with("ERR ") => Self::emit(out, &e)?,
-                        None => Self::emit(out, &format!("ERR {e}"))?,
+                        None => {
+                            let msg = e.strip_prefix("ERR ").unwrap_or(&e);
+                            talus_sched::write_slot_err_line(out, 0, false, msg)?;
+                        }
                     },
                 }
             }
@@ -8232,10 +8299,10 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
                     }
                     if had_state {
                         let _ = self.rt.reset_slot(idx);
-                        Self::emit(out, &format!("BEVICT {idx}"))?;
+                        talus_sched::write_bevict_line(out, idx)?;
                     }
                 }
-                Self::emit(out, "EVICTED")?;
+                talus_sched::write_evict_reply(out, false)?;
             }
             SlotCommand::Shrink {
                 target_bytes,
@@ -8346,7 +8413,7 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
                                         } else {
                                             let idx = lane_idx - 1;
                                             let _ = self.rt.reset_slot(idx);
-                                            Self::emit(out, &format!("BEVICT {idx}"))?;
+                                            talus_sched::write_bevict_line(out, idx)?;
                                         }
                                         pool_changed = true;
                                     }
@@ -8506,26 +8573,44 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
                         bslot.lookup.push(tok);
                         bslot.copy_proposer.push(tok);
                         let finished_now = bslot.produced >= bslot.max_new || bslot.is_eos(tok);
-                        let reason = if bslot.is_eos(tok) { "stop" } else { "length" };
-                        let cont = i32::from(!finished_now);
-                        if bslot.from_bprefill {
-                            Self::emit(out, &format!("BPT {s_idx} {tok}"))?;
-                            Self::emit(
-                            out,
-                            &format!(
-                                "BPDONE {s_idx} {prompt_total} {prompt_ms:.1} 0.0 {reason} {cache_n}"
-                            ),
-                        )?;
-                            Self::emit(out, &format!("BPADMIT {s_idx} {cont}"))?;
+                        let reason = if bslot.is_eos(tok) {
+                            talus_sched::FinishReason::Stop
                         } else {
-                            Self::emit(out, &format!("T {tok}"))?;
-                            Self::emit(
-                            out,
-                            &format!(
-                                "DONE 1 {prompt_total} {prompt_ms:.1} 0.0 {reason} 0 0 {cache_n} 0 0 0 0 0.0 {prompt_new}"
-                            ),
-                        )?;
-                            Self::emit(out, &format!("BADM {s_idx} {cont}"))?;
+                            talus_sched::FinishReason::Length
+                        };
+                        let cont = !finished_now;
+                        if bslot.from_bprefill {
+                            talus_sched::write_bpt_line(out, s_idx, tok)?;
+                            talus_sched::write_bpdone_line(
+                                out,
+                                s_idx,
+                                &talus_sched::BatchPrefillDoneStats {
+                                    prompt_tokens: prompt_total,
+                                    prefill_ms: prompt_ms,
+                                    decode_ms: 0.0,
+                                    finish: reason,
+                                    reuse: cache_n,
+                                    fresh: prompt_new,
+                                },
+                            )?;
+                            talus_sched::write_bpadmit_line(out, s_idx, cont)?;
+                        } else {
+                            talus_sched::write_token_line(out, tok)?;
+                            talus_sched::write_done_line(
+                                out,
+                                &talus_sched::DoneStats {
+                                    produced: 1,
+                                    prompt_tokens: prompt_total,
+                                    prompt_ms,
+                                    decode_ms: 0.0,
+                                    finish: reason.as_str(),
+                                    accepted: 0,
+                                    offered: 0,
+                                    reuse: cache_n,
+                                    fresh: prompt_new as i64,
+                                },
+                            )?;
+                            talus_sched::write_badm_line(out, s_idx, cont)?;
                         }
                         if finished_now {
                             bslot.clear();
@@ -8652,34 +8737,52 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
                     bslot.lookup.push(tok);
                     bslot.copy_proposer.push(tok);
                     let finished_now = bslot.produced >= bslot.max_new || bslot.is_eos(tok);
-                    let reason = if bslot.is_eos(tok) { "stop" } else { "length" };
-                    let cont = i32::from(!finished_now);
+                    let reason = if bslot.is_eos(tok) {
+                        talus_sched::FinishReason::Stop
+                    } else {
+                        talus_sched::FinishReason::Length
+                    };
+                    let cont = !finished_now;
                     match slot_id {
                         None => {
-                            Self::emit(out, &format!("T {tok}"))?;
+                            talus_sched::write_token_line(out, tok)?;
                             if finished_now {
                                 Self::emit_done(bslot, reason, out)?;
                             }
                         }
                         Some(s) if bslot.from_bprefill => {
-                            Self::emit(out, &format!("BPT {s} {tok}"))?;
-                            Self::emit(
+                            talus_sched::write_bpt_line(out, s, tok)?;
+                            talus_sched::write_bpdone_line(
                                 out,
-                                &format!(
-                                "BPDONE {s} {prompt_total} {prompt_ms:.1} 0.0 {reason} {cache_n}"
-                            ),
+                                s,
+                                &talus_sched::BatchPrefillDoneStats {
+                                    prompt_tokens: prompt_total,
+                                    prefill_ms: prompt_ms,
+                                    decode_ms: 0.0,
+                                    finish: reason,
+                                    reuse: cache_n,
+                                    fresh: prompt_new,
+                                },
                             )?;
-                            Self::emit(out, &format!("BPADMIT {s} {cont}"))?;
+                            talus_sched::write_bpadmit_line(out, s, cont)?;
                         }
                         Some(s) => {
-                            Self::emit(out, &format!("T {tok}"))?;
-                            Self::emit(
-                            out,
-                            &format!(
-                                "DONE 1 {prompt_total} {prompt_ms:.1} 0.0 {reason} 0 0 {cache_n} 0 0 0 0 0.0 {prompt_new}"
-                            ),
-                        )?;
-                            Self::emit(out, &format!("BADM {s} {cont}"))?;
+                            talus_sched::write_token_line(out, tok)?;
+                            talus_sched::write_done_line(
+                                out,
+                                &talus_sched::DoneStats {
+                                    produced: 1,
+                                    prompt_tokens: prompt_total,
+                                    prompt_ms,
+                                    decode_ms: 0.0,
+                                    finish: reason.as_str(),
+                                    accepted: 0,
+                                    offered: 0,
+                                    reuse: cache_n,
+                                    fresh: prompt_new as i64,
+                                },
+                            )?;
+                            talus_sched::write_badm_line(out, s, cont)?;
                         }
                     }
                     if finished_now {
@@ -9040,24 +9143,42 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
                             let prompt_new = prompt_total.saturating_sub(cache_n);
                             if bslot.max_new == 0 {
                                 match slot_id {
-                                    None => Self::emit_done(bslot, "length", out)?,
-                                    Some(s) if bslot.from_bprefill => {
-                                        Self::emit(
+                                    None => Self::emit_done(
+                                        bslot,
+                                        talus_sched::FinishReason::Length,
                                         out,
-                                        &format!(
-                                            "BPDONE {s} {prompt_total} {prompt_ms:.1} 0.0 length {cache_n}"
-                                        ),
-                                    )?;
-                                        Self::emit(out, &format!("BPADMIT {s} 0"))?;
+                                    )?,
+                                    Some(s) if bslot.from_bprefill => {
+                                        talus_sched::write_bpdone_line(
+                                            out,
+                                            s,
+                                            &talus_sched::BatchPrefillDoneStats {
+                                                prompt_tokens: prompt_total,
+                                                prefill_ms: prompt_ms,
+                                                decode_ms: 0.0,
+                                                finish: talus_sched::FinishReason::Length,
+                                                reuse: cache_n,
+                                                fresh: prompt_new,
+                                            },
+                                        )?;
+                                        talus_sched::write_bpadmit_line(out, s, false)?;
                                     }
                                     Some(s) => {
-                                        Self::emit(
-                                        out,
-                                        &format!(
-                                            "DONE 0 {prompt_total} {prompt_ms:.1} 0.0 length 0 0 {cache_n} 0 0 0 0 0.0 {prompt_new}"
-                                        ),
-                                    )?;
-                                        Self::emit(out, &format!("BADM {s} 0"))?;
+                                        talus_sched::write_done_line(
+                                            out,
+                                            &talus_sched::DoneStats {
+                                                produced: 0,
+                                                prompt_tokens: prompt_total,
+                                                prompt_ms,
+                                                decode_ms: 0.0,
+                                                finish: talus_sched::FinishReason::Length.as_str(),
+                                                accepted: 0,
+                                                offered: 0,
+                                                reuse: cache_n,
+                                                fresh: prompt_new as i64,
+                                            },
+                                        )?;
+                                        talus_sched::write_badm_line(out, s, false)?;
                                     }
                                 }
                                 if want_ckpt {
@@ -9081,34 +9202,52 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
                             bslot.lookup.push(tok);
                             bslot.copy_proposer.push(tok);
                             let finished_now = bslot.produced >= bslot.max_new || bslot.is_eos(tok);
-                            let reason = if bslot.is_eos(tok) { "stop" } else { "length" };
-                            let cont = i32::from(!finished_now);
+                            let reason = if bslot.is_eos(tok) {
+                                talus_sched::FinishReason::Stop
+                            } else {
+                                talus_sched::FinishReason::Length
+                            };
+                            let cont = !finished_now;
                             match slot_id {
                                 None => {
-                                    Self::emit(out, &format!("T {tok}"))?;
+                                    talus_sched::write_token_line(out, tok)?;
                                     if finished_now {
                                         Self::emit_done(bslot, reason, out)?;
                                     }
                                 }
                                 Some(s) if bslot.from_bprefill => {
-                                    Self::emit(out, &format!("BPT {s} {tok}"))?;
-                                    Self::emit(
-                                    out,
-                                    &format!(
-                                        "BPDONE {s} {prompt_total} {prompt_ms:.1} 0.0 {reason} {cache_n}"
-                                    ),
-                                )?;
-                                    Self::emit(out, &format!("BPADMIT {s} {cont}"))?;
+                                    talus_sched::write_bpt_line(out, s, tok)?;
+                                    talus_sched::write_bpdone_line(
+                                        out,
+                                        s,
+                                        &talus_sched::BatchPrefillDoneStats {
+                                            prompt_tokens: prompt_total,
+                                            prefill_ms: prompt_ms,
+                                            decode_ms: 0.0,
+                                            finish: reason,
+                                            reuse: cache_n,
+                                            fresh: prompt_new,
+                                        },
+                                    )?;
+                                    talus_sched::write_bpadmit_line(out, s, cont)?;
                                 }
                                 Some(s) => {
-                                    Self::emit(out, &format!("T {tok}"))?;
-                                    Self::emit(
-                                    out,
-                                    &format!(
-                                        "DONE 1 {prompt_total} {prompt_ms:.1} 0.0 {reason} 0 0 {cache_n} 0 0 0 0 0.0 {prompt_new}"
-                                    ),
-                                )?;
-                                    Self::emit(out, &format!("BADM {s} {cont}"))?;
+                                    talus_sched::write_token_line(out, tok)?;
+                                    talus_sched::write_done_line(
+                                        out,
+                                        &talus_sched::DoneStats {
+                                            produced: 1,
+                                            prompt_tokens: prompt_total,
+                                            prompt_ms,
+                                            decode_ms: 0.0,
+                                            finish: reason.as_str(),
+                                            accepted: 0,
+                                            offered: 0,
+                                            reuse: cache_n,
+                                            fresh: prompt_new as i64,
+                                        },
+                                    )?;
+                                    talus_sched::write_badm_line(out, s, cont)?;
                                 }
                             }
                             // Save an in-RAM checkpoint AFTER emitting token 0 so D2H checkpoint copy
@@ -9276,7 +9415,7 @@ impl talus_sched::batch::BatchedEngineBackend for StandaloneServeAdapter<'_> {
             {
                 if self.rt.objects.kv_pool.shrink_lane(lane_idx, 0).is_ok() {
                     let _ = self.rt.reset_slot(idx);
-                    Self::emit(out, &format!("BEVICT {idx}"))?;
+                    talus_sched::write_bevict_line(out, idx)?;
                 }
             }
         }
@@ -9621,23 +9760,24 @@ mod tests {
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines.len(), 2);
         assert!(
-            lines[0].starts_with("BPDONE 2 4 ") && lines[0].ends_with(" 0.0 cancel 1"),
+            lines[0].starts_with("BPDONE 2 4 ") && lines[0].ends_with(" 0.0 cancel 1 3"),
             "unexpected BPDONE line: {}",
             lines[0]
         );
+        assert_eq!(lines[0].split_whitespace().count(), 8);
         assert_eq!(lines[1], "BPADMIT 2 0");
 
         let mut err_buf = Vec::new();
         StandaloneServeAdapter::emit_prefill_err(true, Some(2), "boom", &mut err_buf).unwrap();
         assert_eq!(String::from_utf8(err_buf).unwrap(), "BPERR 2 boom\n");
 
-        // After first_emitted, cancel falls back to BDONE.
+        // After first_emitted, cancel falls back to BDONE with canonical `cancel` reason.
         slot.first_emitted = true;
         let mut post_buf = Vec::new();
         StandaloneServeAdapter::emit_prefill_cancel(&slot, &mut post_buf).unwrap();
         assert!(String::from_utf8(post_buf)
             .unwrap()
-            .starts_with("BDONE 2 0 stop "));
+            .starts_with("BDONE 2 0 cancel "));
         // Non-bprefill error still emits BERR.
         let mut berr_buf = Vec::new();
         StandaloneServeAdapter::emit_prefill_err(false, Some(2), "boom", &mut berr_buf).unwrap();
@@ -9715,14 +9855,24 @@ mod tests {
         main.produced = 16;
         main.drafts_offered = 10;
         main.drafts_accepted = 7;
-        let done = StandaloneServeAdapter::format_done_line(&main, "stop", 12.5, 45.0);
-        assert_eq!(done, "DONE 16 100 12.5 45.0 stop 7 10 80 0 0 0 0 0.0 20");
+        let done = StandaloneServeAdapter::format_done_line(
+            &main,
+            talus_sched::FinishReason::Stop,
+            12.5,
+            45.0,
+        );
+        assert_eq!(done, "DONE 16 100 12.5 45.0 stop 7 10 80 0 0 0 0 0.0 20 0");
 
         let mut bslot = OwnedBSlot::inactive(Some(2));
         bslot.produced = 12;
         bslot.drafts_offered = 8;
         bslot.drafts_accepted = 5;
-        let bdone = StandaloneServeAdapter::format_done_line(&bslot, "length", 10.0, 33.2);
+        let bdone = StandaloneServeAdapter::format_done_line(
+            &bslot,
+            talus_sched::FinishReason::Length,
+            10.0,
+            33.2,
+        );
         assert_eq!(bdone, "BDONE 2 12 length 33.2 5 8");
     }
 
