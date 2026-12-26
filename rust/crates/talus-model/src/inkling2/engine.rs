@@ -642,6 +642,9 @@ struct Fv51NpuInner {
     offsets_host: Vec<i32>,         // [n_experts + 1]
     npu_experts: Vec<i32>,          // scratch
     skip_mask_host: Vec<u8>,        // [n_experts]
+    last_slices: u64,
+    last_npu_wait_us: u64,
+    cooldown_until: Option<Instant>,
 }
 
 struct Fv51NpuState {
@@ -655,6 +658,7 @@ struct Fv51NpuState {
     moe_min_t: usize,
     moe_min_mc_override: Option<usize>,
     moe_max_exp_override: Option<usize>,
+    moe_dn_max_exp_override: Option<usize>,
     n_experts: usize,
 }
 
@@ -724,6 +728,8 @@ impl Fv51NpuState {
         let moe_min_mc_override = env_opt_usize("TALUS_FV51_NPU_MOE_MIN_MC").map(|v| v.max(1));
         let moe_max_exp_override =
             env_opt_usize("TALUS_FV51_NPU_MOE_MAX_EXP").map(|v| v.min(n_experts));
+        let moe_dn_max_exp_override =
+            env_opt_usize("TALUS_FV51_NPU_MOE_DN_MAX_EXP").map(|v| v.min(n_experts));
         let skip_mask_dev = DevBuf::alloc(n_experts.max(64)).ok()?;
         eprintln!(
             "talus-fv51-npu: enabled (dir={}, og={}, o={}, moe_gu={}, moe_dn={}, moe_min_t={})",
@@ -747,6 +753,9 @@ impl Fv51NpuState {
                 offsets_host: vec![0i32; n_experts + 1],
                 npu_experts: Vec::with_capacity(n_experts),
                 skip_mask_host: vec![0u8; n_experts],
+                last_slices: 0,
+                last_npu_wait_us: 0,
+                cooldown_until: None,
             }),
             attn_og_on,
             attn_o_on,
@@ -756,24 +765,88 @@ impl Fv51NpuState {
             moe_min_t,
             moe_min_mc_override,
             moe_max_exp_override,
+            moe_dn_max_exp_override,
             n_experts,
         })
     }
 
-    fn moe_params(&self, n_tok: usize) -> (usize, usize, bool) {
+    /// Returns `(min_mc, gu_max_exp, dn_max_exp)` balanced against BM=128 GPU WMMA MoE.
+    /// `moe_dn` has half the K-dimension (1152 vs 2304) of `moe_gu`, so giving it a smaller
+    /// independent expert budget keeps both GPU and NPU finishing simultaneously.
+    fn moe_params(&self, n_tok: usize) -> (usize, usize, usize) {
         let min_mc = self
             .moe_min_mc_override
             .unwrap_or_else(|| (n_tok / 32).max(32));
-        let max_exp = self
+        let gu_max = self
             .moe_max_exp_override
-            .unwrap_or(if n_tok >= 1024 { 20 } else { 16 })
+            .unwrap_or(if n_tok >= 1024 { 14 } else { 10 })
             .min(self.n_experts);
         let dn_on = self.moe_dn_override.unwrap_or(n_tok >= 1024);
-        (min_mc, max_exp, dn_on)
+        let dn_max = if !dn_on {
+            0
+        } else if let Some(v) = self.moe_dn_max_exp_override {
+            v.min(gu_max)
+        } else if let Some(v) = self.moe_max_exp_override {
+            (v / 2).max(1).min(gu_max)
+        } else if n_tok >= 2048 {
+            8.min(gu_max)
+        } else {
+            6.min(gu_max)
+        };
+        (min_mc, gu_max, dn_max)
     }
 
     fn healthy(&self, tki: &Tki) -> bool {
         unsafe { (tki.tki_fv51_npu_healthy)(self.ctx) != 0 }
+    }
+
+    fn ready_for_moe(&self, tki: &Tki) -> bool {
+        if !self.healthy(tki) {
+            return false;
+        }
+        if let Ok(st) = self.inner.lock() {
+            if let Some(until) = st.cooldown_until {
+                if Instant::now() < until {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Zero-overhead external NPU contention guard: inspects atomic worker `npu_wait_us / slices`
+    /// after each prefill chunk. If another process (e.g. FastFlowLM) is thrashing XDNA2 PDI
+    /// context switches (> 2.5 ms/slice), yield the NPU for 15 s so prefill runs at full GPU speed.
+    fn check_contention(&self, tki: &Tki) {
+        let (mut submits, mut waits, mut slices, mut npu_wait_us, mut host_wait_us) =
+            (0u64, 0u64, 0u64, 0u64, 0u64);
+        unsafe {
+            (tki.tki_fv51_npu_get_stats)(
+                self.ctx,
+                &mut submits,
+                &mut waits,
+                &mut slices,
+                &mut npu_wait_us,
+                &mut host_wait_us,
+            );
+        }
+        if let Ok(mut st) = self.inner.lock() {
+            let ds = slices.saturating_sub(st.last_slices);
+            let du = npu_wait_us.saturating_sub(st.last_npu_wait_us);
+            st.last_slices = slices;
+            st.last_npu_wait_us = npu_wait_us;
+            if ds >= 32 {
+                let us_per_slice = du / ds;
+                if us_per_slice > 2500 {
+                    st.cooldown_until = Some(Instant::now() + std::time::Duration::from_secs(15));
+                    eprintln!(
+                        "talus-fv51-npu: contention detected ({us_per_slice} us/slice over {ds} slices); yielding NPU to GPU for 15s"
+                    );
+                } else if st.cooldown_until.is_some() {
+                    st.cooldown_until = None;
+                }
+            }
+        }
     }
 
     fn pick_pad_m(&self, tki: &Tki, n_tok: usize, k_dim: i32) -> Option<i32> {
@@ -1590,15 +1663,14 @@ impl Inkling2Engine {
             None
         };
 
-        if npu_was_healthy
-            && self
-                .fv51_npu
-                .as_ref()
-                .is_some_and(|n| !n.healthy(&self.tki))
-        {
-            eprintln!(
-                "talus-fv51-npu: NPU became unhealthy during prefill chunk (pos0={pos0}, T={t_len}); affected visit(s) fell back to GPU seamlessly"
-            );
+        if let Some(ref npu) = self.fv51_npu {
+            if npu_was_healthy && !npu.healthy(&self.tki) {
+                eprintln!(
+                    "talus-fv51-npu: NPU became unhealthy during prefill chunk (pos0={pos0}, T={t_len}); affected visit(s) fell back to GPU seamlessly"
+                );
+            } else if npu_was_healthy {
+                npu.check_contention(&self.tki);
+            }
         }
 
         Ok(out)
@@ -3892,15 +3964,16 @@ impl Inkling2Engine {
                             )?;
                             // Optional Streaming Zero-Cache Trellis MoE Hybrid (GPU + XDNA2 NPU concurrent!)
                             let mut moe_npu_active = false;
-                            let mut moe_npu_dn_on = false;
-                            if prefill_seq.is_some() && n_tok >= 192 {
+                            let mut moe_npu_dn_max_exp = 0usize;
+                            if prefill_seq.is_some() && !all_logits && n_tok >= 192 {
                                 if let Some(ref npu) = eng.fv51_npu {
-                                    let (moe_min_mc, moe_max_exp, dn_on) = npu.moe_params(n_tok);
-                                    moe_npu_dn_on = dn_on;
+                                    let (moe_min_mc, moe_max_exp, dn_max_exp) =
+                                        npu.moe_params(n_tok);
+                                    moe_npu_dn_max_exp = dn_max_exp;
                                     if npu.moe_on
                                         && n_tok >= npu.moe_min_t
                                         && moe_max_exp > 0
-                                        && npu.healthy(&eng.tki)
+                                        && npu.ready_for_moe(&eng.tki)
                                     {
                                         if let Ok(mut st) = npu.inner.lock() {
                                             hip_ok(
@@ -4056,10 +4129,28 @@ impl Inkling2Engine {
                                 "zero moe_out fv51 grouped",
                             )?;
                             let mut dn_npu_done = false;
-                            if moe_npu_active && moe_npu_dn_on {
+                            if moe_npu_active && moe_npu_dn_max_exp > 0 {
                                 if let Some(ref npu) = eng.fv51_npu {
                                     if npu.healthy(&eng.tki) {
-                                        if let Ok(st) = npu.inner.lock() {
+                                        if let Ok(mut st) = npu.inner.lock() {
+                                            let dn_cnt =
+                                                st.npu_experts.len().min(moe_npu_dn_max_exp);
+                                            if dn_cnt < st.npu_experts.len() {
+                                                for idx in dn_cnt..st.npu_experts.len() {
+                                                    let e = st.npu_experts[idx] as usize;
+                                                    st.skip_mask_host[e] = 0;
+                                                }
+                                                hip_ok(
+                                                    hipMemcpyAsync(
+                                                        st.skip_mask_dev.as_mut_ptr(),
+                                                        st.skip_mask_host.as_ptr() as *const c_void,
+                                                        meta.n_experts,
+                                                        hipMemcpyHostToDevice,
+                                                        s,
+                                                    ),
+                                                    "fv51 npu dn skip_mask H2D",
+                                                )?;
+                                            }
                                             let rc_l = (eng.tki.tki_fv51_npu_moe_stream_launch)(
                                                 npu.ctx,
                                                 0,
@@ -4073,7 +4164,7 @@ impl Inkling2Engine {
                                                 fv.exp_cb128k.as_ptr(),
                                                 eng.sc.moe_out.as_mut_ptr() as *mut f32,
                                                 st.npu_experts.as_ptr(),
-                                                st.npu_experts.len() as i32,
+                                                dn_cnt as i32,
                                                 s as *mut c_void,
                                             );
                                             if rc_l == 0 {

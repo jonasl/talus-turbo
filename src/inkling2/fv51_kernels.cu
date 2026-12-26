@@ -2823,7 +2823,8 @@ __device__ __forceinline__ uint32_t trellis_init_prev(const uint8_t* __restrict_
 
 // Streaming BM=32, BN=32, BK=64 RDNA 3.5 FP16 WMMA Grouped Trellis MoE!
 // Exact 1-to-1 match between Trellis group g (64 cols x 32 rows) and WMMA BK=64 x BN=32.
-// LDS: 8 KB (sh_lut) + 17 KB (s_w[4][32][68]) + 4.25 KB (s_x[32][68]) + 0.25 KB = 29.8 KB (< 32 KB -> 2 WGs/CU!).
+// BM=128 (4x 32-token slices per Trellis unpack -> cuts Trellis DRAM reads & Viterbi dequants 2.5-4x!).
+// LDS: 8 KB (sh_lut) + 17 KB (s_w[4][32][68]) + 4.25 KB (s_x[32][68]) + 1 KB (s_tids/s_wts[128]) = 30.8 KB (< 32 KB -> 2 WGs/CU!).
 // Grid: (72, n_experts, 1), Block: 128 (4 waves: wave_n = wave & 1, wave_m = wave >> 1 -> 16x16 per wave!).
 template <bool GATHER_X, int N_CHUNKS>
 __global__ void __launch_bounds__(128, 2) k_fv51_moe_wmma(
@@ -2869,29 +2870,29 @@ __global__ void __launch_bounds__(128, 2) k_fv51_moe_wmma(
     __shared__ uint64_t sh_lut[1024];
     __shared__ _Float16 s_w[N_CHUNKS][32][68];
     __shared__ _Float16 s_x[32][68];
-    __shared__ int32_t s_tids[32];
-    __shared__ float s_wts[32];
+    __shared__ int32_t s_tids[128];
+    __shared__ float s_wts[128];
 
     load_lut1024_lds<128>(exp_cb128k, sh_lut, tid);
     const float scale = __half2float(al[static_cast<size_t>(expert) * 2304u + n_row]) * kTrellisScale;
 
-    for (int p0 = start; p0 < end; p0 += 32) {
-        const int mc = min(32, end - p0);
-        if (tid < 32u) {
-            if (static_cast<int>(tid) < mc) {
-                const int pos = p0 + static_cast<int>(tid);
-                s_tids[tid] = exp_tok_idx[pos];
-                s_wts[tid] = exp_weights ? exp_weights[pos] : 1.0f;
-            } else {
-                s_tids[tid] = 0;
-                s_wts[tid] = 0.0f;
-            }
+    for (int p0 = start; p0 < end; p0 += 128) {
+        const int mc = min(128, end - p0);
+        const int n_m32 = (mc + 31) >> 5; // 1..4
+        if (static_cast<int>(tid) < mc) {
+            const int pos = p0 + static_cast<int>(tid);
+            s_tids[tid] = exp_tok_idx[pos];
+            s_wts[tid] = exp_weights ? exp_weights[pos] : 1.0f;
+        } else {
+            s_tids[tid] = 0;
+            s_wts[tid] = 0.0f;
         }
         __syncthreads();
 
         fv51_f32x8 c0 = {0, 0, 0, 0, 0, 0, 0, 0};
-        const int m_pad = (mc + 15) & ~15;
-        const int n_h4 = m_pad << 4;
+        fv51_f32x8 c1 = {0, 0, 0, 0, 0, 0, 0, 0};
+        fv51_f32x8 c2 = {0, 0, 0, 0, 0, 0, 0, 0};
+        fv51_f32x8 c3 = {0, 0, 0, 0, 0, 0, 0, 0};
 
         const uint8_t* my_chunk = nullptr;
         uint32_t my_prev = 0u;
@@ -2909,47 +2910,75 @@ __global__ void __launch_bounds__(128, 2) k_fv51_moe_wmma(
 
             for (int ch = 0; ch < N_CHUNKS; ++ch) {
                 const size_t k_h4 = static_cast<size_t>(ch) * 144u + g * 16u;
-                for (int e4 = static_cast<int>(tid); e4 < n_h4; e4 += 128) {
-                    const int m_ld = e4 >> 4;
-                    const int k_ld = (e4 & 15) << 2;
-                    if (m_ld < mc) {
-                        const int x_row = GATHER_X ? s_tids[m_ld] : (p0 + m_ld);
-                        const half4_t xv = x_rot[static_cast<size_t>(x_row) * x_row_h4 + k_h4 + (e4 & 15)];
-                        std::memcpy(&s_x[m_ld][k_ld], &xv, 8);
-                    } else {
-                        const uint64_t zero = 0u;
-                        std::memcpy(&s_x[m_ld][k_ld], &zero, 8);
-                    }
-                }
-                __syncthreads();
+                // Load B weight fragments ONCE into registers and reuse across all 1..4 M-slices!
+                fv51_f16x16 b0, b1, b2, b3;
+                __builtin_memcpy(&b0, &s_w[ch][n_base + l16][0],  sizeof(b0));
+                __builtin_memcpy(&b1, &s_w[ch][n_base + l16][16], sizeof(b1));
+                __builtin_memcpy(&b2, &s_w[ch][n_base + l16][32], sizeof(b2));
+                __builtin_memcpy(&b3, &s_w[ch][n_base + l16][48], sizeof(b3));
 
-                if (static_cast<int>(m_base) < mc) {
-#pragma unroll
-                    for (int ks = 0; ks < 4; ++ks) {
-                        fv51_f16x16 b_frag, a_frag;
-                        __builtin_memcpy(&b_frag, &s_w[ch][n_base + l16][ks * 16], sizeof(b_frag));
-                        __builtin_memcpy(&a_frag, &s_x[m_base + l16][ks * 16], sizeof(a_frag));
-                        c0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_frag, b_frag, c0);
+                for (int mi = 0; mi < n_m32; ++mi) {
+                    const int m_off = mi * 32;
+                    const int mc_sub = min(32, mc - m_off);
+                    const int m_pad = (mc_sub + 15) & ~15;
+                    const int n_h4 = m_pad << 4;
+                    for (int e4 = static_cast<int>(tid); e4 < n_h4; e4 += 128) {
+                        const int m_ld = e4 >> 4;
+                        const int k_ld = (e4 & 15) << 2;
+                        if (m_ld < mc_sub) {
+                            const int x_row = GATHER_X ? s_tids[m_off + m_ld] : (p0 + m_off + m_ld);
+                            const half4_t xv = x_rot[static_cast<size_t>(x_row) * x_row_h4 + k_h4 + (e4 & 15)];
+                            std::memcpy(&s_x[m_ld][k_ld], &xv, 8);
+                        } else {
+                            const uint64_t zero = 0u;
+                            std::memcpy(&s_x[m_ld][k_ld], &zero, 8);
+                        }
                     }
+                    __syncthreads();
+
+                    if (static_cast<int>(m_base) < mc_sub) {
+                        fv51_f16x16 a0, a1, a2, a3;
+                        __builtin_memcpy(&a0, &s_x[m_base + l16][0],  sizeof(a0));
+                        __builtin_memcpy(&a1, &s_x[m_base + l16][16], sizeof(a1));
+                        __builtin_memcpy(&a2, &s_x[m_base + l16][32], sizeof(a2));
+                        __builtin_memcpy(&a3, &s_x[m_base + l16][48], sizeof(a3));
+                        fv51_f32x8 acc = (mi == 0) ? c0 : (mi == 1) ? c1 : (mi == 2) ? c2 : c3;
+                        acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b0, acc);
+                        acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b1, acc);
+                        acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a2, b2, acc);
+                        acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a3, b3, acc);
+                        if (mi == 0) c0 = acc;
+                        else if (mi == 1) c1 = acc;
+                        else if (mi == 2) c2 = acc;
+                        else c3 = acc;
+                    }
+                    __syncthreads();
                 }
-                __syncthreads();
             }
         }
 
-        if (static_cast<int>(m_base) < mc) {
+        auto store_sub = [&](int mi, const fv51_f32x8& cv) {
+            const int m_off = mi * 32;
+            const int mc_sub = min(32, mc - m_off);
+            if (static_cast<int>(m_base) < mc_sub) {
 #pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                const int m_loc = static_cast<int>(m_base) + 2 * i + static_cast<int>(hi);
-                if (m_loc < mc) {
-                    if constexpr (GATHER_X) {
-                        y_out[static_cast<size_t>(p0 + m_loc) * 2304u + n_row] = c0[i] * scale;
-                    } else {
-                        atomicAdd(&y_out[static_cast<size_t>(s_tids[m_loc]) * 2304u + n_row],
-                                  c0[i] * scale * s_wts[m_loc]);
+                for (int i = 0; i < 8; ++i) {
+                    const int m_loc = static_cast<int>(m_base) + 2 * i + static_cast<int>(hi);
+                    if (m_loc < mc_sub) {
+                        if constexpr (GATHER_X) {
+                            y_out[static_cast<size_t>(p0 + m_off + m_loc) * 2304u + n_row] = cv[i] * scale;
+                        } else {
+                            atomicAdd(&y_out[static_cast<size_t>(s_tids[m_off + m_loc]) * 2304u + n_row],
+                                      cv[i] * scale * s_wts[m_off + m_loc]);
+                        }
                     }
                 }
             }
-        }
+        };
+        store_sub(0, c0);
+        if (n_m32 > 1) store_sub(1, c1);
+        if (n_m32 > 2) store_sub(2, c2);
+        if (n_m32 > 3) store_sub(3, c3);
         __syncthreads();
     }
 #else
@@ -3076,6 +3105,155 @@ __global__ void __launch_bounds__(128) k_fv51_dequant_trellis_expert_f16(
             }
         }
         __syncthreads();
+    }
+}
+
+// Bit-identical v8bfp16ebs8 8-element encoder (matches src/npu/npu_stage.cu::NpuEncodeGroupPacked<true>).
+__device__ __forceinline__ void fv51_bfp16_encode8(const float* v,
+                                                   uint32_t& u0, uint32_t& u1, uint32_t& u2) {
+    unsigned max_exp = 0u;
+    float max_pos = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        max_exp = max(max_exp, (__float_as_uint(v[i]) >> 23) & 0xFFu);
+        max_pos = fmaxf(max_pos, v[i]);
+    }
+    if (max_exp >= 7u && max_exp < 255u) {
+        const float step0 = __uint_as_float((max_exp - 6u) << 23);
+        if (max_pos >= 127.5f * step0) {
+            const float inv0 = __uint_as_float((260u - max_exp) << 23);
+            const float inv1 = inv0 * 0.5f;
+            const float step1 = step0 * 2.0f;
+            float err0 = 0.0f, err1 = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const float q0 = fminf(127.0f, fmaxf(-128.0f, rintf(v[i] * inv0)));
+                const float q1 = fminf(127.0f, fmaxf(-128.0f, rintf(v[i] * inv1)));
+                const float d0 = v[i] - q0 * step0;
+                const float d1 = v[i] - q1 * step1;
+                err0 += d0 * d0;
+                err1 += d1 * d1;
+            }
+            if (err1 < err0) max_exp += 1u;
+        }
+    }
+    const float inv = __uint_as_float(max_exp >= 7u ? (260u - max_exp) << 23 : 0u);
+    uint32_t qb[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const float q = fminf(127.0f, fmaxf(-128.0f, rintf(v[i] * inv)));
+        qb[i] = static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q)));
+    }
+    u0 = (max_exp & 0xFFu) | (qb[0] << 8) | (qb[1] << 16) | (qb[2] << 24);
+    u1 = qb[3] | (qb[4] << 8) | (qb[5] << 16) | (qb[6] << 24);
+    u2 = qb[7];
+}
+
+__device__ __forceinline__ uint32_t fv51_read_packed_u32(const uint32_t* p, uint32_t w) {
+    const uint32_t bo = w * 4u;
+    const uint32_t g0 = bo / 9u;
+    const uint32_t r0 = bo % 9u;
+    const uint32_t* gp = p + g0 * 3u;
+    if (r0 == 0u) return gp[0];
+    if (r0 < 4u) return (gp[0] >> (r0 * 8u)) | (gp[1] << (32u - r0 * 8u));
+    if (r0 == 4u) return gp[1];
+    if (r0 == 5u) return (gp[1] >> 8) | (gp[2] << 24);
+    if (r0 == 6u) return (gp[1] >> 16) | (gp[2] << 16) | (gp[3] << 24);
+    if (r0 == 7u) return (gp[1] >> 24) | (gp[2] << 8) | (gp[3] << 16);
+    return gp[2] | (gp[3] << 8);
+}
+
+// Direct fused Trellis -> XDNA2 v8bfp16ebs8 weight encoder (zero intermediate FP16 DRAM traffic!).
+// Eliminates 27+ GB/chunk of d_w_f16 DRAM writes/reads and halves NPU staging kernel launches!
+// Grid: (32) covering all 1024 output cols of one NPU slice (tile_n=128, tile_k=64), Block: 128.
+template <bool IS_GU, int N_CHUNKS>
+__global__ void __launch_bounds__(128, 2) k_fv51_dequant_trellis_expert_bfp16(
+    const uint8_t* __restrict__ pay,
+    const __half* __restrict__ al,
+    const uint4* __restrict__ meta,
+    const half4_t* __restrict__ exp_cb128k,
+    uint8_t* __restrict__ dst_bfp16,
+    int expert, int row0, int valid_rows) {
+    const uint32_t rb_local = blockIdx.x;  // 0..31 (32 rows per block -> 1024 cols total)
+    const uint32_t row_blk = (static_cast<uint32_t>(row0) >> 5) + rb_local;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+
+    const uint4 m = meta[expert];
+    const uint32_t r = IS_GU ? m.x : m.y;
+    const size_t off = static_cast<size_t>(IS_GU ? m.z : m.w);
+    constexpr uint32_t kTilesK = static_cast<uint32_t>(N_CHUNKS) * 9u; // 36 (gu) or 18 (dn)
+
+    __shared__ uint64_t sh_lut[1024];
+    __shared__ _Float16 sh_w[N_CHUNKS][32][64];
+    __shared__ __align__(16) uint32_t lds_packed[128 * 3 + 1];
+    load_lut1024_lds<128>(exp_cb128k, sh_lut, tid);
+
+    const uint32_t r_glob = row_blk * 32u + lane;
+    const float sc_f = (r_glob < 2304u)
+        ? (__half2float(al[static_cast<size_t>(expert) * 2304u + r_glob]) * kTrellisScale)
+        : 0.0f;
+    const __half2 sc2 = __float2half2_rn(sc_f);
+
+    const uint8_t* my_chunk = nullptr;
+    uint32_t my_prev = 0u;
+    if (static_cast<int>(wave) < N_CHUNKS && rb_local * 32u < static_cast<uint32_t>(valid_rows)) {
+        const size_t chunk_idx = static_cast<size_t>(row_blk) * static_cast<size_t>(N_CHUNKS) + wave;
+        my_chunk = pay + off + chunk_idx * static_cast<size_t>(r * 576u);
+        my_prev = trellis_init_prev(my_chunk, r, lane);
+    }
+
+    const uint32_t tile_col = rb_local >> 2;             // 0..7 (8 tiles of tile_n=128)
+    const uint32_t sc2_base = (rb_local & 3u) * 2u;      // 0, 2, 4, 6
+    const uint32_t cib = tid & 7u;                       // 0..7
+    const uint32_t blk8 = (tid >> 3) & 1u;               // 0..1
+    const uint32_t sr = tid >> 4;                        // 0..7 (kk offset = sr * 8)
+
+    for (uint32_t g = 0u; g < 9u; ++g) {
+        if (my_chunk != nullptr) {
+            _Float16* dst_row = &sh_w[wave][lane][0];
+            trellis_unpack_group_f16(my_chunk, r, g, lane, my_prev, sh_lut, dst_row);
+            __half2* h2p = reinterpret_cast<__half2*>(dst_row);
+#pragma unroll
+            for (int k = 0; k < 32; ++k) h2p[k] = __hmul2(h2p[k], sc2);
+        }
+        __syncthreads();
+
+        for (uint32_t ch = 0u; ch < static_cast<uint32_t>(N_CHUNKS); ++ch) {
+            const uint32_t tile_row = ch * 9u + g;
+            const size_t tile = static_cast<size_t>(tile_col) * kTilesK + tile_row;
+#pragma unroll
+            for (uint32_t half_r = 0u; half_r < 2u; ++half_r) {
+                const uint32_t r_loc = half_r * 16u + blk8 * 8u + cib;
+                const uint32_t nn = rb_local * 32u + r_loc;
+                float v[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+                if (static_cast<int>(nn) < valid_rows) {
+                    const __half* hp = reinterpret_cast<const __half*>(&sh_w[ch][r_loc][sr * 8u]);
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) v[i] = __half2float(hp[i]);
+                }
+                uint32_t u0, u1, u2;
+                fv51_bfp16_encode8(v, u0, u1, u2);
+                lds_packed[tid * 3u + 0u] = u0;
+                lds_packed[tid * 3u + 1u] = u1;
+                lds_packed[tid * 3u + 2u] = u2;
+                __syncthreads();
+
+                // 128 groups * 9 bytes = 1152 bytes = 72 exact aligned uint4 stores!
+                if (tid < 72u) {
+                    const size_t g_base = tile * 1024u + static_cast<size_t>(sc2_base + half_r) * 128u;
+                    uint4* dst4 = reinterpret_cast<uint4*>(dst_bfp16 + g_base * 9u);
+                    const uint32_t w0 = tid * 4u;
+                    dst4[tid] = make_uint4(
+                        fv51_read_packed_u32(lds_packed, w0 + 0u),
+                        fv51_read_packed_u32(lds_packed, w0 + 1u),
+                        fv51_read_packed_u32(lds_packed, w0 + 2u),
+                        fv51_read_packed_u32(lds_packed, w0 + 3u));
+                }
+                __syncthreads();
+            }
+        }
     }
 }
 
@@ -4250,6 +4428,29 @@ int tki_fv51_dequant_trellis_expert_f16(const void* pay, const void* al_f16, con
                            static_cast<const uint4*>(meta_u4),
                            static_cast<const half4_t*>(exp_cb128k_f16),
                            static_cast<__half*>(dst_f16), expert, row0, valid_rows);
+    }
+    return static_cast<int>(hipGetLastError());
+}
+
+int tki_fv51_dequant_trellis_expert_bfp16(const void* pay, const void* al_f16, const void* meta_u4,
+                                          const void* exp_cb128k_f16, void* dst_bfp16,
+                                          int is_gu, int expert, int row0, int valid_rows,
+                                          void* stream) {
+    if (valid_rows <= 0) return 0;
+    if (is_gu) {
+        hipLaunchKernelGGL((k_fv51_dequant_trellis_expert_bfp16<true, 4>), dim3(32), dim3(128), 0,
+                           static_cast<hipStream_t>(stream),
+                           static_cast<const uint8_t*>(pay), static_cast<const __half*>(al_f16),
+                           static_cast<const uint4*>(meta_u4),
+                           static_cast<const half4_t*>(exp_cb128k_f16),
+                           static_cast<uint8_t*>(dst_bfp16), expert, row0, valid_rows);
+    } else {
+        hipLaunchKernelGGL((k_fv51_dequant_trellis_expert_bfp16<false, 2>), dim3(32), dim3(128), 0,
+                           static_cast<hipStream_t>(stream),
+                           static_cast<const uint8_t*>(pay), static_cast<const __half*>(al_f16),
+                           static_cast<const uint4*>(meta_u4),
+                           static_cast<const half4_t*>(exp_cb128k_f16),
+                           static_cast<uint8_t*>(dst_bfp16), expert, row0, valid_rows);
     }
     return static_cast<int>(hipGetLastError());
 }

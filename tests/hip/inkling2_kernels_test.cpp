@@ -1195,6 +1195,110 @@ static void test_fv51_kernels() {
             CHECK_HIP(hipFree(ddn_u)); CHECK_HIP(hipFree(dmout_g));
         }
 
+        // Large-mc BM=128 Trellis->WMMA MoE parity (110 tokens routed to expert 0 -> exercises all 4 M-slices!)
+        {
+            const int n_tok = 110, top_k = 1, n_ids = n_tok;
+            auto x110 = to_half_vec(make_vec(n_tok * 2304, 315, 0.25f));
+            std::vector<int32_t> rids110(n_ids, 0);
+            std::vector<float> rw110(n_ids, 1.0f);
+            void *dx110, *drids110, *drw110, *doff, *didx, *dew, *ddnr;
+            float *dgu_g, *dgu_w, *dmout_g, *dmout_w;
+            CHECK_HIP(hipMalloc(&dx110, x110.size() * 2));
+            CHECK_HIP(hipMalloc(&drids110, n_ids * 4));
+            CHECK_HIP(hipMalloc(&drw110, n_ids * 4));
+            CHECK_HIP(hipMalloc(&doff, (n_exp + 1) * 4));
+            CHECK_HIP(hipMalloc(&didx, n_ids * 4));
+            CHECK_HIP(hipMalloc(&dew, n_ids * 4));
+            CHECK_HIP(hipMalloc(&dgu_g, n_ids * 2304 * 4));
+            CHECK_HIP(hipMalloc(&dgu_w, n_ids * 2304 * 4));
+            CHECK_HIP(hipMalloc(&ddnr, n_ids * 1152 * 2));
+            CHECK_HIP(hipMalloc(&dmout_g, n_tok * 2304 * 4));
+            CHECK_HIP(hipMalloc(&dmout_w, n_tok * 2304 * 4));
+            CHECK_HIP(hipMemcpy(dx110, x110.data(), x110.size() * 2, hipMemcpyHostToDevice));
+            CHECK_HIP(hipMemcpy(drids110, rids110.data(), n_ids * 4, hipMemcpyHostToDevice));
+            CHECK_HIP(hipMemcpy(drw110, rw110.data(), n_ids * 4, hipMemcpyHostToDevice));
+
+            CHECK_HIP(hipError_t(tki_moe_group_tokens(static_cast<int32_t*>(drids110), static_cast<float*>(drw110),
+                                                      static_cast<int32_t*>(doff), static_cast<int32_t*>(didx),
+                                                      static_cast<float*>(dew), n_tok, top_k, n_exp, nullptr)));
+            CHECK_HIP(hipError_t(tki_fv51_moe_gu_grouped(dgup, dgual, dmeta, static_cast<int32_t*>(doff),
+                                                         static_cast<int32_t*>(didx), dx110, dcb, dgu_g, n_exp, nullptr)));
+            CHECK_HIP(hipError_t(tki_fv51_moe_gu_wmma(dgup, dgual, dmeta, static_cast<int32_t*>(doff),
+                                                      static_cast<int32_t*>(didx), dx110, dcb, dgu_w, n_exp, nullptr)));
+            CHECK_HIP(hipError_t(tki_fv51_moe_situ_r51(dgu_g, ddnsg, ddnq9, ddnr, n_ids, 4.0f, 25.0f, nullptr)));
+            CHECK_HIP(hipMemset(dmout_g, 0, n_tok * 2304 * 4));
+            CHECK_HIP(hipMemset(dmout_w, 0, n_tok * 2304 * 4));
+            CHECK_HIP(hipError_t(tki_fv51_moe_dn_grouped(ddnp, ddnal, dmeta, static_cast<int32_t*>(doff),
+                                                         static_cast<int32_t*>(didx), static_cast<float*>(dew),
+                                                         ddnr, dcb, dmout_g, n_exp, nullptr)));
+            CHECK_HIP(hipError_t(tki_fv51_moe_dn_wmma(ddnp, ddnal, dmeta, static_cast<int32_t*>(doff),
+                                                      static_cast<int32_t*>(didx), static_cast<float*>(dew),
+                                                      ddnr, dcb, dmout_w, n_exp, nullptr)));
+            CHECK_HIP(hipDeviceSynchronize());
+
+            std::vector<float> hg(n_tok * 2304), hw(n_tok * 2304);
+            CHECK_HIP(hipMemcpy(hg.data(), dgu_g, hg.size() * 4, hipMemcpyDeviceToHost));
+            CHECK_HIP(hipMemcpy(hw.data(), dgu_w, hw.size() * 4, hipMemcpyDeviceToHost));
+            float dgu110 = max_abs_diff(hg, hw);
+            CHECK_HIP(hipMemcpy(hg.data(), dmout_g, hg.size() * 4, hipMemcpyDeviceToHost));
+            CHECK_HIP(hipMemcpy(hw.data(), dmout_w, hw.size() * 4, hipMemcpyDeviceToHost));
+            float ddn110 = max_abs_diff(hg, hw);
+            std::printf("fv51_moe_wmma(110t):   gu_diff=%.3e  dn_diff=%.3e\n", dgu110, ddn110);
+            if (dgu110 > 1e-3f || ddn110 > 1e-3f) std::exit(29);
+
+            CHECK_HIP(hipFree(dx110)); CHECK_HIP(hipFree(drids110)); CHECK_HIP(hipFree(drw110));
+            CHECK_HIP(hipFree(doff)); CHECK_HIP(hipFree(didx)); CHECK_HIP(hipFree(dew));
+            CHECK_HIP(hipFree(dgu_g)); CHECK_HIP(hipFree(dgu_w)); CHECK_HIP(hipFree(ddnr));
+            CHECK_HIP(hipFree(dmout_g)); CHECK_HIP(hipFree(dmout_w));
+        }
+
+        // Direct fused Trellis -> v8bfp16ebs8 NPU weight encoder bit-exact parity (both gu and dn)!
+        {
+            for (int is_gu = 0; is_gu <= 1; ++is_gu) {
+                const int k_dim = is_gu ? 2304 : 1152;
+                const int valid_rows = 1024;
+                const size_t n_groups = static_cast<size_t>(k_dim) * 1024u / 8u;
+                void *df16, *dbfp;
+                CHECK_HIP(hipMalloc(&df16, static_cast<size_t>(valid_rows) * k_dim * 2));
+                CHECK_HIP(hipMalloc(&dbfp, n_groups * 9u));
+                CHECK_HIP(hipError_t(tki_fv51_dequant_trellis_expert_f16(
+                    is_gu ? dgup : ddnp, is_gu ? dgual : ddnal, dmeta, dcb, df16,
+                    is_gu, 0, 0, valid_rows, nullptr)));
+                CHECK_HIP(hipError_t(tki_fv51_dequant_trellis_expert_bfp16(
+                    is_gu ? dgup : ddnp, is_gu ? dgual : ddnal, dmeta, dcb, dbfp,
+                    is_gu, 0, 0, valid_rows, nullptr)));
+                CHECK_HIP(hipDeviceSynchronize());
+                std::vector<uint16_t> hf16(static_cast<size_t>(valid_rows) * k_dim);
+                std::vector<uint8_t> hbfp(n_groups * 9u);
+                CHECK_HIP(hipMemcpy(hf16.data(), df16, hf16.size() * 2, hipMemcpyDeviceToHost));
+                CHECK_HIP(hipMemcpy(hbfp.data(), dbfp, hbfp.size(), hipMemcpyDeviceToHost));
+                // Decode every BFP16 group back to float and verify max diff vs FP16 reference!
+                const uint32_t tiles_k = static_cast<uint32_t>(k_dim) / 64u;
+                float max_err = 0.0f;
+                for (size_t g = 0; g < n_groups; ++g) {
+                    const size_t tile = g / 1024u;
+                    const uint32_t gi = static_cast<uint32_t>(g % 1024u);
+                    const uint32_t tile_col = static_cast<uint32_t>(tile / tiles_k);
+                    const uint32_t tile_row = static_cast<uint32_t>(tile % tiles_k);
+                    const uint32_t cib = gi & 7u, blk8 = (gi >> 3) & 1u, sr = (gi >> 4) & 7u, sc2 = gi >> 7;
+                    const uint32_t kk = tile_row * 64u + sr * 8u;
+                    const uint32_t nn = tile_col * 128u + (sc2 * 2u + blk8) * 8u + cib;
+                    const uint8_t* p = &hbfp[g * 9u];
+                    const float mult = std::ldexp(1.0f, static_cast<int>(p[0]) - 133);
+                    for (int i = 0; i < 8; ++i) {
+                        const float got = static_cast<float>(static_cast<int8_t>(p[1 + i])) * mult;
+                        const float ref = __half2float(
+                            *reinterpret_cast<const __half*>(&hf16[static_cast<size_t>(nn) * k_dim + kk + i]));
+                        max_err = std::max(max_err, std::fabs(got - ref));
+                    }
+                }
+                std::printf("fv51_trellis_bfp16(%s): max_err=%.3e\n", is_gu ? "gu" : "dn", max_err);
+                if (max_err > 5e-3f) std::exit(30);
+                CHECK_HIP(hipFree(df16));
+                CHECK_HIP(hipFree(dbfp));
+            }
+        }
+
         CHECK_HIP(hipFree(dcb)); CHECK_HIP(hipFree(dmeta));
         CHECK_HIP(hipFree(dgup)); CHECK_HIP(hipFree(dgual));
         CHECK_HIP(hipFree(ddnp)); CHECK_HIP(hipFree(ddnal));

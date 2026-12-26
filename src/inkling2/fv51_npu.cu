@@ -488,7 +488,6 @@ int tki_fv51_npu_moe_stream_launch(
     if (!ctx->ensure_moe_ring()) return -2;
 
     const uint32_t k_dim = is_gu ? 2304u : 1152u;
-    if (!ctx->ensure_w_f16(static_cast<size_t>(kSliceN) * static_cast<size_t>(k_dim))) return -3;
 
     hipStream_t ms = S(main_stream);
     hipStream_t ss = ctx->stage_stream;
@@ -499,10 +498,12 @@ int tki_fv51_npu_moe_stream_launch(
 
     // Continuous per-slot ring pipelining via WaitSeq:
     // While NPU crunches slots (s+1) and (s+2), stage_stream waits ONLY for slot s's seq,
-    // decodes slot s, unpacks the next expert into slot s, and submits — ZERO NPU idle bubbles!
+    // decodes slot s, directly encodes Trellis -> v8bfp16ebs8 into slot s (ZERO d_w_f16!),
+    // reuses B slices across multi-tile experts with sync_b=false, and submits!
     struct SlotState {
         bool active{false};
         uint64_t seq{0};
+        uint64_t b_last_seq{0}; // latest seq still reading moe_b[slot]
         int p0{0};
         uint32_t mc{0};
         uint32_t pad_m{0};
@@ -568,30 +569,48 @@ int tki_fv51_npu_moe_stream_launch(
         const int end = exp_offsets_host[e + 1];
         if (start >= end) continue;
 
-        for (int p0 = start; p0 < end; p0 += static_cast<int>(uniform_pad_m)) {
+        int b_slot = -1;
+        int tile_idx = 0;
+        for (int p0 = start; p0 < end; p0 += static_cast<int>(uniform_pad_m), ++tile_idx) {
             const uint32_t mc = static_cast<uint32_t>(std::min(static_cast<int>(uniform_pad_m), end - p0));
             const uint32_t pad_m = uniform_pad_m;
             const int kid = uniform_kid;
 
-            const int slot = slot_cursor;
-            slot_cursor = (slot_cursor + 1) % kMoeRingSlots;
-            if (slots[slot].active) {
-                const int rc = finish_slot(slot);
-                if (rc != 0) return rc;
-            }
-
-            // 1. Stream-unpack expert e's 2 Trellis slices (cols 0..2048) -> FP16 -> v8bfp16ebs8
-            for (int sl = 0; sl < kMoeSlices; ++sl) {
-                const int row0 = sl * static_cast<int>(kSliceN);
-                const int valid_rows = std::min(static_cast<int>(kSliceN), 2304 - row0);
-                if (tki_fv51_dequant_trellis_expert_f16(
-                        pay, al_f16, meta_u4, exp_cb128k_f16, ctx->d_w_f16,
-                        is_gu, e, row0, valid_rows, ss) != 0) {
-                    return -10;
+            int slot;
+            const bool first_tile = (tile_idx == 0);
+            if (first_tile) {
+                slot = slot_cursor;
+                slot_cursor = (slot_cursor + 1) % kMoeRingSlots;
+                b_slot = slot;
+                if (slots[slot].active) {
+                    const int rc = finish_slot(slot);
+                    if (rc != 0) return rc;
                 }
-                talus::npu::LaunchEncodeWeightsF16(
-                    ctx->d_w_f16, k_dim, 0u, kSliceN, static_cast<uint32_t>(valid_rows),
-                    k_dim, 0u, k_dim, ctx->gemm->Staged(ctx->moe_b[slot][sl]), kTileN, ss);
+                // Wait if a later tile from a prior multi-tile expert was still reading moe_b[slot].
+                if (slots[slot].b_last_seq > slots[slot].seq) {
+                    if (!ctx->gemm->WaitSeq(ss, slots[slot].b_last_seq)) return -7;
+                    if (!ctx->gemm->Healthy()) return -8;
+                    slots[slot].b_last_seq = slots[slot].seq;
+                }
+                // 1. Direct fused Trellis -> v8bfp16ebs8 (ZERO intermediate FP16 DRAM traffic!)
+                for (int sl = 0; sl < kMoeSlices; ++sl) {
+                    const int row0 = sl * static_cast<int>(kSliceN);
+                    const int valid_rows = std::min(static_cast<int>(kSliceN), 2304 - row0);
+                    if (tki_fv51_dequant_trellis_expert_bfp16(
+                            pay, al_f16, meta_u4, exp_cb128k_f16,
+                            ctx->gemm->Staged(ctx->moe_b[b_slot][sl]),
+                            is_gu, e, row0, valid_rows, ss) != 0) {
+                        return -10;
+                    }
+                }
+            } else {
+                // Multi-tile expert: keep b_slot intact and cycle A/C across the remaining ring slots!
+                slot = (b_slot + 1 + ((tile_idx - 1) % (kMoeRingSlots - 1))) % kMoeRingSlots;
+                slot_cursor = (slot + 1) % kMoeRingSlots;
+                if (slots[slot].active) {
+                    const int rc = finish_slot(slot);
+                    if (rc != 0) return rc;
+                }
             }
 
             // 2. Encode expert e's activations directly from FP16 x_rot
@@ -607,13 +626,23 @@ int tki_fv51_npu_moe_stream_launch(
                     ctx->gemm->Staged(ctx->moe_a[slot]), ss);
             }
 
-            // 3. Submit async to NPU with sync_b=true (worker syncs fresh B slices before launch)
+            // 3. Submit async to NPU: sync_b=true ONLY on first tile of expert e, false on reuse!
             if (!ctx->gemm->SubmitKernel(kid, ss, ctx->moe_a[slot],
-                                         ctx->moe_b[slot], ctx->moe_c[slot], kMoeSlices,
-                                         mc, /*sync_b=*/true)) {
+                                         ctx->moe_b[b_slot], ctx->moe_c[slot], kMoeSlices,
+                                         mc, /*sync_b=*/first_tile)) {
                 return -11;
             }
-            slots[slot] = SlotState{true, ctx->gemm->LastEnqueuedSeq(), p0, mc, pad_m};
+            const uint64_t seq = ctx->gemm->LastEnqueuedSeq();
+            slots[slot].active = true;
+            slots[slot].seq = seq;
+            if (first_tile) {
+                slots[slot].b_last_seq = seq;
+            } else if (seq > slots[b_slot].b_last_seq) {
+                slots[b_slot].b_last_seq = seq;
+            }
+            slots[slot].p0 = p0;
+            slots[slot].mc = mc;
+            slots[slot].pad_m = pad_m;
         }
     }
 

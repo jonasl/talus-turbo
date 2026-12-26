@@ -743,6 +743,12 @@ int tki_fv51_dequant_trellis_expert_f16(const void* pay, const void* al_f16, con
                                         int is_gu, int expert, int row0, int valid_rows,
                                         void* stream);
 
+/* Direct fused Trellis -> XDNA2 v8bfp16ebs8 weight encoder (zero intermediate FP16 DRAM traffic!). */
+int tki_fv51_dequant_trellis_expert_bfp16(const void* pay, const void* al_f16, const void* meta_u4,
+                                          const void* exp_cb128k_f16, void* dst_bfp16,
+                                          int is_gu, int expert, int row0, int valid_rows,
+                                          void* stream);
+
 int tki_fv51_eora_a_add_f32(const void* eora_a_f16, const float* eora_t,
                             float* out_f32, int rows, int col_start, int col_count, int out_cols,
                             void* stream);
