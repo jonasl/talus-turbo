@@ -24,8 +24,11 @@ use crate::qwen4exp::spec::parse_logit_bias;
 use talus_mem::kv_pool::SessionPoolController;
 use talus_mem::probe::probe_mem_figures;
 use talus_sched::{
-    parse_gen_line, write_done_line, write_mem_line, write_pool_line, write_pp_line,
-    write_resume_line, write_token_line, CancelToken, DecodeInterleaver, DoneStats, GenCommand,
+    parse_gen_line, write_badm_line, write_bdone_line, write_bevict_line, write_bp_err_line,
+    write_bpadmit_line, write_bpdone_line, write_bpp_line, write_bpresume_line, write_bpt_line,
+    write_bt_line, write_done_line, write_evict_reply, write_mem_line, write_pool_line,
+    write_pp_line, write_resume_line, write_slot_err_line, write_token_line, BatchDraftStats,
+    BatchPrefillDoneStats, CancelToken, DecodeInterleaver, DoneStats, FinishReason, GenCommand,
     InputQueue, LayerYieldPlanner, PrefillCand, PrefillScheduler, SlotCommand,
 };
 use talus_spec::sampling::{sample_from_logits, Mt19937_64, SampCfg};
@@ -930,9 +933,9 @@ fn run_solo_gen(
     } else if tail.is_empty() {
         eng.logits_from_pending_h(session).map(|()| true)
     } else {
-        eng.prefill_with_engine(tail, |e, done, total| {
+        eng.prefill_with_engine(tail, |e, done, _total| {
             let ms = t_pp.elapsed().as_secs_f64() * 1000.0;
-            if let Err(err) = write_pp_line(out, done as i64, total as i64, ms) {
+            if let Err(err) = write_pp_line(out, done as i64, ids.len() as i64, ms) {
                 pp_io_err = Some(err);
                 return false;
             }
@@ -1602,7 +1605,7 @@ fn drain_pressure_evictions(
         pool_ctl.mark_freed(s);
         // The server ignores an out-of-range solo index in batched mode, while in solo mode this
         // clears the corresponding held-prefix mirror just like an explicit idle eviction.
-        let _ = writeln!(out, "BEVICT {s}");
+        let _ = write_bevict_line(out, s);
         let _ = out.flush();
     }
 }
@@ -1859,7 +1862,8 @@ fn run_nemochonk_decode_round<W: Write + ?Sized>(
                     for &s in &actives {
                         if let Some(rt) = slots[s].take() {
                             let ms = rt.t_dec.elapsed().as_secs_f64() * 1000.0;
-                            emit!(out, "BDONE {s} {} error {ms:.1}", rt.emitted);
+                            let _ =
+                                write_bdone_line(out, s, rt.emitted, FinishReason::Error, ms, None);
                         }
                     }
                     return true;
@@ -1897,7 +1901,8 @@ fn run_nemochonk_decode_round<W: Write + ?Sized>(
                     for &s in &actives {
                         if let Some(rt) = slots[s].take() {
                             let ms = rt.t_dec.elapsed().as_secs_f64() * 1000.0;
-                            emit!(out, "BDONE {s} {} error {ms:.1}", rt.emitted);
+                            let _ =
+                                write_bdone_line(out, s, rt.emitted, FinishReason::Error, ms, None);
                         }
                     }
                     return true;
@@ -1934,7 +1939,8 @@ fn run_nemochonk_decode_round<W: Write + ?Sized>(
                     for &s in &actives {
                         if let Some(rt) = slots[s].take() {
                             let ms = rt.t_dec.elapsed().as_secs_f64() * 1000.0;
-                            emit!(out, "BDONE {s} {} error {ms:.1}", rt.emitted);
+                            let _ =
+                                write_bdone_line(out, s, rt.emitted, FinishReason::Error, ms, None);
                         }
                     }
                     return true;
@@ -1953,7 +1959,7 @@ fn run_nemochonk_decode_round<W: Write + ?Sized>(
                 for &s in &actives {
                     if let Some(rt) = slots[s].take() {
                         let ms = rt.t_dec.elapsed().as_secs_f64() * 1000.0;
-                        emit!(out, "BDONE {s} {} error {ms:.1}", rt.emitted);
+                        let _ = write_bdone_line(out, s, rt.emitted, FinishReason::Error, ms, None);
                     }
                 }
                 return true;
@@ -1979,7 +1985,14 @@ fn run_nemochonk_decode_round<W: Write + ?Sized>(
                         for &s in &actives {
                             if let Some(rt) = slots[s].take() {
                                 let ms = rt.t_dec.elapsed().as_secs_f64() * 1000.0;
-                                emit!(out, "BDONE {s} {} error {ms:.1}", rt.emitted);
+                                let _ = write_bdone_line(
+                                    out,
+                                    s,
+                                    rt.emitted,
+                                    FinishReason::Error,
+                                    ms,
+                                    None,
+                                );
                             }
                         }
                         return true;
@@ -2006,7 +2019,7 @@ fn run_nemochonk_decode_round<W: Write + ?Sized>(
                 for &s in &actives {
                     if let Some(rt) = slots[s].take() {
                         let ms = rt.t_dec.elapsed().as_secs_f64() * 1000.0;
-                        emit!(out, "BDONE {s} {} error {ms:.1}", rt.emitted);
+                        let _ = write_bdone_line(out, s, rt.emitted, FinishReason::Error, ms, None);
                     }
                 }
                 return true;
@@ -2101,7 +2114,7 @@ fn run_nemochonk_decode_round<W: Write + ?Sized>(
                 for &s in &actives {
                     if let Some(rt) = slots[s].take() {
                         let ms = rt.t_dec.elapsed().as_secs_f64() * 1000.0;
-                        emit!(out, "BDONE {s} {} error {ms:.1}", rt.emitted);
+                        let _ = write_bdone_line(out, s, rt.emitted, FinishReason::Error, ms, None);
                     }
                 }
                 return true;
@@ -2111,7 +2124,7 @@ fn run_nemochonk_decode_round<W: Write + ?Sized>(
         let round_ms = t_round.elapsed().as_secs_f64() * 1000.0;
         for (bi, &s) in actives.iter().enumerate() {
             pool_ctl.touch(s);
-            let mut finished: Option<&'static str> = None;
+            let mut finished: Option<FinishReason> = None;
             let emitted_now;
             let dec_ms;
             let save_snap;
@@ -2123,9 +2136,9 @@ fn run_nemochonk_decode_round<W: Write + ?Sized>(
                     Err(e) => {
                         eprintln!("talus-nemochonk: slot {s} mtp error: {e}");
                         finished = Some(if e.contains("nonfinite") {
-                            "nonfinite"
+                            FinishReason::NonFinite
                         } else {
-                            "error"
+                            FinishReason::Error
                         });
                     }
                     Ok((n_acc, bonus)) => {
@@ -2148,7 +2161,7 @@ fn run_nemochonk_decode_round<W: Write + ?Sized>(
                             .iter()
                             .chain(std::iter::once(&bonus))
                         {
-                            emit!(out, "BT {s} {tok}");
+                            let _ = write_bt_line(out, s, tok);
                             rt.emitted += 1;
                             rt.last_tok = tok;
                             rt.suffix.append(tok);
@@ -2156,13 +2169,13 @@ fn run_nemochonk_decode_round<W: Write + ?Sized>(
                                 cp.push(tok);
                             }
                             if !rt.ignore_eos && eos_ids.contains(&tok) {
-                                finished = Some("stop");
+                                finished = Some(FinishReason::Stop);
                                 break;
                             }
                             if rt.emitted >= rt.max_new
                                 || eng.session_pos(s) + 1 >= eng.session_cap_limit(s)
                             {
-                                finished = Some("length");
+                                finished = Some(FinishReason::Length);
                                 break;
                             }
                         }
@@ -2170,26 +2183,24 @@ fn run_nemochonk_decode_round<W: Write + ?Sized>(
                 }
                 emitted_now = rt.emitted;
                 dec_ms = rt.t_dec.elapsed().as_secs_f64() * 1000.0;
-                save_snap =
-                    rt.use_cache && finished.is_some_and(|f| f != "error" && f != "nonfinite");
+                save_snap = rt.use_cache
+                    && finished
+                        .is_some_and(|f| f != FinishReason::Error && f != FinishReason::NonFinite);
                 acc_tot = rt.accepted;
                 off_tot = rt.offered;
             }
             if let Some(fin) = finished {
-                if fin == "nonfinite" {
+                if fin == FinishReason::NonFinite {
                     let _ = eng.reset_session(s);
                 } else if save_snap {
                     let _ = eng.save_gdp_snapshot(s);
                 }
                 slots[s] = None;
-                if off_tot > 0 {
-                    emit!(
-                        out,
-                        "BDONE {s} {emitted_now} {fin} {dec_ms:.1} {acc_tot} {off_tot}"
-                    );
-                } else {
-                    emit!(out, "BDONE {s} {emitted_now} {fin} {dec_ms:.1}");
-                }
+                let draft = (off_tot > 0).then_some(BatchDraftStats {
+                    accepted: acc_tot,
+                    offered: off_tot,
+                });
+                let _ = write_bdone_line(out, s, emitted_now, fin, dec_ms, draft);
                 let tps = if dec_ms > 0.0 {
                     (emitted_now as f64) * 1000.0 / dec_ms
                 } else {
@@ -2214,7 +2225,7 @@ fn run_nemochonk_decode_round<W: Write + ?Sized>(
         for &s in &actives {
             if let Some(rt) = slots[s].take() {
                 let ms = rt.t_dec.elapsed().as_secs_f64() * 1000.0;
-                emit!(out, "BDONE {s} {} error {ms:.1}", rt.emitted);
+                let _ = write_bdone_line(out, s, rt.emitted, FinishReason::Error, ms, None);
             }
         }
         return true;
@@ -2267,7 +2278,7 @@ fn run_nemochonk_decode_round<W: Write + ?Sized>(
 
     for (bi, &s) in actives.iter().enumerate() {
         pool_ctl.touch(s);
-        let mut finished: Option<&'static str> = None;
+        let mut finished: Option<FinishReason> = None;
         let emitted_now;
         let dec_ms;
         let save_snap;
@@ -2279,17 +2290,17 @@ fn run_nemochonk_decode_round<W: Write + ?Sized>(
                 Err(e) => {
                     eprintln!("talus-nemochonk: slot {s} sample error: {e}");
                     finished = Some(if e.contains("nonfinite") {
-                        "nonfinite"
+                        FinishReason::NonFinite
                     } else {
-                        "error"
+                        FinishReason::Error
                     });
                 }
                 Ok(None) => {
-                    finished = Some("stop");
+                    finished = Some(FinishReason::Stop);
                 }
                 Ok(Some(tok)) => {
                     let tok = *tok;
-                    emit!(out, "BT {s} {tok}");
+                    let _ = write_bt_line(out, s, tok);
                     rt.emitted += 1;
                     rt.last_tok = tok;
                     rt.hist.push(tok);
@@ -2301,35 +2312,34 @@ fn run_nemochonk_decode_round<W: Write + ?Sized>(
                         m.advance(tok as u32);
                     }
                     if !rt.ignore_eos && eos_ids.contains(&tok) {
-                        finished = Some("stop");
+                        finished = Some(FinishReason::Stop);
                     } else if rt.emitted >= rt.max_new
                         || eng.session_pos(s) + 1 >= eng.session_cap_limit(s)
                     {
-                        finished = Some("length");
+                        finished = Some(FinishReason::Length);
                     }
                 }
             }
             emitted_now = rt.emitted;
             dec_ms = rt.t_dec.elapsed().as_secs_f64() * 1000.0;
-            save_snap = rt.use_cache && finished.is_some_and(|f| f != "error" && f != "nonfinite");
+            save_snap = rt.use_cache
+                && finished
+                    .is_some_and(|f| f != FinishReason::Error && f != FinishReason::NonFinite);
             acc_tot = rt.accepted;
             off_tot = rt.offered;
         }
         if let Some(fin) = finished {
-            if fin == "nonfinite" {
+            if fin == FinishReason::NonFinite {
                 let _ = eng.reset_session(s);
             } else if save_snap {
                 let _ = eng.save_gdp_snapshot(s);
             }
             slots[s] = None;
-            if off_tot > 0 {
-                emit!(
-                    out,
-                    "BDONE {s} {emitted_now} {fin} {dec_ms:.1} {acc_tot} {off_tot}"
-                );
-            } else {
-                emit!(out, "BDONE {s} {emitted_now} {fin} {dec_ms:.1}");
-            }
+            let draft = (off_tot > 0).then_some(BatchDraftStats {
+                accepted: acc_tot,
+                offered: off_tot,
+            });
+            let _ = write_bdone_line(out, s, emitted_now, fin, dec_ms, draft);
             let tps = if dec_ms > 0.0 {
                 (emitted_now as f64) * 1000.0 / dec_ms
             } else {
@@ -2452,18 +2462,25 @@ impl talus_sched::BatchedEngineBackend for NemochonkServeBackend<'_> {
                 };
                 if pv.cancelled || self.input.take_slot_cancel(done.slot) {
                     let ms = pv.t_req.elapsed().as_secs_f64() * 1000.0;
-                    emit!(
+                    let plen = pv.prompt_ids.len();
+                    let _ = write_bpdone_line(
                         out,
-                        "BPDONE {} {} {ms:.1} 0.0 cancel 0",
                         done.slot,
-                        pv.prompt_ids.len()
+                        &BatchPrefillDoneStats {
+                            prompt_tokens: plen,
+                            prefill_ms: ms,
+                            decode_ms: 0.0,
+                            finish: FinishReason::Cancel,
+                            reuse: 0,
+                            fresh: plen,
+                        },
                     );
-                    emit!(out, "BPADMIT {} 0", done.slot);
+                    let _ = write_bpadmit_line(out, done.slot, false);
                     continue;
                 }
                 match done.res {
                     Err(e) => {
-                        emit!(out, "BPERR {} vision: {e}", done.slot);
+                        let _ = write_bp_err_line(out, done.slot, &format!("vision: {e}"));
                     }
                     Ok((rows, prep, tower, vrow_line)) => {
                         emit!(out, "{vrow_line}");
@@ -2492,13 +2509,15 @@ impl talus_sched::BatchedEngineBackend for NemochonkServeBackend<'_> {
                             .iter()
                             .filter(|&&id| id == IMG_TOK)
                             .count();
-                        emit!(out, "BPRESUME {} {reuse}", done.slot);
+                        let _ = write_bpresume_line(out, done.slot, reuse);
                         if reuse > 0 {
-                            emit!(
+                            let _ = write_bpp_line(
                                 out,
-                                "BPP {} {reuse} {} 0.0 0.0",
                                 done.slot,
-                                pv.prompt_ids.len()
+                                reuse,
+                                pv.prompt_ids.len(),
+                                0.0,
+                                reuse,
                             );
                         }
                         self.prefills[done.slot] = Some(PendingPrefill {
@@ -2537,7 +2556,7 @@ impl talus_sched::BatchedEngineBackend for NemochonkServeBackend<'_> {
                 && self.eng.free_session(s)
             {
                 self.pool_ctl.mark_freed(s);
-                emit!(out, "BEVICT {s}");
+                let _ = write_bevict_line(out, s);
                 eprintln!("talus-nemochonk: idle eviction slot {s}");
             }
         }
@@ -2688,7 +2707,7 @@ impl talus_sched::BatchedEngineBackend for NemochonkServeBackend<'_> {
                 let freed = self.eng.evict_idle_caches(&protected);
                 for &s in &freed {
                     self.pool_ctl.mark_freed(s);
-                    emit!(out, "BEVICT {s}");
+                    let _ = write_bevict_line(out, s);
                 }
                 if !busy {
                     if let Some(vw) = self.vision_worker.as_ref() {
@@ -2703,7 +2722,7 @@ impl talus_sched::BatchedEngineBackend for NemochonkServeBackend<'_> {
                 let _ = self.eng.take_mem_dirty();
                 self.pool_timer.mark_emitted(self.eng.total_pos());
                 eprintln!("talus-nemochonk: on-demand cache eviction complete");
-                emit!(out, "EVICTED");
+                let _ = write_evict_reply(out, false);
             }
             SlotCommand::Shrink {
                 target_bytes,
@@ -2761,7 +2780,7 @@ impl talus_sched::BatchedEngineBackend for NemochonkServeBackend<'_> {
                                 self.eng.shrink_idle_sessions(&protected, rem);
                             for &s in &evicted {
                                 self.pool_ctl.mark_freed(s);
-                                emit!(out, "BEVICT {s}");
+                                let _ = write_bevict_line(out, s);
                             }
                             if kv_freed > 0 || !evicted.is_empty() {
                                 freed = freed.saturating_add(kv_freed);
@@ -2788,21 +2807,29 @@ impl talus_sched::BatchedEngineBackend for NemochonkServeBackend<'_> {
                 for s in 0..self.n_slots {
                     if let Some(rt) = self.slots[s].take() {
                         let ms = rt.t_dec.elapsed().as_secs_f64() * 1000.0;
-                        emit!(out, "BDONE {s} {} cancel {ms:.1}", rt.emitted);
+                        let _ =
+                            write_bdone_line(out, s, rt.emitted, FinishReason::Cancel, ms, None);
                     }
                     if let Some(pf) = self.prefills[s].take() {
                         let ms = pf.t_pp.elapsed().as_secs_f64() * 1000.0;
-                        emit!(
+                        let plen = pf.prompt_ids.len();
+                        let _ = write_bpdone_line(
                             out,
-                            "BPDONE {s} {} {ms:.1} 0.0 cancel {}",
-                            pf.prompt_ids.len(),
-                            pf.reuse
+                            s,
+                            &BatchPrefillDoneStats {
+                                prompt_tokens: plen,
+                                prefill_ms: ms,
+                                decode_ms: 0.0,
+                                finish: FinishReason::Cancel,
+                                reuse: pf.reuse,
+                                fresh: plen.saturating_sub(pf.reuse),
+                            },
                         );
-                        emit!(out, "BPADMIT {s} 0");
+                        let _ = write_bpadmit_line(out, s, false);
                     }
                     let _ = self.eng.reset_session(s);
                     if self.n_slots > 1 {
-                        emit!(out, "BEVICT {s}");
+                        let _ = write_bevict_line(out, s);
                     }
                 }
                 let _ = self.eng.reset_session(self.solo_session);
@@ -2816,22 +2843,27 @@ impl talus_sched::BatchedEngineBackend for NemochonkServeBackend<'_> {
             SlotCommand::BPrefill(rest_s) => {
                 let mut parts = rest_s.split_whitespace();
                 let Some(slot_str) = parts.next() else {
-                    emit!(out, "ERR BPREFILL: missing slot");
+                    let _ = write_slot_err_line(out, 0, false, "BPREFILL: missing slot");
                     return Ok(true);
                 };
                 let Ok(slot) = slot_str.parse::<usize>() else {
-                    emit!(out, "ERR BPREFILL: invalid slot {slot_str}");
+                    let _ = write_slot_err_line(
+                        out,
+                        0,
+                        false,
+                        &format!("BPREFILL: invalid slot {slot_str}"),
+                    );
                     return Ok(true);
                 };
                 if slot >= self.n_slots {
-                    emit!(out, "BPERR {slot} slot {slot} out of range");
+                    let _ = write_bp_err_line(out, slot, &format!("slot {slot} out of range"));
                     return Ok(true);
                 }
                 if self.slots[slot].is_some()
                     || self.prefills[slot].is_some()
                     || self.pending_vision[slot].is_some()
                 {
-                    emit!(out, "BPERR {slot} slot {slot} is busy");
+                    let _ = write_bp_err_line(out, slot, &format!("slot {slot} is busy"));
                     return Ok(true);
                 }
                 let rest: Vec<&str> = parts.collect();
@@ -2842,15 +2874,26 @@ impl talus_sched::BatchedEngineBackend for NemochonkServeBackend<'_> {
                 }
                 let is_img = img_keys.is_some() || img_bytes.is_some() || frame.is_some();
                 let Ok(gen_cmd) = parse_gen_line(&synthetic_gen) else {
-                    emit!(out, "BPERR {slot} malformed command");
+                    let _ = write_bp_err_line(out, slot, "malformed command");
                     return Ok(true);
                 };
                 let slot_cap = self.eng.session_cap_limit(slot);
                 let plen = gen_cmd.prompt_ids.len();
                 if plen == 0 || plen >= slot_cap {
-                    emit!(out, "BPRESUME {slot} 0");
-                    emit!(out, "BPDONE {slot} {plen} 0.0 0.0 length 0");
-                    emit!(out, "BPADMIT {slot} 0");
+                    let _ = write_bpresume_line(out, slot, 0);
+                    let _ = write_bpdone_line(
+                        out,
+                        slot,
+                        &BatchPrefillDoneStats {
+                            prompt_tokens: plen,
+                            prefill_ms: 0.0,
+                            decode_ms: 0.0,
+                            finish: FinishReason::Length,
+                            reuse: 0,
+                            fresh: plen,
+                        },
+                    );
+                    let _ = write_bpadmit_line(out, slot, false);
                     return Ok(true);
                 }
 
@@ -2859,7 +2902,7 @@ impl talus_sched::BatchedEngineBackend for NemochonkServeBackend<'_> {
                         Ok(v) if !v.is_empty() => Some(v),
                         Ok(_) => None,
                         Err(e) => {
-                            emit!(out, "BPERR {slot} logit_bias: {e}");
+                            let _ = write_bp_err_line(out, slot, &format!("logit_bias: {e}"));
                             return Ok(true);
                         }
                     },
@@ -2874,7 +2917,7 @@ impl talus_sched::BatchedEngineBackend for NemochonkServeBackend<'_> {
                 ) {
                     Ok(m) => m,
                     Err(e) => {
-                        emit!(out, "BPERR {slot} {e}");
+                        let _ = write_bp_err_line(out, slot, &e);
                         return Ok(true);
                     }
                 };
@@ -2886,7 +2929,7 @@ impl talus_sched::BatchedEngineBackend for NemochonkServeBackend<'_> {
                 let max_new = gen_cmd.max_new.max(0) as usize;
                 if is_img {
                     let Some(ref vw) = self.vision_worker else {
-                        emit!(out, "BPERR {slot} vision: vision tower not loaded");
+                        let _ = write_bp_err_line(out, slot, "vision: vision tower not loaded");
                         return Ok(true);
                     };
                     self.input.clear_slot_cancel(slot);
@@ -2930,9 +2973,9 @@ impl talus_sched::BatchedEngineBackend for NemochonkServeBackend<'_> {
                         return Ok(true);
                     }
                 };
-                emit!(out, "BPRESUME {slot} {reuse}");
+                let _ = write_bpresume_line(out, slot, reuse);
                 if reuse > 0 {
-                    emit!(out, "BPP {slot} {reuse} {plen} 0.0 0.0");
+                    let _ = write_bpp_line(out, slot, reuse, plen, 0.0, reuse);
                 }
                 self.prefills[slot] = Some(PendingPrefill {
                     prompt_ids: gen_cmd.prompt_ids,
@@ -3054,7 +3097,7 @@ impl talus_sched::BatchedEngineBackend for NemochonkServeBackend<'_> {
                 let plen = gen_cmd.prompt_ids.len();
                 if plen == 0 || plen >= slot_cap {
                     emit!(out, "DONE 0 {plen} 0.0 0.0 length 0 0 0");
-                    emit!(out, "BADM {slot} 0");
+                    let _ = write_badm_line(out, slot, false);
                     return Ok(true);
                 }
 
@@ -3163,9 +3206,10 @@ impl talus_sched::BatchedEngineBackend for NemochonkServeBackend<'_> {
                 } else if tail.is_empty() {
                     self.eng.logits_from_pending_h(slot).map(|()| true)
                 } else {
-                    self.eng.prefill_with_engine(tail, |e, done, total| {
+                    self.eng.prefill_with_engine(tail, |e, done, _total| {
                         let ms = t_pp.elapsed().as_secs_f64() * 1000.0;
-                        let _ = write_pp_line(out, done as i64, total as i64, ms);
+                        let _ =
+                            write_pp_line(out, done as i64, gen_cmd.prompt_ids.len() as i64, ms);
                         if e.take_mem_dirty() || self.pool_timer.should_emit_interval(false) {
                             emit_mem_report(e, self.n_slots, self.solo_session, out);
                             self.pool_timer.mark_emitted(e.total_pos());
@@ -3189,7 +3233,7 @@ impl talus_sched::BatchedEngineBackend for NemochonkServeBackend<'_> {
                         let _ = self.eng.take_mem_dirty();
                         self.pool_timer.mark_emitted(self.eng.total_pos());
                         emit!(out, "DONE 0 {plen} {prompt_ms:.1} 0.0 cancel 0 0 {reuse}");
-                        emit!(out, "BADM {slot} 0");
+                        let _ = write_badm_line(out, slot, false);
                         return Ok(true);
                     }
                     Ok(true) => {}
@@ -3225,7 +3269,7 @@ impl talus_sched::BatchedEngineBackend for NemochonkServeBackend<'_> {
                         let _ = self.eng.take_mem_dirty();
                         self.pool_timer.mark_emitted(self.eng.total_pos());
                         emit!(out, "DONE 0 {plen} {prompt_ms:.1} 0.0 stop 0 0 {reuse}");
-                        emit!(out, "BADM {slot} 0");
+                        let _ = write_badm_line(out, slot, false);
                         return Ok(true);
                     }
                     Err(e) => {
@@ -3238,7 +3282,7 @@ impl talus_sched::BatchedEngineBackend for NemochonkServeBackend<'_> {
                 let max_new = gen_cmd.max_new.max(0) as usize;
                 if max_new == 0 {
                     emit!(out, "DONE 0 {plen} {prompt_ms:.1} 0.0 length 0 0 {reuse}");
-                    emit!(out, "BADM {slot} 0");
+                    let _ = write_badm_line(out, slot, false);
                     if gen_cmd.use_cache && (!tail.is_empty() || greedy_pred.is_some()) {
                         let _ = self.eng.save_gdp_snapshot_with_pred(slot, greedy_pred);
                     }
@@ -3270,7 +3314,7 @@ impl talus_sched::BatchedEngineBackend for NemochonkServeBackend<'_> {
                 if !will_decode {
                     let fin = if hit_eos { "stop" } else { "length" };
                     emit!(out, "DONE 1 {plen} {prompt_ms:.1} 0.0 {fin} 0 0 {reuse}");
-                    emit!(out, "BADM {slot} 0");
+                    let _ = write_badm_line(out, slot, false);
                     if gen_cmd.use_cache && (!tail.is_empty() || greedy_pred.is_some()) {
                         let _ = self.eng.save_gdp_snapshot_with_pred(slot, greedy_pred);
                     }
@@ -3281,7 +3325,7 @@ impl talus_sched::BatchedEngineBackend for NemochonkServeBackend<'_> {
                 }
 
                 emit!(out, "DONE 1 {plen} {prompt_ms:.1} 0.0 length 0 0 {reuse}");
-                emit!(out, "BADM {slot} 1");
+                let _ = write_badm_line(out, slot, true);
                 if gen_cmd.use_cache && (!tail.is_empty() || greedy_pred.is_some()) {
                     let _ = self.eng.save_gdp_snapshot_with_pred(slot, greedy_pred);
                 }
@@ -3347,28 +3391,29 @@ impl talus_sched::BatchedEngineBackend for NemochonkServeBackend<'_> {
                 let rt = self.slots[s].take().unwrap();
                 let _ = self.eng.save_gdp_snapshot(s);
                 let ms = rt.t_dec.elapsed().as_secs_f64() * 1000.0;
-                if rt.offered > 0 {
-                    emit!(
-                        out,
-                        "BDONE {s} {} cancel {ms:.1} {} {}",
-                        rt.emitted,
-                        rt.accepted,
-                        rt.offered
-                    );
-                } else {
-                    emit!(out, "BDONE {s} {} cancel {ms:.1}", rt.emitted);
-                }
+                let draft = (rt.offered > 0).then_some(BatchDraftStats {
+                    accepted: rt.accepted,
+                    offered: rt.offered,
+                });
+                let _ = write_bdone_line(out, s, rt.emitted, FinishReason::Cancel, ms, draft);
             }
             if self.prefills[s].as_ref().is_some_and(|pf| pf.cancelled) {
                 let pf = self.prefills[s].take().unwrap();
                 let ms = pf.t_pp.elapsed().as_secs_f64() * 1000.0;
-                emit!(
+                let plen = pf.prompt_ids.len();
+                let _ = write_bpdone_line(
                     out,
-                    "BPDONE {s} {} {ms:.1} 0.0 cancel {}",
-                    pf.prompt_ids.len(),
-                    pf.reuse
+                    s,
+                    &BatchPrefillDoneStats {
+                        prompt_tokens: plen,
+                        prefill_ms: ms,
+                        decode_ms: 0.0,
+                        finish: FinishReason::Cancel,
+                        reuse: pf.reuse,
+                        fresh: plen.saturating_sub(pf.reuse),
+                    },
                 );
-                emit!(out, "BPADMIT {s} 0");
+                let _ = write_bpadmit_line(out, s, false);
             }
         }
 
@@ -3419,13 +3464,20 @@ impl talus_sched::BatchedEngineBackend for NemochonkServeBackend<'_> {
             let mut pf = self.prefills[pick_s].take().unwrap();
             if pf.cancelled || self.input.take_slot_cancel(pick_s) {
                 let ms = pf.t_pp.elapsed().as_secs_f64() * 1000.0;
-                emit!(
+                let plen = pf.prompt_ids.len();
+                let _ = write_bpdone_line(
                     out,
-                    "BPDONE {pick_s} {} {ms:.1} 0.0 cancel {}",
-                    pf.prompt_ids.len(),
-                    pf.reuse
+                    pick_s,
+                    &BatchPrefillDoneStats {
+                        prompt_tokens: plen,
+                        prefill_ms: ms,
+                        decode_ms: 0.0,
+                        finish: FinishReason::Cancel,
+                        reuse: pf.reuse,
+                        fresh: plen.saturating_sub(pf.reuse),
+                    },
                 );
-                emit!(out, "BPADMIT {pick_s} 0");
+                let _ = write_bpadmit_line(out, pick_s, false);
                 return Ok(());
             }
             let plen = pf.prompt_ids.len();
@@ -3454,8 +3506,8 @@ impl talus_sched::BatchedEngineBackend for NemochonkServeBackend<'_> {
                                 .filter(|&&id| id == IMG_TOK)
                                 .count();
                         }
-                        emit!(out, "BPRESUME {pick_s} {new_reuse}");
-                        emit!(out, "BPP {pick_s} {new_reuse} {plen} 0.0 0.0");
+                        let _ = write_bpresume_line(out, pick_s, new_reuse);
+                        let _ = write_bpp_line(out, pick_s, new_reuse, plen, 0.0, new_reuse);
                     }
                 }
             }
@@ -3609,17 +3661,13 @@ impl talus_sched::BatchedEngineBackend for NemochonkServeBackend<'_> {
                     let step_ms =
                         (t_chunk.elapsed().as_secs_f64() * 1000.0 - decode_in_chunk_ms).max(0.0);
                     pf.pf_ms += step_ms;
-                    let tps = if pf.pf_ms > 0.0 {
-                        (pf.tail_off as f64) * 1000.0 / pf.pf_ms
-                    } else {
-                        0.0
-                    };
-                    emit!(
+                    let _ = write_bpp_line(
                         out,
-                        "BPP {pick_s} {} {} {:.1} {tps:.1}",
+                        pick_s,
                         pf.reuse + pf.tail_off,
                         plen,
-                        pf.pf_ms
+                        pf.pf_ms,
+                        pf.reuse,
                     );
                     emit_mem_report(self.eng, self.n_slots, self.solo_session, out);
                     let _ = self.eng.take_mem_dirty();
@@ -3636,13 +3684,20 @@ impl talus_sched::BatchedEngineBackend for NemochonkServeBackend<'_> {
 
             if pf.cancelled || self.input.take_slot_cancel(pick_s) {
                 let ms = pf.t_pp.elapsed().as_secs_f64() * 1000.0;
-                emit!(
+                let plen = pf.prompt_ids.len();
+                let _ = write_bpdone_line(
                     out,
-                    "BPDONE {pick_s} {} {ms:.1} 0.0 cancel {}",
-                    pf.prompt_ids.len(),
-                    pf.reuse
+                    pick_s,
+                    &BatchPrefillDoneStats {
+                        prompt_tokens: plen,
+                        prefill_ms: ms,
+                        decode_ms: 0.0,
+                        finish: FinishReason::Cancel,
+                        reuse: pf.reuse,
+                        fresh: plen.saturating_sub(pf.reuse),
+                    },
                 );
-                emit!(out, "BPADMIT {pick_s} 0");
+                let _ = write_bpadmit_line(out, pick_s, false);
                 return Ok(());
             }
 
@@ -3656,12 +3711,19 @@ impl talus_sched::BatchedEngineBackend for NemochonkServeBackend<'_> {
                         };
                         eprintln!("talus-nemochonk: slot {pick_s} {e}; flushing poisoned state");
                         let _ = self.eng.reset_session(pick_s);
-                        emit!(
+                        let _ = write_bpdone_line(
                             out,
-                            "BPDONE {pick_s} {plen} {prompt_ms:.1} 0.0 nonfinite {}",
-                            pf.reuse
+                            pick_s,
+                            &BatchPrefillDoneStats {
+                                prompt_tokens: plen,
+                                prefill_ms: prompt_ms,
+                                decode_ms: 0.0,
+                                finish: FinishReason::NonFinite,
+                                reuse: pf.reuse,
+                                fresh: plen.saturating_sub(pf.reuse),
+                            },
                         );
-                        emit!(out, "BPADMIT {pick_s} 0");
+                        let _ = write_bpadmit_line(out, pick_s, false);
                     } else {
                         emit!(
                             out,
@@ -3715,12 +3777,19 @@ impl talus_sched::BatchedEngineBackend for NemochonkServeBackend<'_> {
                                                 "talus-nemochonk: slot {pick_s} {msg} after prefill; flushing poisoned state"
                                             );
                                 let _ = self.eng.reset_session(pick_s);
-                                emit!(
+                                let _ = write_bpdone_line(
                                     out,
-                                    "BPDONE {pick_s} {plen} {prompt_ms:.1} 0.0 nonfinite {}",
-                                    pf.reuse
+                                    pick_s,
+                                    &BatchPrefillDoneStats {
+                                        prompt_tokens: plen,
+                                        prefill_ms: prompt_ms,
+                                        decode_ms: 0.0,
+                                        finish: FinishReason::NonFinite,
+                                        reuse: pf.reuse,
+                                        fresh: plen.saturating_sub(pf.reuse),
+                                    },
                                 );
-                                emit!(out, "BPADMIT {pick_s} 0");
+                                let _ = write_bpadmit_line(out, pick_s, false);
                             } else {
                                 emit!(
                                     out,
@@ -3733,22 +3802,36 @@ impl talus_sched::BatchedEngineBackend for NemochonkServeBackend<'_> {
                             if tail_len > 0 {
                                 let _ = self.eng.save_gdp_snapshot_with_pred(pick_s, None);
                             }
-                            emit!(
+                            let _ = write_bpdone_line(
                                 out,
-                                "BPDONE {pick_s} {plen} {prompt_ms:.1} 0.0 stop {}",
-                                pf.reuse
+                                pick_s,
+                                &BatchPrefillDoneStats {
+                                    prompt_tokens: plen,
+                                    prefill_ms: prompt_ms,
+                                    decode_ms: 0.0,
+                                    finish: FinishReason::Stop,
+                                    reuse: pf.reuse,
+                                    fresh: plen.saturating_sub(pf.reuse),
+                                },
                             );
-                            emit!(out, "BPADMIT {pick_s} 0");
+                            let _ = write_bpadmit_line(out, pick_s, false);
                         }
                         Ok(Some(first_tok)) => {
                             let greedy_pred = can_cache_greedy.then_some(first_tok);
                             if pf.max_new == 0 {
-                                emit!(
+                                let _ = write_bpdone_line(
                                     out,
-                                    "BPDONE {pick_s} {plen} {prompt_ms:.1} 0.0 length {}",
-                                    pf.reuse
+                                    pick_s,
+                                    &BatchPrefillDoneStats {
+                                        prompt_tokens: plen,
+                                        prefill_ms: prompt_ms,
+                                        decode_ms: 0.0,
+                                        finish: FinishReason::Length,
+                                        reuse: pf.reuse,
+                                        fresh: plen.saturating_sub(pf.reuse),
+                                    },
                                 );
-                                emit!(out, "BPADMIT {pick_s} 0");
+                                let _ = write_bpadmit_line(out, pick_s, false);
                                 if tail_len > 0 || greedy_pred.is_some() {
                                     let _ =
                                         self.eng.save_gdp_snapshot_with_pred(pick_s, greedy_pred);
@@ -3780,27 +3863,46 @@ impl talus_sched::BatchedEngineBackend for NemochonkServeBackend<'_> {
                                 if let Some(ref mut m) = pf.matcher {
                                     m.advance(first_tok as u32);
                                 }
-                                emit!(out, "BPT {pick_s} {first_tok}");
+                                let _ = write_bpt_line(out, pick_s, first_tok);
+                                let fresh = plen.saturating_sub(pf.reuse);
                                 if !will_decode {
-                                    let fin = if hit_eos { "stop" } else { "length" };
-                                    emit!(
+                                    let fin = if hit_eos {
+                                        FinishReason::Stop
+                                    } else {
+                                        FinishReason::Length
+                                    };
+                                    let _ = write_bpdone_line(
                                         out,
-                                        "BPDONE {pick_s} {plen} {prompt_ms:.1} 0.0 {fin} {}",
-                                        pf.reuse
+                                        pick_s,
+                                        &BatchPrefillDoneStats {
+                                            prompt_tokens: plen,
+                                            prefill_ms: prompt_ms,
+                                            decode_ms: 0.0,
+                                            finish: fin,
+                                            reuse: pf.reuse,
+                                            fresh,
+                                        },
                                     );
-                                    emit!(out, "BPADMIT {pick_s} 0");
+                                    let _ = write_bpadmit_line(out, pick_s, false);
                                     if tail_len > 0 || greedy_pred.is_some() {
                                         let _ = self
                                             .eng
                                             .save_gdp_snapshot_with_pred(pick_s, greedy_pred);
                                     }
                                 } else {
-                                    emit!(
+                                    let _ = write_bpdone_line(
                                         out,
-                                        "BPDONE {pick_s} {plen} {prompt_ms:.1} 0.0 length {}",
-                                        pf.reuse
+                                        pick_s,
+                                        &BatchPrefillDoneStats {
+                                            prompt_tokens: plen,
+                                            prefill_ms: prompt_ms,
+                                            decode_ms: 0.0,
+                                            finish: FinishReason::Length,
+                                            reuse: pf.reuse,
+                                            fresh,
+                                        },
                                     );
-                                    emit!(out, "BPADMIT {pick_s} 1");
+                                    let _ = write_bpadmit_line(out, pick_s, true);
                                     // Save GDP snapshot AFTER emitting BPT/BPADMIT so
                                     // client TTFT pays zero host-snapshot copy latency.
                                     if tail_len > 0 || greedy_pred.is_some() {
