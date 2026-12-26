@@ -2262,18 +2262,17 @@ impl Inkling2Engine {
                     )?;
                 }
                 let mut no_cb: Option<&mut dyn FnMut(usize)> = None;
-                let cap_res =
-                    self.run_48_visits(
-                        slot_ids,
-                        None,
-                        b_len,
-                        true,
-                        true,
-                        false,
-                        &[],
-                        &mut no_cb,
-                        None,
-                    );
+                let cap_res = self.run_48_visits(
+                    slot_ids,
+                    None,
+                    b_len,
+                    true,
+                    true,
+                    false,
+                    &[],
+                    &mut no_cb,
+                    None,
+                );
                 unsafe {
                     let end_rc = hipStreamEndCapture(self.stream, &mut graph);
                     if cap_res.is_err() || !end_rc.is_success() || graph.is_null() {
@@ -3082,22 +3081,7 @@ impl Inkling2Engine {
         let meta = self.weights.meta.clone();
         let pos0 = self.sessions[slot].n_seen;
         let end_pos = pos0 + m;
-        if end_pos > self.opts.max_ctx {
-            return Err(invalid(format!(
-                "KV pool full: verify_tree pos {end_pos} exceeds max_ctx {}",
-                self.opts.max_ctx
-            )));
-        }
-        let alloced = self.sessions[slot].alloc_base(&meta, end_pos, self.opts.kv_format)?;
-        let grew = self.sessions[slot].ensure_global_cap(
-            &meta,
-            end_pos,
-            self.opts.kv_format,
-            self.stream,
-        )?;
-        if alloced || grew {
-            self.drop_graphs();
-        }
+        let _ = self.ensure_slot_kv(slot, end_pos, pos0, &[])?;
         self.sessions[slot].last_used = Instant::now();
 
         let mut pos_host = Vec::with_capacity(m);

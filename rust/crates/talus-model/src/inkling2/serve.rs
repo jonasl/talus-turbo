@@ -899,7 +899,6 @@ impl AdaptiveCopy {
     }
 }
 
-
 type Inkling2VisionEncodeRes = Result<(Vec<Arc<Inkling2VisionPic>>, f64, f64, String), String>;
 
 enum Inkling2VisionJob {
@@ -1186,306 +1185,237 @@ fn run_inkling2_decode_round(
     tree_cfg: TreeSpecCfg,
     batch_slots: &mut [Option<DriverSlot<Inkling2SlotState>>],
 ) -> (Vec<DecodeStepEvent>, f64) {
-        let mut dec_slots: Vec<usize> = Vec::new();
-        let mut dec_toks: Vec<i32> = Vec::new();
-        for (s, st) in batch_slots.iter().enumerate() {
-            if let Some(slot) = st {
-                if slot.phase == DriverSlotPhase::Decoding {
-                    if let Some(t) = slot.state.next_tok {
-                        dec_slots.push(s);
-                        dec_toks.push(t);
-                    }
+    let mut dec_slots: Vec<usize> = Vec::new();
+    let mut dec_toks: Vec<i32> = Vec::new();
+    for (s, st) in batch_slots.iter().enumerate() {
+        if let Some(slot) = st {
+            if slot.phase == DriverSlotPhase::Decoding {
+                if let Some(t) = slot.state.next_tok {
+                    dec_slots.push(s);
+                    dec_toks.push(t);
                 }
             }
         }
-        if dec_slots.is_empty() {
-            return (Vec::new(), 0.0);
-        }
+    }
+    if dec_slots.is_empty() {
+        return (Vec::new(), 0.0);
+    }
 
-        let dec_t0 = Instant::now();
-        let mut events = Vec::new();
+    let dec_t0 = Instant::now();
+    let mut events = Vec::new();
 
-        // Solo lossless hybrid speculative verify (greedy, sampled temp > 0, and grammar-constrained):
-        // Adaptive CopyProposer first (prompt/edit matches up to 32 tokens), then DSpark / FEAG3M01
-        // (up to 11 online-gated tokens), plus FEAG3 -> CopyProposer chaining across edit boundaries!
-        if dec_slots.len() == 1 {
-            let s = dec_slots[0];
-            let anchor = dec_toks[0];
-            let pos0 = eng.sessions[s].n_seen;
-            let mut drafts = Vec::new();
-            let (max_copy_d, max_feag_d, is_sampled, maybe_copy) = {
-                let slot = batch_slots[s].as_ref().unwrap();
-                let a = &slot.state;
-                let room = slot
-                    .max_new
-                    .saturating_sub(a.generated.len())
-                    .saturating_sub(1);
-                let ctx_room = eng.opts.max_ctx.saturating_sub(pos0 + 1);
-                let max_copy_d = room.min(ctx_room).min(MAX_VERIFY_TOKENS - 1);
-                let is_sampled = !a.samp.is_greedy();
-                let cm = if max_copy_d >= 2 {
-                    a.copy_proposer.as_ref().and_then(|cp| {
-                        cp.propose_standalone(
-                            max_copy_d,
-                            is_sampled,
-                            |t| !a.ignore_eos && a.eos_ids.contains(&t),
-                            &mut drafts,
-                        )
-                    })
-                } else {
-                    None
-                };
-                (
-                    max_copy_d,
-                    max_copy_d.min(FEAG3_MAX_DRAFT_K),
-                    is_sampled,
-                    cm,
-                )
+    // Solo lossless hybrid speculative verify (greedy, sampled temp > 0, and grammar-constrained):
+    // Adaptive CopyProposer first (prompt/edit matches up to 32 tokens), then DSpark / FEAG3M01
+    // (up to 11 online-gated tokens), plus FEAG3 -> CopyProposer chaining across edit boundaries!
+    if dec_slots.len() == 1 {
+        let s = dec_slots[0];
+        let anchor = dec_toks[0];
+        let pos0 = eng.sessions[s].n_seen;
+        let mut drafts = Vec::new();
+        let (max_copy_d, max_feag_d, is_sampled, maybe_copy) = {
+            let slot = batch_slots[s].as_ref().unwrap();
+            let a = &slot.state;
+            let room = slot
+                .max_new
+                .saturating_sub(a.generated.len())
+                .saturating_sub(1);
+            let ctx_room = eng.opts.max_ctx.saturating_sub(pos0 + 1);
+            let max_copy_d = room.min(ctx_room).min(MAX_VERIFY_TOKENS - 1);
+            let is_sampled = !a.samp.is_greedy();
+            let cm = if max_copy_d >= 2 {
+                a.copy_proposer.as_ref().and_then(|cp| {
+                    cp.propose_standalone(
+                        max_copy_d,
+                        is_sampled,
+                        |t| !a.ignore_eos && a.eos_ids.contains(&t),
+                        &mut drafts,
+                    )
+                })
+            } else {
+                None
             };
-            let used_copy = maybe_copy.is_some() && drafts.len() >= 2;
-            let mut feag_k = 0usize;
-            let mut chain_copy: Option<(CopyMatch, usize)> = None;
-            let mut q_draft_rows: Option<Vec<Vec<(i32, f64)>>> = None;
-            let mut spec_tree: Option<SpecTree> = None;
-            let mut tree_q_rows: Option<Vec<Option<Vec<(i32, f64)>>>> = None;
-            let use_feag_tree = eng.dspark.as_ref().is_some_and(|d| d.is_feag3())
-                && if is_sampled {
-                    tree_cfg.enabled_sampled
-                } else {
-                    tree_cfg.enabled_greedy
-                };
-            if !used_copy && max_feag_d >= 1 && eng.dspark.is_some() {
-                let mut used_sampled_feag = false;
-                if is_sampled {
-                    let a = &mut batch_slots[s].as_mut().unwrap().state;
-                    let tree_cap = (max_copy_d + 1).min(tree_cfg.max_nodes);
-                    if use_feag_tree && tree_cap >= 3 {
-                        if let Ok(Some(st)) = eng.draft_feag_tree_sampled(
-                            s,
-                            anchor,
-                            pos0,
-                            tree_cap,
-                            tree_cfg.branch_p2_thr,
-                            &a.samp,
-                            &mut a.rng,
-                            a.matcher.as_ref(),
-                            a.ignore_eos,
-                            &a.eos_ids,
-                        ) {
-                            if st.tree.len() >= 2 {
-                                if st.tree.is_chain() {
-                                    drafts = st.tree.tokens[1..].to_vec();
-                                    feag_k = drafts.len();
-                                    let q_lin: Vec<Vec<(i32, f64)>> = st
-                                        .q_rows
-                                        .into_iter()
-                                        .take(feag_k)
-                                        .map(|o| o.unwrap_or_default())
-                                        .collect();
-                                    q_draft_rows = Some(q_lin);
-                                } else {
-                                    feag_k = st.tree.n_drafts();
-                                    spec_tree = Some(st.tree);
-                                    tree_q_rows = Some(st.q_rows);
-                                }
-                            }
-                            used_sampled_feag = true;
-                        }
-                    } else if let Ok(Some(batch)) = eng.draft_dspark_sampled(
+            (
+                max_copy_d,
+                max_copy_d.min(FEAG3_MAX_DRAFT_K),
+                is_sampled,
+                cm,
+            )
+        };
+        let used_copy = maybe_copy.is_some() && drafts.len() >= 2;
+        let mut feag_k = 0usize;
+        let mut chain_copy: Option<(CopyMatch, usize)> = None;
+        let mut q_draft_rows: Option<Vec<Vec<(i32, f64)>>> = None;
+        let mut spec_tree: Option<SpecTree> = None;
+        let mut tree_q_rows: Option<Vec<Option<Vec<(i32, f64)>>>> = None;
+        let use_feag_tree = eng.dspark.as_ref().is_some_and(|d| d.is_feag3())
+            && if is_sampled {
+                tree_cfg.enabled_sampled
+            } else {
+                tree_cfg.enabled_greedy
+            };
+        if !used_copy && max_feag_d >= 1 && eng.dspark.is_some() {
+            let mut used_sampled_feag = false;
+            if is_sampled {
+                let a = &mut batch_slots[s].as_mut().unwrap().state;
+                let tree_cap = (max_copy_d + 1).min(tree_cfg.max_nodes);
+                if use_feag_tree && tree_cap >= 3 {
+                    if let Ok(Some(st)) = eng.draft_feag_tree_sampled(
                         s,
                         anchor,
                         pos0,
-                        max_feag_d,
+                        tree_cap,
+                        tree_cfg.branch_p2_thr,
                         &a.samp,
                         &mut a.rng,
                         a.matcher.as_ref(),
                         a.ignore_eos,
                         &a.eos_ids,
                     ) {
-                        drafts = batch.ids;
-                        feag_k = drafts.len();
-                        q_draft_rows = Some(batch.q_rows);
-                        used_sampled_feag = true;
-                    }
-                }
-                if !used_sampled_feag {
-                    let cp_rule = ConfPrefix::from_env("INKLING2");
-                    let conf_thr = cp_rule.thr[usize::from(is_sampled)];
-                    let (ign_eos, eos_ref) = {
-                        let a = &batch_slots[s].as_ref().unwrap().state;
-                        (a.ignore_eos, a.eos_ids.clone())
-                    };
-                    let tree_cap = (max_copy_d + 1).min(tree_cfg.max_nodes);
-                    if !is_sampled && use_feag_tree && tree_cap >= 3 {
-                        if let Ok(Some(tree)) = eng.draft_feag_tree_greedy(
-                            s,
-                            anchor,
-                            pos0,
-                            tree_cap,
-                            conf_thr,
-                            if conf_thr > 0.0 { 0.50 } else { 0.0 },
-                            tree_cfg.branch_p2_thr,
-                            tree_cfg.dt_ms,
-                            ign_eos,
-                            &eos_ref,
-                        ) {
-                            if tree.len() < 2 {
-                                if let Some(ref dr) = eng.dspark {
-                                    dr.record_outcome(s, 0, 1);
-                                }
-                            } else if tree.is_chain() {
-                                drafts.clear();
-                                drafts.extend_from_slice(&tree.tokens[1..]);
+                        if st.tree.len() >= 2 {
+                            if st.tree.is_chain() {
+                                drafts = st.tree.tokens[1..].to_vec();
                                 feag_k = drafts.len();
+                                let q_lin: Vec<Vec<(i32, f64)>> = st
+                                    .q_rows
+                                    .into_iter()
+                                    .take(feag_k)
+                                    .map(|o| o.unwrap_or_default())
+                                    .collect();
+                                q_draft_rows = Some(q_lin);
                             } else {
-                                feag_k = tree.n_drafts();
-                                spec_tree = Some(tree);
+                                feag_k = st.tree.n_drafts();
+                                spec_tree = Some(st.tree);
+                                tree_q_rows = Some(st.q_rows);
                             }
                         }
-                    } else if let Ok(Some((ds_ids, confs))) = eng.draft_dspark(
+                        used_sampled_feag = true;
+                    }
+                } else if let Ok(Some(batch)) = eng.draft_dspark_sampled(
+                    s,
+                    anchor,
+                    pos0,
+                    max_feag_d,
+                    &a.samp,
+                    &mut a.rng,
+                    a.matcher.as_ref(),
+                    a.ignore_eos,
+                    &a.eos_ids,
+                ) {
+                    drafts = batch.ids;
+                    feag_k = drafts.len();
+                    q_draft_rows = Some(batch.q_rows);
+                    used_sampled_feag = true;
+                }
+            }
+            if !used_sampled_feag {
+                let cp_rule = ConfPrefix::from_env("INKLING2");
+                let conf_thr = cp_rule.thr[usize::from(is_sampled)];
+                let (ign_eos, eos_ref) = {
+                    let a = &batch_slots[s].as_ref().unwrap().state;
+                    (a.ignore_eos, a.eos_ids.clone())
+                };
+                let tree_cap = (max_copy_d + 1).min(tree_cfg.max_nodes);
+                if !is_sampled && use_feag_tree && tree_cap >= 3 {
+                    if let Ok(Some(tree)) = eng.draft_feag_tree_greedy(
                         s,
                         anchor,
                         pos0,
-                        max_feag_d,
+                        tree_cap,
                         conf_thr,
                         if conf_thr > 0.0 { 0.50 } else { 0.0 },
+                        tree_cfg.branch_p2_thr,
+                        tree_cfg.dt_ms,
                         ign_eos,
                         &eos_ref,
                     ) {
-                        let k = ds_ids.len().min(max_feag_d);
-                        let keep = cp_rule.keep(&confs, k, is_sampled);
-                        let skip_low_conf = cp_rule.cuts(is_sampled)
-                            && keep <= 1
-                            && confs.first().copied().unwrap_or(1.0) < 0.50;
-                        drafts.clear();
-                        if skip_low_conf {
+                        if tree.len() < 2 {
                             if let Some(ref dr) = eng.dspark {
                                 dr.record_outcome(s, 0, 1);
                             }
-                        } else {
-                            drafts.extend(ds_ids.into_iter().take(keep));
+                        } else if tree.is_chain() {
+                            drafts.clear();
+                            drafts.extend_from_slice(&tree.tokens[1..]);
                             feag_k = drafts.len();
+                        } else {
+                            feag_k = tree.n_drafts();
+                            spec_tree = Some(tree);
                         }
                     }
-                }
-                // Greedy FEAG3 -> CopyProposer chaining: if neural drafts cross an edit boundary
-                // back into verbatim prompt text, immediately extend the SAME verify window!
-                if spec_tree.is_none() && !is_sampled && feag_k >= 1 && feag_k + 2 <= max_copy_d {
-                    let mut chain_buf = Vec::new();
-                    let cm = {
-                        let a = &batch_slots[s].as_ref().unwrap().state;
-                        a.copy_proposer.as_ref().and_then(|cp| {
-                            cp.chain_after(
-                                &drafts,
-                                max_copy_d - feag_k,
-                                |t| !a.ignore_eos && a.eos_ids.contains(&t),
-                                &mut chain_buf,
-                            )
-                        })
-                    };
-                    if let Some(m) = cm {
-                        let ck = chain_buf.len();
-                        drafts.extend_from_slice(&chain_buf);
-                        chain_copy = Some((m, ck));
-                    }
-                }
-            }
-            // Tree speculative verification path (only taken when root actually branched).
-            if let Some(tree) = spec_tree {
-                let any_root_ok = batch_slots[s]
-                    .as_ref()
-                    .and_then(|slot| slot.state.matcher.as_ref())
-                    .map(|m| {
-                        let mask = m.mask();
-                        (1..tree.len()).filter(|&c| tree.parent[c] == 0).any(|c| {
-                            tree.tokens[c] >= 0 && mask_has(&mask, tree.tokens[c] as usize)
-                        })
-                    })
-                    .unwrap_or(true);
-                if any_root_ok {
-                    if let Ok(logits_rows) = eng.verify_tree(s, &tree) {
-                        let slot = batch_slots[s].as_mut().unwrap();
-                        let a = &mut slot.state;
-                        let outcome = verify_tree_rows(
-                            &logits_rows,
-                            &tree,
-                            tree_q_rows.as_deref(),
-                            &a.samp,
-                            &mut a.generated,
-                            &mut a.rng,
-                            a.matcher.as_mut(),
-                            a.ignore_eos,
-                            &a.eos_ids,
-                            slot.max_new,
-                        );
-                        let accepted = outcome.accepted;
-                        if let Some(cp) = a.copy_proposer.as_mut() {
-                            for &tok in &outcome.emitted {
-                                cp.push(tok);
-                            }
-                        }
-                        if let Some(ref dr) = eng.dspark {
-                            let max_depth = tree.depth.iter().copied().max().unwrap_or(1) as usize;
-                            dr.record_outcome(s, accepted, max_depth.max(1));
-                        }
-                        let _ = eng.commit_tree(
-                            s,
-                            pos0,
-                            &outcome.path_nodes,
-                            &outcome.path_tokens,
-                        );
-                        let finish = outcome.stop_reason.map(|reason| match reason {
-                            "length" => FinishReason::Length,
-                            "cancel" => FinishReason::Cancel,
-                            "error" => FinishReason::Error,
-                            "nonfinite" => FinishReason::NonFinite,
-                            _ => FinishReason::Stop,
-                        });
-                        if finish.is_none() {
-                            if let Some(&last_t) = outcome.emitted.last() {
-                                a.next_tok = Some(last_t);
-                            }
-                        }
-                        events.push(DecodeStepEvent {
-                            id: SlotId::Batch(s),
-                            tokens: outcome.emitted,
-                            accepted_delta: accepted,
-                            offered_delta: tree.n_drafts(),
-                            finish,
-                        });
-                        return (events, dec_t0.elapsed().as_secs_f64() * 1000.0);
-                    }
-                }
-            }
-            if !drafts.is_empty() {
-                let first_ok = batch_slots[s]
-                    .as_ref()
-                    .and_then(|slot| slot.state.matcher.as_ref())
-                    .map(|m| drafts[0] >= 0 && mask_has(&m.mask(), drafts[0] as usize))
-                    .unwrap_or(true);
-                if !first_ok {
+                } else if let Ok(Some((ds_ids, confs))) = eng.draft_dspark(
+                    s,
+                    anchor,
+                    pos0,
+                    max_feag_d,
+                    conf_thr,
+                    if conf_thr > 0.0 { 0.50 } else { 0.0 },
+                    ign_eos,
+                    &eos_ref,
+                ) {
+                    let k = ds_ids.len().min(max_feag_d);
+                    let keep = cp_rule.keep(&confs, k, is_sampled);
+                    let skip_low_conf = cp_rule.cuts(is_sampled)
+                        && keep <= 1
+                        && confs.first().copied().unwrap_or(1.0) < 0.50;
                     drafts.clear();
+                    if skip_low_conf {
+                        if let Some(ref dr) = eng.dspark {
+                            dr.record_outcome(s, 0, 1);
+                        }
+                    } else {
+                        drafts.extend(ds_ids.into_iter().take(keep));
+                        feag_k = drafts.len();
+                    }
                 }
             }
-            if !drafts.is_empty() {
-                let mut window = Vec::with_capacity(1 + drafts.len());
-                window.push(anchor);
-                window.extend_from_slice(&drafts);
-                if let Ok(logits_rows) = eng.verify_window(s, &window) {
+            // Greedy FEAG3 -> CopyProposer chaining: if neural drafts cross an edit boundary
+            // back into verbatim prompt text, immediately extend the SAME verify window!
+            if spec_tree.is_none() && !is_sampled && feag_k >= 1 && feag_k + 2 <= max_copy_d {
+                let mut chain_buf = Vec::new();
+                let cm = {
+                    let a = &batch_slots[s].as_ref().unwrap().state;
+                    a.copy_proposer.as_ref().and_then(|cp| {
+                        cp.chain_after(
+                            &drafts,
+                            max_copy_d - feag_k,
+                            |t| !a.ignore_eos && a.eos_ids.contains(&t),
+                            &mut chain_buf,
+                        )
+                    })
+                };
+                if let Some(m) = cm {
+                    let ck = chain_buf.len();
+                    drafts.extend_from_slice(&chain_buf);
+                    chain_copy = Some((m, ck));
+                }
+            }
+        }
+        // Tree speculative verification path (only taken when root actually branched).
+        if let Some(tree) = spec_tree {
+            let any_root_ok = batch_slots[s]
+                .as_ref()
+                .and_then(|slot| slot.state.matcher.as_ref())
+                .map(|m| {
+                    let mask = m.mask();
+                    (1..tree.len())
+                        .filter(|&c| tree.parent[c] == 0)
+                        .any(|c| tree.tokens[c] >= 0 && mask_has(&mask, tree.tokens[c] as usize))
+                })
+                .unwrap_or(true);
+            if any_root_ok {
+                if let Ok(logits_rows) = eng.verify_tree(s, &tree) {
                     let slot = batch_slots[s].as_mut().unwrap();
-                    let max_new = slot.max_new;
                     let a = &mut slot.state;
-                    let outcome = verify_spec_rows(
+                    let outcome = verify_tree_rows(
                         &logits_rows,
-                        &drafts,
-                        q_draft_rows.as_deref(),
+                        &tree,
+                        tree_q_rows.as_deref(),
                         &a.samp,
                         &mut a.generated,
                         &mut a.rng,
                         a.matcher.as_mut(),
                         a.ignore_eos,
                         &a.eos_ids,
-                        max_new,
+                        slot.max_new,
                     );
                     let accepted = outcome.accepted;
                     if let Some(cp) = a.copy_proposer.as_mut() {
@@ -1493,23 +1423,11 @@ fn run_inkling2_decode_round(
                             cp.push(tok);
                         }
                     }
-                    if used_copy {
-                        if let (Some(cp), Some(cm)) = (a.copy_proposer.as_mut(), maybe_copy) {
-                            cp.observe(&cm, drafts.len(), accepted, false);
-                        }
-                    } else {
-                        if let Some(ref dr) = eng.dspark {
-                            if feag_k > 0 {
-                                dr.record_outcome(s, accepted.min(feag_k), feag_k);
-                            }
-                        }
-                        if let (Some(cp), Some((cm, ck))) = (a.copy_proposer.as_mut(), chain_copy) {
-                            if accepted >= feag_k {
-                                cp.observe(&cm, ck, accepted - feag_k, true);
-                            }
-                        }
+                    if let Some(ref dr) = eng.dspark {
+                        let max_depth = tree.depth.iter().copied().max().unwrap_or(1) as usize;
+                        dr.record_outcome(s, accepted, max_depth.max(1));
                     }
-                    let _ = eng.commit_verify(s, pos0, accepted + 1, window.len());
+                    let _ = eng.commit_tree(s, pos0, &outcome.path_nodes, &outcome.path_tokens);
                     let finish = outcome.stop_reason.map(|reason| match reason {
                         "length" => FinishReason::Length,
                         "cancel" => FinishReason::Cancel,
@@ -1526,83 +1444,159 @@ fn run_inkling2_decode_round(
                         id: SlotId::Batch(s),
                         tokens: outcome.emitted,
                         accepted_delta: accepted,
-                        offered_delta: drafts.len(),
+                        offered_delta: tree.n_drafts(),
                         finish,
                     });
                     return (events, dec_t0.elapsed().as_secs_f64() * 1000.0);
                 }
             }
         }
-
-        match eng.decode_slots(&dec_slots, &dec_toks) {
-            Ok(logits_batch) => {
-                for (&s, logits) in dec_slots.iter().zip(logits_batch.iter()) {
-                    let slot = batch_slots[s].as_mut().unwrap();
-                    let max_new = slot.max_new;
-                    let a = &mut slot.state;
-                    let tok = sample_or_grammar(
-                        logits,
-                        &a.samp,
-                        &a.generated,
-                        &mut a.rng,
-                        a.matcher.as_ref(),
-                    );
-                    match tok {
-                        None => events.push(DecodeStepEvent {
-                            id: SlotId::Batch(s),
-                            tokens: Vec::new(),
-                            accepted_delta: 0,
-                            offered_delta: 0,
-                            finish: Some(FinishReason::Stop),
-                        }),
-                        Some(t) => {
-                            if !a.ignore_eos && a.eos_ids.contains(&t) {
-                                events.push(DecodeStepEvent {
-                                    id: SlotId::Batch(s),
-                                    tokens: Vec::new(),
-                                    accepted_delta: 0,
-                                    offered_delta: 0,
-                                    finish: Some(FinishReason::Stop),
-                                });
-                            } else {
-                                if let Some(m) = a.matcher.as_mut() {
-                                    let _ = m.advance(t as u32);
-                                }
-                                if let Some(cp) = a.copy_proposer.as_mut() {
-                                    cp.push(t);
-                                }
-                                a.generated.push(t);
-                                let finish = if a.generated.len() >= max_new {
-                                    Some(FinishReason::Length)
-                                } else {
-                                    a.next_tok = Some(t);
-                                    None
-                                };
-                                events.push(DecodeStepEvent {
-                                    id: SlotId::Batch(s),
-                                    tokens: vec![t],
-                                    accepted_delta: 0,
-                                    offered_delta: 0,
-                                    finish,
-                                });
-                            }
+        if !drafts.is_empty() {
+            let first_ok = batch_slots[s]
+                .as_ref()
+                .and_then(|slot| slot.state.matcher.as_ref())
+                .map(|m| drafts[0] >= 0 && mask_has(&m.mask(), drafts[0] as usize))
+                .unwrap_or(true);
+            if !first_ok {
+                drafts.clear();
+            }
+        }
+        if !drafts.is_empty() {
+            let mut window = Vec::with_capacity(1 + drafts.len());
+            window.push(anchor);
+            window.extend_from_slice(&drafts);
+            if let Ok(logits_rows) = eng.verify_window(s, &window) {
+                let slot = batch_slots[s].as_mut().unwrap();
+                let max_new = slot.max_new;
+                let a = &mut slot.state;
+                let outcome = verify_spec_rows(
+                    &logits_rows,
+                    &drafts,
+                    q_draft_rows.as_deref(),
+                    &a.samp,
+                    &mut a.generated,
+                    &mut a.rng,
+                    a.matcher.as_mut(),
+                    a.ignore_eos,
+                    &a.eos_ids,
+                    max_new,
+                );
+                let accepted = outcome.accepted;
+                if let Some(cp) = a.copy_proposer.as_mut() {
+                    for &tok in &outcome.emitted {
+                        cp.push(tok);
+                    }
+                }
+                if used_copy {
+                    if let (Some(cp), Some(cm)) = (a.copy_proposer.as_mut(), maybe_copy) {
+                        cp.observe(&cm, drafts.len(), accepted, false);
+                    }
+                } else {
+                    if let Some(ref dr) = eng.dspark {
+                        if feag_k > 0 {
+                            dr.record_outcome(s, accepted.min(feag_k), feag_k);
+                        }
+                    }
+                    if let (Some(cp), Some((cm, ck))) = (a.copy_proposer.as_mut(), chain_copy) {
+                        if accepted >= feag_k {
+                            cp.observe(&cm, ck, accepted - feag_k, true);
                         }
                     }
                 }
+                let _ = eng.commit_verify(s, pos0, accepted + 1, window.len());
+                let finish = outcome.stop_reason.map(|reason| match reason {
+                    "length" => FinishReason::Length,
+                    "cancel" => FinishReason::Cancel,
+                    "error" => FinishReason::Error,
+                    "nonfinite" => FinishReason::NonFinite,
+                    _ => FinishReason::Stop,
+                });
+                if finish.is_none() {
+                    if let Some(&last_t) = outcome.emitted.last() {
+                        a.next_tok = Some(last_t);
+                    }
+                }
+                events.push(DecodeStepEvent {
+                    id: SlotId::Batch(s),
+                    tokens: outcome.emitted,
+                    accepted_delta: accepted,
+                    offered_delta: drafts.len(),
+                    finish,
+                });
+                return (events, dec_t0.elapsed().as_secs_f64() * 1000.0);
             }
-            Err(_) => {
-                for &s in &dec_slots {
-                    events.push(DecodeStepEvent {
+        }
+    }
+
+    match eng.decode_slots(&dec_slots, &dec_toks) {
+        Ok(logits_batch) => {
+            for (&s, logits) in dec_slots.iter().zip(logits_batch.iter()) {
+                let slot = batch_slots[s].as_mut().unwrap();
+                let max_new = slot.max_new;
+                let a = &mut slot.state;
+                let tok = sample_or_grammar(
+                    logits,
+                    &a.samp,
+                    &a.generated,
+                    &mut a.rng,
+                    a.matcher.as_ref(),
+                );
+                match tok {
+                    None => events.push(DecodeStepEvent {
                         id: SlotId::Batch(s),
                         tokens: Vec::new(),
                         accepted_delta: 0,
                         offered_delta: 0,
-                        finish: Some(FinishReason::Error),
-                    });
+                        finish: Some(FinishReason::Stop),
+                    }),
+                    Some(t) => {
+                        if !a.ignore_eos && a.eos_ids.contains(&t) {
+                            events.push(DecodeStepEvent {
+                                id: SlotId::Batch(s),
+                                tokens: Vec::new(),
+                                accepted_delta: 0,
+                                offered_delta: 0,
+                                finish: Some(FinishReason::Stop),
+                            });
+                        } else {
+                            if let Some(m) = a.matcher.as_mut() {
+                                let _ = m.advance(t as u32);
+                            }
+                            if let Some(cp) = a.copy_proposer.as_mut() {
+                                cp.push(t);
+                            }
+                            a.generated.push(t);
+                            let finish = if a.generated.len() >= max_new {
+                                Some(FinishReason::Length)
+                            } else {
+                                a.next_tok = Some(t);
+                                None
+                            };
+                            events.push(DecodeStepEvent {
+                                id: SlotId::Batch(s),
+                                tokens: vec![t],
+                                accepted_delta: 0,
+                                offered_delta: 0,
+                                finish,
+                            });
+                        }
+                    }
                 }
             }
         }
-        (events, dec_t0.elapsed().as_secs_f64() * 1000.0)
+        Err(_) => {
+            for &s in &dec_slots {
+                events.push(DecodeStepEvent {
+                    id: SlotId::Batch(s),
+                    tokens: Vec::new(),
+                    accepted_delta: 0,
+                    offered_delta: 0,
+                    finish: Some(FinishReason::Error),
+                });
+            }
+        }
+    }
+    (events, dec_t0.elapsed().as_secs_f64() * 1000.0)
 }
 
 impl EngineCore for Inkling2Core {
