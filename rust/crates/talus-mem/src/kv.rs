@@ -25,10 +25,11 @@ pub const DEFAULT_KV_INITIAL_ROWS: usize = 2048;
 /// Shared growth rule applied uniformly across all KV backends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum KvGrowthMode {
-    /// Round `needed_rows.max(initial_rows)` up to a multiple of `step_rows.max(backend_align)`.
-    /// Default across all engines so contiguous and paged backends obey the same step rule
-    /// instead of one growing by exact need while another greedily doubles.
+    /// Engine-selected default ([`KvStorageBackend::default_growth_mode`]):
+    /// `Exact` for zero-copy paged VMM pools, `Geometric` for contiguous `DevBuf` pools.
     #[default]
+    Auto,
+    /// Round `needed_rows.max(initial_rows)` up to a multiple of `step_rows.max(backend_align)`.
     Step,
     /// Grow to `needed_rows` rounded up to `backend_align.max(1)` (minimal VRAM).
     Exact,
@@ -37,14 +38,15 @@ pub enum KvGrowthMode {
 }
 
 impl KvGrowthMode {
-    /// Parses `--kv-grow-policy <step|exact|geometric>`.
+    /// Parses `--kv-grow-policy <auto|step|exact|geometric>`.
     pub fn parse(s: &str) -> Result<Self, String> {
         match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
             "step" => Ok(Self::Step),
             "exact" => Ok(Self::Exact),
             "geometric" | "double" => Ok(Self::Geometric),
             other => Err(format!(
-                "invalid --kv-grow-policy '{other}' (expected step|exact|geometric)"
+                "invalid --kv-grow-policy '{other}' (expected auto|step|exact|geometric)"
             )),
         }
     }
@@ -52,9 +54,22 @@ impl KvGrowthMode {
     /// Canonical string name for logging and flag serialization.
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::Auto => "auto",
             Self::Step => "step",
             Self::Exact => "exact",
             Self::Geometric => "geometric",
+        }
+    }
+
+    /// Resolves `Auto` using the backend's preferred mode; explicit modes always win.
+    #[inline]
+    pub const fn resolve(self, backend_default: Self) -> Self {
+        match self {
+            Self::Auto => match backend_default {
+                Self::Auto => Self::Step,
+                other => other,
+            },
+            explicit => explicit,
         }
     }
 }
@@ -74,7 +89,7 @@ pub struct KvGrowthPolicy {
 impl Default for KvGrowthPolicy {
     fn default() -> Self {
         Self {
-            mode: KvGrowthMode::Step,
+            mode: KvGrowthMode::Auto,
             initial_rows: DEFAULT_KV_INITIAL_ROWS,
             step_rows: DEFAULT_KV_GROW_STEP,
             retain_rows: 0,
@@ -113,7 +128,8 @@ pub fn plan_kv_growth(
     }
     let align = backend_align.max(1);
     let init = policy.initial_rows.max(1);
-    let target = match policy.mode {
+    let target = match policy.mode.resolve(KvGrowthMode::Step) {
+        KvGrowthMode::Auto => unreachable!("resolve eliminates Auto"),
         KvGrowthMode::Exact => align_up_rows(needed_rows, align),
         KvGrowthMode::Step => {
             let step = align_up_rows(policy.step_rows.max(1), align);
@@ -232,7 +248,7 @@ impl KvConfig {
         if let Some(grow) = self.grow {
             out.push(if grow { "--kv-grow" } else { "--no-kv-grow" }.to_string());
         }
-        if self.growth.mode != KvGrowthMode::Step {
+        if self.growth.mode != KvGrowthMode::Auto {
             out.push("--kv-grow-policy".to_string());
             out.push(self.growth.mode.as_str().to_string());
         }
@@ -390,6 +406,12 @@ pub trait KvStorageBackend {
     /// Hardware/layout alignment granularity in logical token rows (e.g., 256 for contiguous
     /// buffers, or `chunk_cells` for VMM paged pools).
     fn align_rows(&self) -> usize;
+
+    /// Preferred growth mode when `--kv-grow-policy auto` (the default) is active.
+    /// Any explicit `--kv-grow-policy <step|exact|geometric>` overrides this.
+    fn default_growth_mode(&self) -> KvGrowthMode {
+        KvGrowthMode::Geometric
+    }
 
     /// Total number of managed slots/lanes.
     fn slot_count(&self) -> usize;
@@ -651,8 +673,16 @@ impl KvPoolLedger {
             });
         }
 
+        let effective_policy = KvGrowthPolicy {
+            mode: self
+                .config
+                .growth
+                .mode
+                .resolve(backend.default_growth_mode()),
+            ..self.config.growth
+        };
         let new_cap = plan_kv_growth(
-            self.config.growth,
+            effective_policy,
             current_cap,
             needed_rows,
             cap_limit,
@@ -719,6 +749,17 @@ impl KvPoolLedger {
             resized: true,
             evicted,
             new_cap: actual,
+        })
+    }
+
+    /// Returns true if `slot` is unpinned, allocated, and has been idle for `>= idle_evict_s`.
+    pub fn is_due_for_evict(&self, slot: usize, now: Instant) -> bool {
+        if self.config.idle_evict_s == 0 || !self.config.elastic_grow() {
+            return false;
+        }
+        let ttl = Duration::from_secs(self.config.idle_evict_s);
+        self.slots.get(slot).is_some_and(|s| {
+            !s.pinned && s.allocated_rows > 0 && now.saturating_duration_since(s.last_active) >= ttl
         })
     }
 
@@ -1163,5 +1204,43 @@ mod tests {
         let (cfg2, rest2) = extract_kv_args("test", &cfg.to_cli_args()).unwrap();
         assert!(rest2.is_empty());
         assert_eq!(cfg, cfg2);
+    }
+
+    #[test]
+    fn auto_growth_policy_resolves_per_backend_and_explicit_overrides() {
+        assert_eq!(
+            KvGrowthMode::Auto.resolve(KvGrowthMode::Exact),
+            KvGrowthMode::Exact
+        );
+        assert_eq!(
+            KvGrowthMode::Auto.resolve(KvGrowthMode::Geometric),
+            KvGrowthMode::Geometric
+        );
+        assert_eq!(
+            KvGrowthMode::Step.resolve(KvGrowthMode::Exact),
+            KvGrowthMode::Step
+        );
+        assert_eq!(
+            KvGrowthMode::Exact.resolve(KvGrowthMode::Geometric),
+            KvGrowthMode::Exact
+        );
+        assert_eq!(
+            KvGrowthMode::Geometric.resolve(KvGrowthMode::Exact),
+            KvGrowthMode::Geometric
+        );
+
+        // Contiguous mock backend defaults to Geometric under Auto: 2048 -> 4096 -> 8192
+        let cfg = KvConfig {
+            pool_tokens: 16384,
+            ..KvConfig::default()
+        };
+        assert_eq!(cfg.growth.mode, KvGrowthMode::Auto);
+        let mut mgr = KvPoolManager::new(cfg, 16384, MockBackend::new(1, 256, 1)).unwrap();
+        let o1 = mgr.ensure_capacity(0, 500, 0, &[true]).unwrap();
+        assert_eq!(o1.new_cap, 2048);
+        let o2 = mgr.ensure_capacity(0, 2100, 500, &[true]).unwrap();
+        assert_eq!(o2.new_cap, 4096);
+        let o3 = mgr.ensure_capacity(0, 4200, 2100, &[true]).unwrap();
+        assert_eq!(o3.new_cap, 8192);
     }
 }

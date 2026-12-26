@@ -1127,6 +1127,10 @@ impl crate::kv::KvStorageBackend for KvVmmPool {
         self.chunk_cells().max(1) as usize
     }
 
+    fn default_growth_mode(&self) -> crate::kv::KvGrowthMode {
+        crate::kv::KvGrowthMode::Exact
+    }
+
     fn slot_count(&self) -> usize {
         self.lanes.len()
     }
