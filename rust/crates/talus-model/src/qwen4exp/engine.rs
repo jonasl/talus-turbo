@@ -172,13 +172,19 @@ pub fn run_qwen4exp_cli<S: AsRef<str>>(argv: &[S]) -> i32 {
         eprintln!("talus-qwen4exp: {e}");
         return 2;
     }
-    let mut sizes = crate::qwen4exp::runtime::StandaloneSpecSizes::default();
-    if prepared_plan.opts.expert_cache > 0 {
-        sizes.expert_cache_slots = i64::from(prepared_plan.opts.expert_cache);
-    }
     let avail = crate::qwen4exp::weights::sys::available_memory_bytes()
         .map(|(a, _)| a)
         .unwrap_or(u64::MAX);
+    let mut sizes = crate::qwen4exp::runtime::StandaloneSpecSizes::default();
+    if prepared_plan.opts.expert_cache > 0 {
+        sizes.expert_cache_slots = i64::from(prepared_plan.opts.expert_cache);
+    } else if prepared_plan.opts.expert_cache < 0 {
+        // `--expert-cache auto` (-1): size the cache from the shared planner instead of skipping.
+        let planned = prepared_plan.plan_expert_cache(Vec::new(), 0, 0, 0, || avail);
+        if planned.expert_cache > 0 {
+            sizes.expert_cache_slots = planned.expert_cache;
+        }
+    }
     match crate::qwen4exp::runtime::StandaloneRuntime::boot_checked(
         talus_core_api::DeviceId(0),
         prepared_plan,

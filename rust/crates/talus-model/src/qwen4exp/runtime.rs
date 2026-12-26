@@ -1241,76 +1241,67 @@ impl StandaloneRuntime {
         let Some(cache) = self.objects.expert_cache.as_mut() else {
             return Err("standalone hybrid: expert_cache not allocated".into());
         };
-        let mut misses = 0usize;
-        for &e in ids {
-            if e < 0 || i64::from(e) >= n_expert {
-                continue;
-            }
-            let flat = (layer * n_expert + i64::from(e)) as usize;
-            if flat < cache.residency.len() && cache.residency[flat] >= 0 {
-                cache.touch(layer, i64::from(e));
-                continue;
-            }
-            let host_blob: *const u8 = if use_experts_bin {
-                let (row_off, _) = layer_row
-                    .ok_or("standalone hybrid: native_experts layout missing for experts.bin")?;
-                let off = row_off.saturating_add((e as u64) * (blob_bytes as u64));
-                self.experts_bin_file
-                    .as_ref()
-                    .unwrap()
-                    .read_exact_at(&mut self.experts_bin_buf[..blob_bytes], off)
-                    .map_err(|err| {
-                        format!("standalone hybrid: pread experts.bin ({layer}, {e}): {err}")
-                    })?;
-                self.experts_bin_buf.as_ptr()
-            } else {
-                let ptr = self
-                    .objects
-                    .file_source
-                    .as_ref()
-                    .unwrap()
-                    .blob(layer, i64::from(e));
-                if ptr.is_null() {
-                    return Err(format!(
-                        "standalone hybrid: missing blob for layer {layer} expert {e}"
-                    ));
+        cache.pin_layer(layer);
+        let fill_res: Result<usize, String> = (|| {
+            let mut misses = 0usize;
+            for &e in ids {
+                if e < 0 || i64::from(e) >= n_expert {
+                    continue;
                 }
-                ptr
-            };
+                let flat = (layer * n_expert + i64::from(e)) as usize;
+                if flat < cache.residency.len() && cache.residency[flat] >= 0 {
+                    cache.touch(layer, i64::from(e));
+                    continue;
+                }
+                let host_blob: *const u8 = if use_experts_bin {
+                    let (row_off, _) = layer_row.ok_or(
+                        "standalone hybrid: native_experts layout missing for experts.bin",
+                    )?;
+                    let off = row_off.saturating_add((e as u64) * (blob_bytes as u64));
+                    self.experts_bin_file
+                        .as_ref()
+                        .unwrap()
+                        .read_exact_at(&mut self.experts_bin_buf[..blob_bytes], off)
+                        .map_err(|err| {
+                            format!("standalone hybrid: pread experts.bin ({layer}, {e}): {err}")
+                        })?;
+                    self.experts_bin_buf.as_ptr()
+                } else {
+                    let ptr = self
+                        .objects
+                        .file_source
+                        .as_ref()
+                        .unwrap()
+                        .blob(layer, i64::from(e));
+                    if ptr.is_null() {
+                        return Err(format!(
+                            "standalone hybrid: missing blob for layer {layer} expert {e}"
+                        ));
+                    }
+                    ptr
+                };
 
-            let admitted = cache.admit(layer, i64::from(e));
-            let victim_slot = if admitted >= 0 {
-                admitted as usize
-            } else {
-                // Pick a victim slot that is not already protecting another expert routed in `ids`.
-                let mut s = (flat + misses) % total_slots;
-                for _ in 0..total_slots {
-                    let protected = ids.iter().any(|&other| {
-                        if other < 0 || i64::from(other) >= n_expert {
-                            return false;
-                        }
-                        let oflat = (layer * n_expert + i64::from(other)) as usize;
-                        cache.residency.get(oflat).copied() == Some(s as i32)
-                    });
-                    if !protected {
-                        break;
-                    }
-                    s = (s + 1) % total_slots;
+                let admitted = cache.admit(layer, i64::from(e));
+                let victim_slot = if admitted >= 0 {
+                    admitted
+                } else {
+                    cache.evict_one_for_miss(layer, ids).ok_or_else(|| {
+                        format!(
+                            "standalone hybrid: no evictable expert slot for layer {layer} expert {e}"
+                        )
+                    })?
+                };
+                cache.fill_slot_blocking(victim_slot, host_blob, blob_bytes as i64)?;
+                if flat < cache.residency.len() {
+                    cache.residency[flat] = victim_slot;
                 }
-                for entry in cache.residency.iter_mut() {
-                    if *entry == s as i32 {
-                        *entry = -1;
-                    }
-                }
-                s
-            };
-            cache.fill_slot_blocking(victim_slot as i32, host_blob, blob_bytes as i64)?;
-            if flat < cache.residency.len() {
-                cache.residency[flat] = victim_slot as i32;
+                cache.touch(layer, i64::from(e));
+                misses += 1;
             }
-            cache.touch(layer, i64::from(e));
-            misses += 1;
-        }
+            Ok(misses)
+        })();
+        cache.unpin_layer(layer);
+        let misses = fill_res?;
         if misses > 0 {
             self.sync_expert_residency()?;
         }
@@ -5850,6 +5841,15 @@ impl StandaloneRuntime {
             .unwrap_or(0)
     }
 
+    /// Physically reclaimable VMM bytes in the expert tier (`0` on monolithic non-VMM arenas).
+    fn expert_cache_reclaimable_bytes(&self) -> u64 {
+        self.objects
+            .expert_cache
+            .as_ref()
+            .map(|c| c.reclaimable_bytes(0))
+            .unwrap_or(0)
+    }
+
     /// The engine's `MEM` line for the server's footprint buckets: the full category
     /// breakdown of the host memory this process holds.  The device-side buckets are
     /// load-time facts (the weight arena plus the native GGUF shards, the expert tier,
@@ -5886,6 +5886,7 @@ impl StandaloneRuntime {
         mem_line_text(&MemLineFigures {
             weights: weights_bytes,
             expert_cache: self.expert_cache_device_bytes(),
+            expert_reclaimable: self.expert_cache_reclaimable_bytes(),
             mtp: self.mtp_arena_bytes(),
             dflash: df_dev.saturating_add(df_host),
             kv: pool_kv_mib << 20,
@@ -5938,6 +5939,7 @@ impl StandaloneRuntime {
 struct MemLineFigures {
     weights: u64,
     expert_cache: u64,
+    expert_reclaimable: u64,
     mtp: u64,
     dflash: u64,
     kv: u64,
@@ -5955,9 +5957,10 @@ struct MemLineFigures {
 /// and the rest in bytes.
 fn mem_line_text(f: &MemLineFigures) -> String {
     format!(
-        "MEM weights={} expert_cache={} mtp={} dflash={} kv={} conv_cache={} slots={} fp_mib={} file_bytes={} gtt_mib={} anon_mib={}",
+        "MEM weights={} expert_cache={} expert_reclaimable={} mtp={} dflash={} kv={} conv_cache={} slots={} fp_mib={} file_bytes={} gtt_mib={} anon_mib={}",
         f.weights,
         f.expert_cache,
+        f.expert_reclaimable,
         f.mtp,
         f.dflash,
         f.kv,
@@ -9316,6 +9319,7 @@ mod tests {
         let line = mem_line_text(&MemLineFigures {
             weights: 16 << 30,
             expert_cache: 2 << 30,
+            expert_reclaimable: 1 << 30,
             mtp: 3 << 20,
             dflash: 5 << 20,
             kv: 7 << 20,
@@ -9340,6 +9344,7 @@ mod tests {
                 ("conv_cache", "17825792"),
                 ("dflash", "5242880"),
                 ("expert_cache", "2147483648"),
+                ("expert_reclaimable", "1073741824"),
                 ("file_bytes", "13631488"),
                 ("fp_mib", "40000"),
                 ("gtt_mib", "17408"),
