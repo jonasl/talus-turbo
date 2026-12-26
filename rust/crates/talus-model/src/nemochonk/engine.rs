@@ -222,6 +222,7 @@ struct NpuPrefillState {
     layer_mqa_q_b: Vec<Option<[i32; 4]>>,
     layer_up_shexp_b: Vec<Option<[i32; 4]>>,
     layer_down_shexp_b: Vec<Option<[i32; 3]>>,
+    contention: std::sync::Mutex<talus_kernels::npu::NpuContentionGuard>,
 }
 
 impl NpuPrefillState {
@@ -484,12 +485,30 @@ impl NpuPrefillState {
             layer_mqa_q_b,
             layer_up_shexp_b,
             layer_down_shexp_b,
+            contention: std::sync::Mutex::new(talus_kernels::npu::NpuContentionGuard::from_env(
+                "nemochonk-npu",
+                5000,
+                16,
+            )),
         })
+    }
+
+    fn check_contention(&self, tkn: &Tkn) {
+        let mut st = TknNpuStats::default();
+        unsafe {
+            (tkn.npu_get_stats)(self.ctx, &mut st);
+        }
+        if let Ok(mut g) = self.contention.lock() {
+            g.observe(st.slices_run, st.npu_wait_us_total as u64);
+        }
     }
 
     #[inline]
     fn pad_m_for(&self, tkn: &Tkn, t: usize, k: usize) -> Option<usize> {
         if t < 128 || unsafe { (tkn.npu_healthy)(self.ctx) } == 0 {
+            return None;
+        }
+        if !self.contention.lock().map(|g| g.allow()).unwrap_or(true) {
             return None;
         }
         let m = [256usize, 512, 1024, 2048]
@@ -11144,6 +11163,7 @@ impl NemochonkEngine {
                         message: format!("npu async prefill chunk failed rc={rc} off={off} n={n}"),
                     });
                 }
+                npu.check_contention(&self.tkn);
             }
             off += n;
             if pre_think_split == Some(off) {
@@ -11400,6 +11420,7 @@ impl NemochonkEngine {
                             ),
                         });
                     }
+                    npu.check_contention(&self.tkn);
                 }
                 let mut nan_out = [0i32; 2];
                 ckh(

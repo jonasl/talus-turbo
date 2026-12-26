@@ -15,7 +15,8 @@ use hip_sys::{
     hipFree, hipMalloc, hipStreamSynchronize, hipStreamWaitEvent, hipStream_t, hipSuccess,
 };
 use talus_kernels::npu::{
-    default_kernel_paths, multi_kernel_insts_path, v8bfp16ebs8_bytes, NpuConfig, NpuContext, NpuFns,
+    default_kernel_paths, multi_kernel_insts_path, v8bfp16ebs8_bytes, NpuConfig,
+    NpuContentionGuard, NpuContext, NpuFns,
 };
 use talus_kernels_sys::LibTalusKernels;
 
@@ -256,6 +257,7 @@ struct NpuRuntimeState {
     x_u16_elems: usize,
     w_f16_scratch: *mut u16,
     w_f16_elems: usize,
+    contention: NpuContentionGuard,
 }
 
 unsafe impl Send for NpuRuntimeState {}
@@ -444,6 +446,7 @@ impl NpuRuntimeState {
             x_u16_elems: 0,
             w_f16_scratch: std::ptr::null_mut(),
             w_f16_elems: 0,
+            contention: NpuContentionGuard::from_env("talus-npu", 6000, 16),
         })
     }
 
@@ -777,6 +780,9 @@ impl NpuPrefill {
         }
 
         let mut st = self.inner.lock().ok()?;
+        if !st.contention.allow() {
+            return None;
+        }
         if !st.ctx.healthy() && (st.op_inflight || !st.ctx.try_recover()) {
             return None;
         }
@@ -924,6 +930,9 @@ impl NpuPrefill {
             return;
         };
         st.wait_inflight(stream);
+        let stats = st.ctx.stats();
+        st.contention
+            .observe(stats.slices_run, stats.npu_wait_us_total as u64);
         for (g, gp) in op.plan.iter().enumerate() {
             let yg = y_dev.add(gp.row_offset * ldy);
             for (s, &(col0, valid_cols)) in op.slice_cols.iter().enumerate() {

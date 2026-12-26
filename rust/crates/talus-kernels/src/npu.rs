@@ -3,6 +3,7 @@
 use core::ffi::{c_char, c_void};
 use std::ffi::{CStr, CString};
 use std::path::Path;
+use std::time::{Duration, Instant};
 use talus_core_api::{CoreError, Result};
 use talus_kernels_sys::LibTalusKernels;
 
@@ -784,9 +785,174 @@ pub fn multi_kernel_insts_path(dir: impl AsRef<Path>, tokens: u32, k: u32, n: u3
         .into_owned()
 }
 
+/// Zero-overhead XDNA2 NPU contention auto-backoff guard shared across all pure-Rust engines
+/// (`inkling2`, `nemochonk`, and `npu_prefill` serving `qwen4exp`/`qwen35`/`glm`).
+///
+/// Inspects the monotonic `slices_run` and `npu_wait_us_total` counters exported by `NpuGemm`
+/// without issuing any extra GPU/NPU stream syncs. When another XDNA2 tenant (e.g. FastFlowLM)
+/// induces PDI context-switch storms (`us_per_slice > threshold_us_per_slice`), the guard yields
+/// the NPU to GPU execution for `cooldown` and automatically re-probes afterward.
+///
+/// Environment overrides:
+/// - `TALUS_NPU_CONTENTION_GUARD=0`: disable auto-backoff.
+/// - `TALUS_NPU_CONTENTION_US`: override latency threshold in microseconds per slice.
+/// - `TALUS_NPU_CONTENTION_COOLDOWN_S`: override cooldown duration in seconds (default `15`).
+#[derive(Debug, Clone)]
+pub struct NpuContentionGuard {
+    enabled: bool,
+    tag: &'static str,
+    threshold_us_per_slice: u64,
+    min_slices_sample: u64,
+    cooldown: Duration,
+    last_slices: u64,
+    last_npu_wait_us: u64,
+    cooldown_until: Option<Instant>,
+}
+
+impl NpuContentionGuard {
+    /// Construct a guard with engine-appropriate defaults, honoring `TALUS_NPU_CONTENTION_*` env vars.
+    pub fn from_env(
+        tag: &'static str,
+        default_threshold_us_per_slice: u64,
+        min_slices_sample: u64,
+    ) -> Self {
+        let enabled = std::env::var("TALUS_NPU_CONTENTION_GUARD")
+            .ok()
+            .map(|v| {
+                !(v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false"))
+            })
+            .unwrap_or(true);
+        let threshold_us_per_slice = std::env::var("TALUS_NPU_CONTENTION_US")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(default_threshold_us_per_slice);
+        let cooldown_s = std::env::var("TALUS_NPU_CONTENTION_COOLDOWN_S")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(15);
+        Self::new(
+            tag,
+            enabled,
+            threshold_us_per_slice,
+            min_slices_sample.max(1),
+            Duration::from_secs(cooldown_s),
+        )
+    }
+
+    /// Construct a guard with explicit parameters (useful for tests).
+    pub fn new(
+        tag: &'static str,
+        enabled: bool,
+        threshold_us_per_slice: u64,
+        min_slices_sample: u64,
+        cooldown: Duration,
+    ) -> Self {
+        Self {
+            enabled,
+            tag,
+            threshold_us_per_slice: threshold_us_per_slice.max(1),
+            min_slices_sample: min_slices_sample.max(1),
+            cooldown,
+            last_slices: 0,
+            last_npu_wait_us: 0,
+            cooldown_until: None,
+        }
+    }
+
+    /// Returns `true` if NPU submission is currently allowed (not in a contention cooldown).
+    #[inline]
+    pub fn allow(&self) -> bool {
+        self.allow_at(Instant::now())
+    }
+
+    /// Time-parameterized variant of [`Self::allow`] for deterministic testing.
+    #[inline]
+    pub fn allow_at(&self, now: Instant) -> bool {
+        if !self.enabled {
+            return true;
+        }
+        self.cooldown_until.is_none_or(|until| now >= until)
+    }
+
+    /// Sample monotonic `(slices_run, npu_wait_us_total)` counters. Returns `Some(us_per_slice)`
+    /// if a new contention cooldown was just triggered.
+    pub fn observe(&mut self, slices_run: u64, npu_wait_us_total: u64) -> Option<u64> {
+        let triggered = self.observe_at(slices_run, npu_wait_us_total, Instant::now());
+        if let Some(us) = triggered {
+            eprintln!(
+                "{}: contention detected ({us} us/slice > {} us/slice); yielding NPU to GPU for {}s",
+                self.tag,
+                self.threshold_us_per_slice,
+                self.cooldown.as_secs(),
+            );
+        }
+        triggered
+    }
+
+    /// Time-parameterized variant of [`Self::observe`] (quiet, for unit testing).
+    pub fn observe_at(
+        &mut self,
+        slices_run: u64,
+        npu_wait_us_total: u64,
+        now: Instant,
+    ) -> Option<u64> {
+        if !self.enabled {
+            return None;
+        }
+        let ds = slices_run.saturating_sub(self.last_slices);
+        if ds < self.min_slices_sample {
+            return None;
+        }
+        let du = npu_wait_us_total.saturating_sub(self.last_npu_wait_us);
+        self.last_slices = slices_run;
+        self.last_npu_wait_us = npu_wait_us_total;
+        let us_per_slice = du / ds;
+        if us_per_slice > self.threshold_us_per_slice {
+            self.cooldown_until = Some(now + self.cooldown);
+            Some(us_per_slice)
+        } else {
+            self.cooldown_until = None;
+            None
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn contention_guard_triggers_yields_and_recovers() {
+        let t0 = Instant::now();
+        let mut g = NpuContentionGuard::new("test-npu", true, 2500, 16, Duration::from_secs(15));
+        assert!(g.allow_at(t0));
+
+        // Too few slices (< 16): does not advance baseline or trigger.
+        assert_eq!(g.observe_at(8, 80_000, t0), None);
+        assert!(g.allow_at(t0));
+
+        // Healthy window: 32 slices @ 400 us/slice -> stays open.
+        assert_eq!(g.observe_at(32, 12_800, t0), None);
+        assert!(g.allow_at(t0));
+
+        // Contended window: +32 slices @ 4000 us/slice -> enters 15s cooldown.
+        assert_eq!(g.observe_at(64, 12_800 + 128_000, t0), Some(4000));
+        assert!(!g.allow_at(t0 + Duration::from_secs(5)));
+        assert!(!g.allow_at(t0 + Duration::from_secs(14)));
+
+        // After 15s cooldown expires -> allows re-probe and clears cooldown when healthy.
+        let t1 = t0 + Duration::from_secs(15);
+        assert!(g.allow_at(t1));
+        assert_eq!(g.observe_at(96, 12_800 + 128_000 + 9_600, t1), None);
+        assert!(g.allow_at(t1));
+
+        // Disabled guard never blocks.
+        let mut off = NpuContentionGuard::new("off", false, 100, 1, Duration::from_secs(15));
+        assert_eq!(off.observe_at(64, 1_000_000, t0), None);
+        assert!(off.allow_at(t0));
+    }
 
     #[test]
     fn v8bfp16ebs8_byte_counts_match_4096x2560x1024() {

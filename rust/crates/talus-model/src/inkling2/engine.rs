@@ -642,9 +642,7 @@ struct Fv51NpuInner {
     offsets_host: Vec<i32>,         // [n_experts + 1]
     npu_experts: Vec<i32>,          // scratch
     skip_mask_host: Vec<u8>,        // [n_experts]
-    last_slices: u64,
-    last_npu_wait_us: u64,
-    cooldown_until: Option<Instant>,
+    contention: talus_kernels::npu::NpuContentionGuard,
 }
 
 struct Fv51NpuState {
@@ -753,9 +751,11 @@ impl Fv51NpuState {
                 offsets_host: vec![0i32; n_experts + 1],
                 npu_experts: Vec::with_capacity(n_experts),
                 skip_mask_host: vec![0u8; n_experts],
-                last_slices: 0,
-                last_npu_wait_us: 0,
-                cooldown_until: None,
+                contention: talus_kernels::npu::NpuContentionGuard::from_env(
+                    "talus-fv51-npu",
+                    2500,
+                    32,
+                ),
             }),
             attn_og_on,
             attn_o_on,
@@ -804,19 +804,12 @@ impl Fv51NpuState {
         if !self.healthy(tki) {
             return false;
         }
-        if let Ok(st) = self.inner.lock() {
-            if let Some(until) = st.cooldown_until {
-                if Instant::now() < until {
-                    return false;
-                }
-            }
-        }
-        true
+        self.inner
+            .lock()
+            .map(|st| st.contention.allow())
+            .unwrap_or(true)
     }
 
-    /// Zero-overhead external NPU contention guard: inspects atomic worker `npu_wait_us / slices`
-    /// after each prefill chunk. If another process (e.g. FastFlowLM) is thrashing XDNA2 PDI
-    /// context switches (> 2.5 ms/slice), yield the NPU for 15 s so prefill runs at full GPU speed.
     fn check_contention(&self, tki: &Tki) {
         let (mut submits, mut waits, mut slices, mut npu_wait_us, mut host_wait_us) =
             (0u64, 0u64, 0u64, 0u64, 0u64);
@@ -831,21 +824,7 @@ impl Fv51NpuState {
             );
         }
         if let Ok(mut st) = self.inner.lock() {
-            let ds = slices.saturating_sub(st.last_slices);
-            let du = npu_wait_us.saturating_sub(st.last_npu_wait_us);
-            st.last_slices = slices;
-            st.last_npu_wait_us = npu_wait_us;
-            if ds >= 32 {
-                let us_per_slice = du / ds;
-                if us_per_slice > 2500 {
-                    st.cooldown_until = Some(Instant::now() + std::time::Duration::from_secs(15));
-                    eprintln!(
-                        "talus-fv51-npu: contention detected ({us_per_slice} us/slice over {ds} slices); yielding NPU to GPU for 15s"
-                    );
-                } else if st.cooldown_until.is_some() {
-                    st.cooldown_until = None;
-                }
-            }
+            st.contention.observe(slices, npu_wait_us);
         }
     }
 
