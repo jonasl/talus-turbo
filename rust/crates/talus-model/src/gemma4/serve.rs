@@ -866,7 +866,7 @@ impl EngineCore for Gemma4Core<'_> {
     }
 
     fn kv_pool_tokens(&self) -> usize {
-        self.engine.opts().kv_growth_cap * self.n_slots
+        self.engine.shared_pool_tokens()
     }
 
     fn slot_kv_tokens(&self, id: SlotId) -> usize {
@@ -1272,7 +1272,7 @@ impl EngineCore for Gemma4Core<'_> {
     fn evict_now(&mut self, busy: &[bool]) -> (bool, Vec<usize>, Option<String>) {
         let mut evicted = Vec::new();
         for s in 0..self.n_slots {
-            if !busy.get(s).copied().unwrap_or(false) {
+            if !busy.get(s).copied().unwrap_or(false) && !self.engine.is_session_pinned(s) {
                 let had = self.stashed[s].is_some() || self.engine.session_n_seen(s) > 0;
                 if self.engine.free_session(s) || had {
                     self.pool_ctl.mark_freed(s);
@@ -1281,13 +1281,15 @@ impl EngineCore for Gemma4Core<'_> {
                 }
             }
         }
-        if !self.solo_cached.is_empty() || self.engine.session_n_seen(self.solo_session) > 0 {
+        if !self.engine.is_session_pinned(self.solo_session)
+            && (!self.solo_cached.is_empty() || self.engine.session_n_seen(self.solo_session) > 0)
+        {
             let _ = self.engine.free_session(self.solo_session);
             self.pool_ctl.mark_freed(self.solo_session);
             self.solo_cached.clear();
         }
         self.engine.clear_conv_cache();
-        (false, evicted, None)
+        (busy.iter().any(|&b| b), evicted, None)
     }
 
     fn shrink(
@@ -1344,32 +1346,17 @@ impl EngineCore for Gemma4Core<'_> {
                     freed = freed.saturating_add(rel);
                 }
                 ShedClass::KvPoolIdle => {
-                    for s in 0..self.n_slots {
-                        if target_bytes > 0 && freed >= target_bytes {
-                            break;
-                        }
-                        if !busy.get(s).copied().unwrap_or(false) {
-                            let before = self.engine.kv_bytes() as u64;
-                            let had =
-                                self.stashed[s].is_some() || self.engine.session_n_seen(s) > 0;
-                            if self.engine.free_session(s) || had {
-                                let delta = before.saturating_sub(self.engine.kv_bytes() as u64);
-                                freed = freed.saturating_add(delta);
-                                self.pool_ctl.mark_freed(s);
-                                self.stashed[s] = None;
-                                evicted.push(s);
-                            }
-                        }
-                    }
-                    if target_bytes == 0 || freed < target_bytes {
-                        let before = self.engine.kv_bytes() as u64;
-                        if !self.solo_cached.is_empty()
-                            || self.engine.session_n_seen(self.solo_session) > 0
-                        {
-                            let _ = self.engine.free_session(self.solo_session);
-                            let delta = before.saturating_sub(self.engine.kv_bytes() as u64);
-                            freed = freed.saturating_add(delta);
-                            self.pool_ctl.mark_freed(self.solo_session);
+                    let protected: Vec<usize> = (0..self.n_slots)
+                        .filter(|&s| busy.get(s).copied().unwrap_or(false))
+                        .collect();
+                    let (ev, delta) = self.engine.shrink_idle_sessions_lru(rem, &protected);
+                    freed = freed.saturating_add(delta);
+                    for s in ev {
+                        self.pool_ctl.mark_freed(s);
+                        if s < self.n_slots {
+                            self.stashed[s] = None;
+                            evicted.push(s);
+                        } else if s == self.solo_session {
                             self.solo_cached.clear();
                         }
                     }
@@ -1577,32 +1564,63 @@ pub fn serve_batched(
 }
 
 /// Argument-parsing entry point (direct invocation / smoke tests).
-pub fn serve_main(mut args: impl Iterator<Item = String>) -> Result<i32> {
+pub fn serve_main(args: impl Iterator<Item = String>) -> Result<i32> {
+    let argv: Vec<String> = args.collect();
     let mut opts = Gemma4Options::default();
-    while let Some(a) = args.next() {
-        match a.as_str() {
-            "--model" => {
-                opts.model_path = std::path::PathBuf::from(&args.next().unwrap_or_default())
+    let mut kv_cfg = talus_mem::KvConfig::default();
+    let mut i = 0;
+    while i < argv.len() {
+        if talus_mem::parse_kv_arg("talus-gemma4", &argv, &mut i, &mut kv_cfg)
+            .map_err(|reason| talus_core_api::CoreError::InvalidArgument { reason })?
+        {
+            i += 1;
+            continue;
+        }
+        let a = argv[i].as_str();
+        let next = |i: &mut usize| -> String {
+            *i += 1;
+            argv.get(*i).cloned().unwrap_or_default()
+        };
+        match a {
+            "--model" => opts.model_path = std::path::PathBuf::from(next(&mut i)),
+            "--mtp" => opts.mtp_path = Some(std::path::PathBuf::from(next(&mut i))),
+            "--ctx" | "--max-context" => {
+                opts.max_ctx = next(&mut i).parse().unwrap_or(opts.max_ctx);
             }
-            "--mtp" => {
-                opts.mtp_path = Some(std::path::PathBuf::from(&args.next().unwrap_or_default()))
-            }
-            "--ctx" => opts.max_ctx = args.next().unwrap_or_default().parse().unwrap_or_default(),
-            "--chunk" => opts.chunk = args.next().unwrap_or_default().parse().unwrap_or_default(),
-            "--kv" => {
-                let v = args.next().unwrap_or_default();
-                if matches!(v.trim().to_ascii_lowercase().as_str(), "fp32" | "f32") {
-                    opts.kv_format = None;
-                } else {
-                    opts.kv_format =
-                        Some(talus_core_api::KvFormat::parse(&v).map_err(|reason| {
-                            talus_core_api::CoreError::InvalidArgument { reason }
-                        })?);
-                }
-            }
+            "--chunk" => opts.chunk = next(&mut i).parse().unwrap_or(opts.chunk),
             _ => {}
         }
+        i += 1;
     }
+    kv_cfg
+        .validate_format(
+            "talus-gemma4",
+            &[
+                talus_core_api::KvFormat::F16,
+                talus_core_api::KvFormat::Int8,
+                talus_core_api::KvFormat::Q4,
+                talus_core_api::KvFormat::Hybrid,
+                talus_core_api::KvFormat::RhtK4V4,
+                talus_core_api::KvFormat::RhtK4V2,
+                talus_core_api::KvFormat::RhtK2V2,
+            ],
+            true,
+        )
+        .map_err(|reason| talus_core_api::CoreError::InvalidArgument { reason })?;
+    if kv_cfg.format_explicit {
+        opts.kv_format = kv_cfg.format;
+    }
+    opts.kv_grow = kv_cfg.elastic_grow();
+    opts.kv_idle_evict_s = kv_cfg.idle_evict_s;
+    opts.kv_growth_cap = if kv_cfg.pool_tokens > 0 {
+        opts.max_ctx.min(kv_cfg.pool_tokens)
+    } else {
+        0
+    };
+    if !kv_cfg.elastic_grow() {
+        opts.kv_pool_rows = opts.max_ctx;
+    }
+    opts.kv_config = Some(kv_cfg);
     let mut engine = Gemma4Engine::new(opts)?;
     serve(&mut engine, &[1])?;
     Ok(0)

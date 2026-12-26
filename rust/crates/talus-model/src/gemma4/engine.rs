@@ -366,6 +366,10 @@ struct SessionKV {
     lazy: bool,
     /// Allocation geometry for the stubs: (max_ctx, ring, init rows).
     params: (usize, usize, usize),
+    /// Last time this session was activated/grown (for unified LRU eviction).
+    last_active: std::time::Instant,
+    /// When true, idle/pressure/shrink eviction never frees this session.
+    pinned: bool,
 }
 
 /// Engine construction options (chunk size, context window).
@@ -412,6 +416,8 @@ pub struct Gemma4Options {
     /// `None` preserves the legacy FP32 + FP16 mirror path; `Some(fmt)` stores global layers
     /// in inline-scale `fmt` and SWA rings in `fp16` with zero `k16`/`v16` mirrors.
     pub kv_format: Option<talus_core_api::KvFormat>,
+    /// Optional unified KV config (`talus_mem::kv::KvConfig`); governs shared budget & growth rule.
+    pub kv_config: Option<talus_mem::KvConfig>,
     /// Prefill chunk size (≤ [`MAX_CHUNK`]).
     pub chunk: usize,
     /// HIP device ordinal.
@@ -431,6 +437,7 @@ impl Default for Gemma4Options {
             kv_grow: true,
             kv_idle_evict_s: 0,
             kv_format: None,
+            kv_config: None,
             chunk: 1024,
             device: 0,
         }
@@ -1026,6 +1033,8 @@ impl Gemma4Engine {
                 n_seen: 0,
                 lazy: false,
                 params: (max_ctx, ring, pool_rows),
+                last_active: std::time::Instant::now(),
+                pinned: false,
             }],
             cur: 0,
             sc,
@@ -1405,6 +1414,8 @@ impl Gemma4Engine {
             n_seen: 0,
             lazy: false,
             params: (ctx, ring, self.opts.kv_pool_rows.min(ctx)),
+            last_active: std::time::Instant::now(),
+            pinned: false,
         });
         Ok(self.sessions.len() - 1)
     }
@@ -1417,6 +1428,7 @@ impl Gemma4Engine {
     pub fn activate(&mut self, s: usize) {
         assert!(s < self.sessions.len(), "activate: no such session");
         self.cur = s;
+        self.sessions[s].last_active = std::time::Instant::now();
     }
 
     /// P38 (`--kv-grow`, batched serve default): slot 0 keeps real buffers at
@@ -1527,7 +1539,7 @@ impl Gemma4Engine {
     /// that no longer exist.
     pub fn free_session(&mut self, s: usize) -> bool {
         let sess = &mut self.sessions[s];
-        if sess.lazy {
+        if sess.lazy || sess.pinned {
             return false;
         }
         for p in sess.pools.iter_mut() {
@@ -1543,6 +1555,75 @@ impl Gemma4Engine {
         sess.lazy = true;
         self.mem_dirty = true;
         true
+    }
+
+    #[inline]
+    pub fn is_session_pinned(&self, s: usize) -> bool {
+        self.sessions.get(s).is_some_and(|sess| sess.pinned)
+    }
+
+    #[inline]
+    pub fn set_session_pinned(&mut self, s: usize, pinned: bool) {
+        if let Some(sess) = self.sessions.get_mut(s) {
+            sess.pinned = pinned;
+        }
+    }
+
+    /// Configured shared KV token budget (`0` = upfront / uncapped).
+    #[inline]
+    pub fn shared_pool_tokens(&self) -> usize {
+        if let Some(ref cfg) = self.opts.kv_config {
+            cfg.pool_tokens
+        } else {
+            self.opts.kv_growth_cap.saturating_mul(self.sessions.len())
+        }
+    }
+
+    /// Current global-layer allocated row capacity for session `s` (`0` when lazy).
+    fn session_global_cap(&self, s: usize) -> usize {
+        let sess = &self.sessions[s];
+        if sess.lazy {
+            return 0;
+        }
+        self.model
+            .meta
+            .is_full
+            .iter()
+            .zip(sess.pools.iter())
+            .find(|(&full, _)| full)
+            .map(|(_, p)| p.rows)
+            .unwrap_or(0)
+    }
+
+    /// Frees idle, unpinned, non-protected sessions in **LRU (`last_active`) order** until
+    /// `freed >= target_bytes` (or all idle sessions if `target_bytes == 0`).
+    pub fn shrink_idle_sessions_lru(
+        &mut self,
+        target_bytes: u64,
+        protected: &[usize],
+    ) -> (Vec<usize>, u64) {
+        let mut cands: Vec<(std::time::Instant, usize)> = self
+            .sessions
+            .iter()
+            .enumerate()
+            .filter(|(s, sess)| !sess.lazy && !sess.pinned && !protected.contains(s))
+            .map(|(s, sess)| (sess.last_active, s))
+            .collect();
+        cands.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let mut evicted = Vec::new();
+        let mut freed = 0u64;
+        for (_, s) in cands {
+            if target_bytes > 0 && freed >= target_bytes {
+                break;
+            }
+            let before = self.kv_bytes() as u64;
+            if self.free_session(s) {
+                let delta = before.saturating_sub(self.kv_bytes() as u64);
+                freed = freed.saturating_add(delta);
+                evicted.push(s);
+            }
+        }
+        (evicted, freed)
     }
 
     /// P25: number of allocated conversation slots.
@@ -3067,7 +3148,17 @@ impl Gemma4Engine {
     /// validates fit and allocates/copies all replacement buffers before committing
     /// any pool pointer or metadata, preserving existing state on error.
     fn ensure_pool_rows_for(&mut self, sess: usize, add: usize) -> Result<()> {
+        let growth_policy =
+            self.opts
+                .kv_config
+                .as_ref()
+                .map(|c| c.growth)
+                .unwrap_or(talus_mem::KvGrowthPolicy {
+                    initial_rows: self.opts.kv_pool_rows,
+                    ..talus_mem::KvGrowthPolicy::default()
+                });
         let mut plan: Vec<(usize, usize, usize)> = Vec::new();
+        let mut max_new_rows = 0usize;
         for (il, p) in self.sessions[sess].pools.iter().enumerate() {
             if !self.model.meta.is_full[il] || p.stored + add <= p.rows {
                 continue;
@@ -3076,12 +3167,52 @@ impl Gemma4Engine {
             if p.rows >= p.grow_max {
                 continue;
             }
-            let new_rows = p.grow_max.min((p.rows * 2).max(p.stored + add));
+            let new_rows =
+                talus_mem::plan_kv_growth(growth_policy, p.rows, p.stored + add, p.grow_max, 256);
+            max_new_rows = max_new_rows.max(new_rows);
             let copy = p.stored.min(p.rows);
             plan.push((il, new_rows, copy));
         }
         if plan.is_empty() {
             return Ok(());
+        }
+        // Enforce dynamic shared `--kv-pool-tokens` budget with LRU pressure eviction.
+        if let Some(ref cfg) = self.opts.kv_config {
+            if cfg.pool_tokens > 0 {
+                let budget = cfg.pool_tokens;
+                let other_alloc: usize = (0..self.sessions.len())
+                    .filter(|&i| i != sess)
+                    .fold(0usize, |acc, i| {
+                        acc.saturating_add(self.session_global_cap(i))
+                    });
+                let mut projected = other_alloc.saturating_add(max_new_rows);
+                if projected > budget {
+                    let mut cands: Vec<(std::time::Instant, usize, usize)> = self
+                        .sessions
+                        .iter()
+                        .enumerate()
+                        .filter(|&(i, s)| i != sess && !s.lazy && !s.pinned)
+                        .map(|(i, s)| (s.last_active, i, self.session_global_cap(i)))
+                        .filter(|&(_, _, cap)| cap > 0)
+                        .collect();
+                    cands.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                    for (_, victim, v_cap) in cands {
+                        if projected <= budget {
+                            break;
+                        }
+                        if self.free_session(victim) {
+                            projected = projected.saturating_sub(v_cap);
+                        }
+                    }
+                    if projected > budget {
+                        return Err(CoreError::InvalidArgument {
+                            reason: format!(
+                                "KV pool full: session {sess} needs {max_new_rows} rows ({other_alloc} rows held by other sessions, budget {budget}); increase --kv-pool-tokens or finish/evict idle sessions"
+                            ),
+                        });
+                    }
+                }
+            }
         }
         let alloc_and_copy =
             |buf: &DevBuf, old_rows: usize, new_rows: usize, copy: usize| -> Result<DevBuf> {
