@@ -3799,6 +3799,13 @@ impl StandaloneRuntime {
             }
             return Ok(n);
         }
+        // Park outgoing live session into TieredConvCache before replacing it, then check
+        // RAM + DiskCache for a strict prefix match before falling back to full reprefill.
+        self.try_park_slot_to_conv_cache(slot);
+        let restored_n = self.try_restore_slot_from_conv_cache(slot, prompt);
+        if restored_n > 0 && restored_n < prompt.len() {
+            return Ok(restored_n);
+        }
         match slot {
             None => {
                 self.reset_main_session()?;
@@ -3808,6 +3815,85 @@ impl StandaloneRuntime {
             }
         }
         Ok(0)
+    }
+
+    /// Parks `slot`'s live session into the unified [`talus_state::TieredConvCache`] via the
+    /// existing `STRSESS\x01` container codec when `conv_cache` is enabled.
+    fn try_park_slot_to_conv_cache(&mut self, slot: Option<usize>) {
+        if !self.conv_cache.enabled() {
+            return;
+        }
+        let (live_ids, pinned) = match slot {
+            None => (self.main_lane.live_ids.clone(), self.main_lane.pinned),
+            Some(idx) => match self.batch_lanes.get(idx) {
+                Some(l) => (l.live_ids.clone(), l.pinned),
+                None => return,
+            },
+        };
+        if live_ids.len() < self.conv_cache.config().min_tokens {
+            return;
+        }
+        let tmp = std::env::temp_dir().join(format!(
+            "talus-q4-park-{}-{}.strsess",
+            std::process::id(),
+            slot.map_or(0, |s| s + 1)
+        ));
+        let tmp_str = tmp.to_string_lossy().into_owned();
+        if self.save_session_file(&tmp_str, slot).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            return;
+        }
+        let raw = std::fs::read(&tmp);
+        let _ = std::fs::remove_file(&tmp);
+        let Ok(bytes) = raw else {
+            return;
+        };
+        let payload_bytes = bytes.len();
+        let entry = talus_state::ParkedEntry {
+            tokens: live_ids,
+            img_keys: Vec::new(),
+            payload: bytes,
+            payload_bytes,
+            pinned,
+            last_used: 0,
+        };
+        let avail = talus_state::disk::mem_available_effective();
+        let _ = self.conv_cache.insert_with_admission(entry, avail, false);
+    }
+
+    /// Searches `self.conv_cache` (RAM then `DiskCache`) for a strict prefix match of `prompt`
+    /// and restores it into `slot` via the existing `STRSESS\x01` reader.
+    fn try_restore_slot_from_conv_cache(&mut self, slot: Option<usize>, prompt: &[i64]) -> usize {
+        if (!self.conv_cache.enabled() && !self.conv_cache.disk_enabled()) || prompt.len() < 2 {
+            return 0;
+        }
+        let prompt_i32: Vec<i32> = prompt.iter().map(|&t| t as i32).collect();
+        let prefix_limit = prompt_i32.len().saturating_sub(1);
+        let Some((tokens, _keys, bytes, _from_disk)) =
+            self.conv_cache
+                .find_and_restore_tiered(&prompt_i32[..prefix_limit], None, |n| n > 0)
+        else {
+            return 0;
+        };
+        let tmp = std::env::temp_dir().join(format!(
+            "talus-q4-rest-{}-{}.strsess",
+            std::process::id(),
+            slot.map_or(0, |s| s + 1)
+        ));
+        let tmp_str = tmp.to_string_lossy().into_owned();
+        if std::fs::write(&tmp, &bytes).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            return 0;
+        }
+        let res = self.restore_session_file(&tmp_str, slot);
+        let _ = std::fs::remove_file(&tmp);
+        match res {
+            Ok((n_tokens, _ms)) => {
+                let _ = tokens;
+                n_tokens
+            }
+            Err(_) => 0,
+        }
     }
 
     /// Return a compact `CKPT` metadata summary for `slot` (`None` = main session).

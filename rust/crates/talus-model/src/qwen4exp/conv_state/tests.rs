@@ -360,17 +360,41 @@ fn cache_put_best_take_and_superseded() {
         let mut r = 0;
         snapshot_save(&view, &a.layout, &da, None, KvReuse::default(), &mut r).unwrap()
     };
-    let mut cache = ConversationCache::new(1 << 30, 2, 0);
-    assert!(cache.put(mk(40, 20), 0));
-    let prompt: Vec<i64> = (0..60).collect();
-    let m = cache.best(&prompt, &[], true);
-    assert_eq!((m.tokens, m.live), (40, true));
-    // a later turn of the same conversation supersedes it
-    assert!(cache.put(mk(50, 20), 0));
-    assert_eq!(cache.size(), 1);
-    assert_eq!(cache.superseded(), 1);
-    let got = cache.take(0);
-    assert_eq!(got.live.ids.len(), 50);
+    let mut cache = talus_state::ConversationCache::new(talus_state::ConvCacheConfig {
+        max_bytes: 1 << 30,
+        max_slots: 2,
+        min_tokens: 0,
+        min_free_bytes: 0,
+    });
+    let to_entry = |img: SavedConversation| {
+        let payload_bytes = img.bytes();
+        talus_state::ParkedEntry {
+            tokens: img.live.ids.clone(),
+            img_keys: Vec::new(),
+            payload: img,
+            payload_bytes,
+            pinned: false,
+            last_used: 0,
+        }
+    };
+    assert!(matches!(
+        cache.insert_with_admission(to_entry(mk(40, 20)), None, true),
+        talus_state::AdmitOutcome::Inserted { .. }
+    ));
+    let prompt: Vec<i32> = (0..60).collect();
+    let m = cache.find_best_prefix(&prompt, None, |_| true).unwrap();
+    assert_eq!(m.matched_tokens, 40);
+    // Insert a newer turn of the same conversation, verify lookup picks longest prefix.
+    assert!(matches!(
+        cache.insert_with_admission(to_entry(mk(50, 20)), None, true),
+        talus_state::AdmitOutcome::Inserted { .. }
+    ));
+    let m2 = cache.find_best_prefix(&prompt, None, |_| true).unwrap();
+    assert_eq!(m2.matched_tokens, 50);
+    let got = cache.take(m2.index).unwrap();
+    assert_eq!(got.payload.live.ids.len(), 50);
+    // Evicting the remaining entry clears host RAM to 0.
+    assert!(cache.evict_oldest());
     assert_eq!(cache.bytes(), 0);
 }
 
@@ -383,7 +407,12 @@ fn save_reclaim_keeps_selected_and_pins() {
         ..Default::default()
     };
     let mut chain = vec![mk(10, false), mk(20, true), mk(30, false), mk(40, false)];
-    let mut cache = ConversationCache::new(0, 0, 0);
+    let mut cache = talus_state::ConversationCache::new(talus_state::ConvCacheConfig {
+        max_bytes: 0,
+        max_slots: 0,
+        min_tokens: 0,
+        min_free_bytes: 0,
+    });
     let live = SessionSaveLive {
         state_bytes: 1 << 20,
         tokens: 40,
