@@ -915,6 +915,7 @@ impl Q4CliOptions {
                 "--expert-cache-cpu-order" => o.expert_cache_cpu_order = true,
                 "--expert-cache-per-layer" => o.expert_cache_per_layer = true,
                 "--expert-evict" => o.expert_evict = true,
+                "--no-expert-evict" => o.expert_evict = false,
                 "--vram-reserve-mib" => {
                     o.vram_reserve_mib = c_atoll(&next(&mut i, "--vram-reserve-mib")?) as i32;
                     o.vram_reserve_given = true;

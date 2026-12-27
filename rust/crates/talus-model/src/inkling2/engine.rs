@@ -5065,121 +5065,263 @@ impl Inkling2Engine {
                     let fv = eng.weights.fv51().unwrap();
                     let x_rot0 = eng.sc.fv51_x_rot.as_ref().unwrap().as_ptr() as *const c_void;
                     let dn_rot = eng.sc.fv51_moe_dn_rot.as_ref().unwrap().as_ptr() as *mut c_void;
-                    unsafe {
-                        if n_tok >= 2 {
-                            // Expert-grouped Trellis MoE: streaming BK=64 LDS->WMMA for prefill (n_tok >= 32),
-                            // 4-token grouped VALU for small verify windows (n_tok = 2..31).
-                            check_tki(
-                                (eng.tki.tki_moe_group_tokens)(
-                                    eng.sc.route_ids.as_ptr() as *const i32,
-                                    eng.sc.route_w.as_ptr() as *const f32,
-                                    eng.sc.pf_moe_offsets.as_mut_ptr() as *mut i32,
-                                    eng.sc.pf_moe_idx.as_mut_ptr() as *mut i32,
-                                    eng.sc.pf_moe_w.as_mut_ptr() as *mut f32,
-                                    n_tok as i32,
-                                    meta.top_k as i32,
-                                    meta.n_experts as i32,
-                                    s as *mut c_void,
-                                ),
-                                "moe_group_tokens fv51",
-                            )?;
-                            // Optional Streaming Zero-Cache Trellis MoE Hybrid (GPU + XDNA2 NPU concurrent!)
-                            let mut moe_npu_active = false;
-                            let mut moe_npu_dn_max_exp = 0usize;
-                            if prefill_seq.is_some() && !all_logits && n_tok >= 192 {
-                                if let Some(ref npu) = eng.fv51_npu {
-                                    let (moe_min_mc, moe_max_exp, dn_max_exp) =
-                                        npu.moe_params(n_tok);
-                                    moe_npu_dn_max_exp = dn_max_exp;
-                                    if npu.moe_on
-                                        && n_tok >= npu.moe_min_t
-                                        && moe_max_exp > 0
-                                        && npu.ready_for_moe(&eng.tki)
-                                    {
-                                        if let Ok(mut st) = npu.inner.lock() {
-                                            hip_ok(
-                                                hipMemcpyAsync(
-                                                    st.offsets_host.as_mut_ptr() as *mut c_void,
-                                                    eng.sc.pf_moe_offsets.as_ptr(),
-                                                    (meta.n_experts + 1) * 4,
-                                                    hipMemcpyDeviceToHost,
-                                                    s,
-                                                ),
-                                                "fv51 npu moe offsets D2H",
-                                            )?;
-                                            hip_ok(
-                                                hipStreamSynchronize(s),
-                                                "fv51 npu moe offsets sync",
-                                            )?;
-                                            // Select up to moe_max_exp heaviest experts with mc >= moe_min_mc
-                                            let mut cands: Vec<(usize, usize)> = (0..meta
-                                                .n_experts)
-                                                .filter_map(|e| {
-                                                    let mc = (st.offsets_host[e + 1]
-                                                        - st.offsets_host[e])
-                                                        .max(0)
-                                                        as usize;
-                                                    if mc >= moe_min_mc {
-                                                        Some((mc, e))
-                                                    } else {
-                                                        None
-                                                    }
-                                                })
-                                                .collect();
-                                            cands.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
-                                            cands.truncate(moe_max_exp);
-                                            if !cands.is_empty() {
-                                                st.npu_experts.clear();
-                                                st.skip_mask_host.fill(0);
-                                                for &(_, e) in &cands {
-                                                    st.npu_experts.push(e as i32);
-                                                    st.skip_mask_host[e] = 1;
-                                                }
+                    let fv_res: Result<()> = (|| {
+                        unsafe {
+                            if n_tok >= 2 {
+                                // Expert-grouped Trellis MoE: streaming BK=64 LDS->WMMA for prefill (n_tok >= 32),
+                                // 4-token grouped VALU for small verify windows (n_tok = 2..31).
+                                check_tki(
+                                    (eng.tki.tki_moe_group_tokens)(
+                                        eng.sc.route_ids.as_ptr() as *const i32,
+                                        eng.sc.route_w.as_ptr() as *const f32,
+                                        eng.sc.pf_moe_offsets.as_mut_ptr() as *mut i32,
+                                        eng.sc.pf_moe_idx.as_mut_ptr() as *mut i32,
+                                        eng.sc.pf_moe_w.as_mut_ptr() as *mut f32,
+                                        n_tok as i32,
+                                        meta.top_k as i32,
+                                        meta.n_experts as i32,
+                                        s as *mut c_void,
+                                    ),
+                                    "moe_group_tokens fv51",
+                                )?;
+                                // Optional Streaming Zero-Cache Trellis MoE Hybrid (GPU + XDNA2 NPU concurrent!)
+                                let mut moe_npu_active = false;
+                                let mut moe_npu_dn_max_exp = 0usize;
+                                if prefill_seq.is_some() && !all_logits && n_tok >= 192 {
+                                    if let Some(ref npu) = eng.fv51_npu {
+                                        let (moe_min_mc, moe_max_exp, dn_max_exp) =
+                                            npu.moe_params(n_tok);
+                                        moe_npu_dn_max_exp = dn_max_exp;
+                                        if npu.moe_on
+                                            && n_tok >= npu.moe_min_t
+                                            && moe_max_exp > 0
+                                            && npu.ready_for_moe(&eng.tki)
+                                        {
+                                            if let Ok(mut st) = npu.inner.lock() {
                                                 hip_ok(
                                                     hipMemcpyAsync(
-                                                        st.skip_mask_dev.as_mut_ptr(),
-                                                        st.skip_mask_host.as_ptr() as *const c_void,
-                                                        meta.n_experts,
-                                                        hipMemcpyHostToDevice,
+                                                        st.offsets_host.as_mut_ptr() as *mut c_void,
+                                                        eng.sc.pf_moe_offsets.as_ptr(),
+                                                        (meta.n_experts + 1) * 4,
+                                                        hipMemcpyDeviceToHost,
                                                         s,
                                                     ),
-                                                    "fv51 npu skip_mask H2D",
+                                                    "fv51 npu moe offsets D2H",
                                                 )?;
+                                                hip_ok(
+                                                    hipStreamSynchronize(s),
+                                                    "fv51 npu moe offsets sync",
+                                                )?;
+                                                // Select up to moe_max_exp heaviest experts with mc >= moe_min_mc
+                                                let mut cands: Vec<(usize, usize)> = (0..meta
+                                                    .n_experts)
+                                                    .filter_map(|e| {
+                                                        let mc = (st.offsets_host[e + 1]
+                                                            - st.offsets_host[e])
+                                                            .max(0)
+                                                            as usize;
+                                                        if mc >= moe_min_mc {
+                                                            Some((mc, e))
+                                                        } else {
+                                                            None
+                                                        }
+                                                    })
+                                                    .collect();
+                                                cands.sort_unstable_by_key(|a| {
+                                                    std::cmp::Reverse(a.0)
+                                                });
+                                                cands.truncate(moe_max_exp);
+                                                if !cands.is_empty() {
+                                                    st.npu_experts.clear();
+                                                    st.skip_mask_host.fill(0);
+                                                    for &(_, e) in &cands {
+                                                        st.npu_experts.push(e as i32);
+                                                        st.skip_mask_host[e] = 1;
+                                                    }
+                                                    hip_ok(
+                                                        hipMemcpyAsync(
+                                                            st.skip_mask_dev.as_mut_ptr(),
+                                                            st.skip_mask_host.as_ptr()
+                                                                as *const c_void,
+                                                            meta.n_experts,
+                                                            hipMemcpyHostToDevice,
+                                                            s,
+                                                        ),
+                                                        "fv51 npu skip_mask H2D",
+                                                    )?;
+                                                    let rc_l = (eng
+                                                        .tki
+                                                        .tki_fv51_npu_moe_stream_launch)(
+                                                        npu.ctx,
+                                                        1,
+                                                        fl.gu_pay_ptr(fv),
+                                                        fv.ptr(fl.moe_gu_al),
+                                                        fv.ptr(fl.moe_meta),
+                                                        st.offsets_host.as_ptr(),
+                                                        eng.sc.pf_moe_idx.as_ptr() as *const i32,
+                                                        std::ptr::null(),
+                                                        x_rot0,
+                                                        fv.exp_cb128k.as_ptr(),
+                                                        eng.sc.moe_gu.as_mut_ptr() as *mut f32,
+                                                        st.npu_experts.as_ptr(),
+                                                        st.npu_experts.len() as i32,
+                                                        s as *mut c_void,
+                                                    );
+                                                    if rc_l == 0 {
+                                                        // Concurrently run all remaining experts on GPU!
+                                                        check_tki(
+                                                            (eng.tki.tki_fv51_moe_gu_wmma_masked)(
+                                                                fl.gu_pay_ptr(fv),
+                                                                fv.ptr(fl.moe_gu_al),
+                                                                fv.ptr(fl.moe_meta),
+                                                                eng.sc.pf_moe_offsets.as_ptr()
+                                                                    as *const i32,
+                                                                eng.sc.pf_moe_idx.as_ptr()
+                                                                    as *const i32,
+                                                                x_rot0,
+                                                                fv.exp_cb128k.as_ptr(),
+                                                                eng.sc.moe_gu.as_mut_ptr()
+                                                                    as *mut f32,
+                                                                st.skip_mask_dev.as_ptr()
+                                                                    as *const u8,
+                                                                meta.n_experts as i32,
+                                                                s as *mut c_void,
+                                                            ),
+                                                            "fv51_moe_gu_wmma_masked",
+                                                        )?;
+                                                        let rc_j =
+                                                            (eng.tki.tki_fv51_npu_moe_stream_join)(
+                                                                npu.ctx,
+                                                                s as *mut c_void,
+                                                            );
+                                                        if rc_j == 0 {
+                                                            moe_npu_active = true;
+                                                        } else if rc_j != -2 {
+                                                            check_tki(
+                                                                rc_j,
+                                                                "fv51_npu_moe_gu_join",
+                                                            )?;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            if moe_npu_active {
+                                                npu.check_contention(&eng.tki);
+                                            }
+                                        }
+                                    }
+                                }
+                                if !moe_npu_active {
+                                    if n_tok >= 192 {
+                                        check_tki(
+                                            (eng.tki.tki_fv51_moe_gu_wmma)(
+                                                fl.gu_pay_ptr(fv),
+                                                fv.ptr(fl.moe_gu_al),
+                                                fv.ptr(fl.moe_meta),
+                                                eng.sc.pf_moe_offsets.as_ptr() as *const i32,
+                                                eng.sc.pf_moe_idx.as_ptr() as *const i32,
+                                                x_rot0,
+                                                fv.exp_cb128k.as_ptr(),
+                                                eng.sc.moe_gu.as_mut_ptr() as *mut f32,
+                                                meta.n_experts as i32,
+                                                s as *mut c_void,
+                                            ),
+                                            "fv51_moe_gu_wmma",
+                                        )?;
+                                    } else {
+                                        check_tki(
+                                            (eng.tki.tki_fv51_moe_gu_grouped)(
+                                                fl.gu_pay_ptr(fv),
+                                                fv.ptr(fl.moe_gu_al),
+                                                fv.ptr(fl.moe_meta),
+                                                eng.sc.pf_moe_offsets.as_ptr() as *const i32,
+                                                eng.sc.pf_moe_idx.as_ptr() as *const i32,
+                                                x_rot0,
+                                                fv.exp_cb128k.as_ptr(),
+                                                eng.sc.moe_gu.as_mut_ptr() as *mut f32,
+                                                meta.n_experts as i32,
+                                                s as *mut c_void,
+                                            ),
+                                            "fv51_moe_gu_grouped",
+                                        )?;
+                                    }
+                                }
+                                check_tki(
+                                    (eng.tki.tki_fv51_moe_situ_r51)(
+                                        eng.sc.moe_gu.as_ptr() as *const f32,
+                                        fv.ptr(fl.sg_dn) as *const f32,
+                                        fv.ptr(fl.q_dn) as *const f32,
+                                        dn_rot,
+                                        n_ids as i32,
+                                        meta.situ_beta,
+                                        meta.situ_lb,
+                                        s as *mut c_void,
+                                    ),
+                                    "fv51_moe_situ_r51 grouped",
+                                )?;
+                                hip_ok(
+                                    hipMemsetAsync(eng.sc.moe_out.as_mut_ptr(), 0, bytes_td, s),
+                                    "zero moe_out fv51 grouped",
+                                )?;
+                                let mut dn_npu_done = false;
+                                if moe_npu_active && moe_npu_dn_max_exp > 0 {
+                                    if let Some(ref npu) = eng.fv51_npu {
+                                        if npu.ready_for_moe(&eng.tki) {
+                                            if let Ok(mut st) = npu.inner.lock() {
+                                                let dn_cnt =
+                                                    st.npu_experts.len().min(moe_npu_dn_max_exp);
+                                                if dn_cnt < st.npu_experts.len() {
+                                                    for idx in dn_cnt..st.npu_experts.len() {
+                                                        let e = st.npu_experts[idx] as usize;
+                                                        st.skip_mask_host[e] = 0;
+                                                    }
+                                                    hip_ok(
+                                                        hipMemcpyAsync(
+                                                            st.skip_mask_dev.as_mut_ptr(),
+                                                            st.skip_mask_host.as_ptr()
+                                                                as *const c_void,
+                                                            meta.n_experts,
+                                                            hipMemcpyHostToDevice,
+                                                            s,
+                                                        ),
+                                                        "fv51 npu dn skip_mask H2D",
+                                                    )?;
+                                                }
                                                 let rc_l = (eng.tki.tki_fv51_npu_moe_stream_launch)(
                                                     npu.ctx,
-                                                    1,
-                                                    fl.gu_pay_ptr(fv),
-                                                    fv.ptr(fl.moe_gu_al),
+                                                    0,
+                                                    fl.dn_pay_ptr(fv),
+                                                    fv.ptr(fl.moe_dn_al),
                                                     fv.ptr(fl.moe_meta),
                                                     st.offsets_host.as_ptr(),
                                                     eng.sc.pf_moe_idx.as_ptr() as *const i32,
-                                                    std::ptr::null(),
-                                                    x_rot0,
+                                                    eng.sc.pf_moe_w.as_ptr() as *const f32,
+                                                    dn_rot as *const c_void,
                                                     fv.exp_cb128k.as_ptr(),
-                                                    eng.sc.moe_gu.as_mut_ptr() as *mut f32,
+                                                    eng.sc.moe_out.as_mut_ptr() as *mut f32,
                                                     st.npu_experts.as_ptr(),
-                                                    st.npu_experts.len() as i32,
+                                                    dn_cnt as i32,
                                                     s as *mut c_void,
                                                 );
                                                 if rc_l == 0 {
-                                                    // Concurrently run all remaining experts on GPU!
                                                     check_tki(
-                                                        (eng.tki.tki_fv51_moe_gu_wmma_masked)(
-                                                            fl.gu_pay_ptr(fv),
-                                                            fv.ptr(fl.moe_gu_al),
+                                                        (eng.tki.tki_fv51_moe_dn_wmma_masked)(
+                                                            fl.dn_pay_ptr(fv),
+                                                            fv.ptr(fl.moe_dn_al),
                                                             fv.ptr(fl.moe_meta),
                                                             eng.sc.pf_moe_offsets.as_ptr()
                                                                 as *const i32,
                                                             eng.sc.pf_moe_idx.as_ptr()
                                                                 as *const i32,
-                                                            x_rot0,
+                                                            eng.sc.pf_moe_w.as_ptr() as *const f32,
+                                                            dn_rot as *const c_void,
                                                             fv.exp_cb128k.as_ptr(),
-                                                            eng.sc.moe_gu.as_mut_ptr() as *mut f32,
+                                                            eng.sc.moe_out.as_mut_ptr() as *mut f32,
                                                             st.skip_mask_dev.as_ptr() as *const u8,
                                                             meta.n_experts as i32,
                                                             s as *mut c_void,
                                                         ),
-                                                        "fv51_moe_gu_wmma_masked",
+                                                        "fv51_moe_dn_wmma_masked",
                                                     )?;
                                                     let rc_j =
                                                         (eng.tki.tki_fv51_npu_moe_stream_join)(
@@ -5187,139 +5329,11 @@ impl Inkling2Engine {
                                                             s as *mut c_void,
                                                         );
                                                     if rc_j == 0 {
-                                                        moe_npu_active = true;
-                                                    } else if rc_j != -2 {
-                                                        check_tki(rc_j, "fv51_npu_moe_gu_join")?;
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        if moe_npu_active {
-                                            npu.check_contention(&eng.tki);
-                                        }
-                                    }
-                                }
-                            }
-                            if !moe_npu_active {
-                                if n_tok >= 192 {
-                                    check_tki(
-                                        (eng.tki.tki_fv51_moe_gu_wmma)(
-                                            fl.gu_pay_ptr(fv),
-                                            fv.ptr(fl.moe_gu_al),
-                                            fv.ptr(fl.moe_meta),
-                                            eng.sc.pf_moe_offsets.as_ptr() as *const i32,
-                                            eng.sc.pf_moe_idx.as_ptr() as *const i32,
-                                            x_rot0,
-                                            fv.exp_cb128k.as_ptr(),
-                                            eng.sc.moe_gu.as_mut_ptr() as *mut f32,
-                                            meta.n_experts as i32,
-                                            s as *mut c_void,
-                                        ),
-                                        "fv51_moe_gu_wmma",
-                                    )?;
-                                } else {
-                                    check_tki(
-                                        (eng.tki.tki_fv51_moe_gu_grouped)(
-                                            fl.gu_pay_ptr(fv),
-                                            fv.ptr(fl.moe_gu_al),
-                                            fv.ptr(fl.moe_meta),
-                                            eng.sc.pf_moe_offsets.as_ptr() as *const i32,
-                                            eng.sc.pf_moe_idx.as_ptr() as *const i32,
-                                            x_rot0,
-                                            fv.exp_cb128k.as_ptr(),
-                                            eng.sc.moe_gu.as_mut_ptr() as *mut f32,
-                                            meta.n_experts as i32,
-                                            s as *mut c_void,
-                                        ),
-                                        "fv51_moe_gu_grouped",
-                                    )?;
-                                }
-                            }
-                            check_tki(
-                                (eng.tki.tki_fv51_moe_situ_r51)(
-                                    eng.sc.moe_gu.as_ptr() as *const f32,
-                                    fv.ptr(fl.sg_dn) as *const f32,
-                                    fv.ptr(fl.q_dn) as *const f32,
-                                    dn_rot,
-                                    n_ids as i32,
-                                    meta.situ_beta,
-                                    meta.situ_lb,
-                                    s as *mut c_void,
-                                ),
-                                "fv51_moe_situ_r51 grouped",
-                            )?;
-                            hip_ok(
-                                hipMemsetAsync(eng.sc.moe_out.as_mut_ptr(), 0, bytes_td, s),
-                                "zero moe_out fv51 grouped",
-                            )?;
-                            let mut dn_npu_done = false;
-                            if moe_npu_active && moe_npu_dn_max_exp > 0 {
-                                if let Some(ref npu) = eng.fv51_npu {
-                                    if npu.ready_for_moe(&eng.tki) {
-                                        if let Ok(mut st) = npu.inner.lock() {
-                                            let dn_cnt =
-                                                st.npu_experts.len().min(moe_npu_dn_max_exp);
-                                            if dn_cnt < st.npu_experts.len() {
-                                                for idx in dn_cnt..st.npu_experts.len() {
-                                                    let e = st.npu_experts[idx] as usize;
-                                                    st.skip_mask_host[e] = 0;
-                                                }
-                                                hip_ok(
-                                                    hipMemcpyAsync(
-                                                        st.skip_mask_dev.as_mut_ptr(),
-                                                        st.skip_mask_host.as_ptr() as *const c_void,
-                                                        meta.n_experts,
-                                                        hipMemcpyHostToDevice,
-                                                        s,
-                                                    ),
-                                                    "fv51 npu dn skip_mask H2D",
-                                                )?;
-                                            }
-                                            let rc_l = (eng.tki.tki_fv51_npu_moe_stream_launch)(
-                                                npu.ctx,
-                                                0,
-                                                fl.dn_pay_ptr(fv),
-                                                fv.ptr(fl.moe_dn_al),
-                                                fv.ptr(fl.moe_meta),
-                                                st.offsets_host.as_ptr(),
-                                                eng.sc.pf_moe_idx.as_ptr() as *const i32,
-                                                eng.sc.pf_moe_w.as_ptr() as *const f32,
-                                                dn_rot as *const c_void,
-                                                fv.exp_cb128k.as_ptr(),
-                                                eng.sc.moe_out.as_mut_ptr() as *mut f32,
-                                                st.npu_experts.as_ptr(),
-                                                dn_cnt as i32,
-                                                s as *mut c_void,
-                                            );
-                                            if rc_l == 0 {
-                                                check_tki(
-                                                    (eng.tki.tki_fv51_moe_dn_wmma_masked)(
-                                                        fl.dn_pay_ptr(fv),
-                                                        fv.ptr(fl.moe_dn_al),
-                                                        fv.ptr(fl.moe_meta),
-                                                        eng.sc.pf_moe_offsets.as_ptr()
-                                                            as *const i32,
-                                                        eng.sc.pf_moe_idx.as_ptr() as *const i32,
-                                                        eng.sc.pf_moe_w.as_ptr() as *const f32,
-                                                        dn_rot as *const c_void,
-                                                        fv.exp_cb128k.as_ptr(),
-                                                        eng.sc.moe_out.as_mut_ptr() as *mut f32,
-                                                        st.skip_mask_dev.as_ptr() as *const u8,
-                                                        meta.n_experts as i32,
-                                                        s as *mut c_void,
-                                                    ),
-                                                    "fv51_moe_dn_wmma_masked",
-                                                )?;
-                                                let rc_j = (eng.tki.tki_fv51_npu_moe_stream_join)(
-                                                    npu.ctx,
-                                                    s as *mut c_void,
-                                                );
-                                                if rc_j == 0 {
-                                                    dn_npu_done = true;
-                                                } else if rc_j == -2 {
-                                                    // NPU timed out/failed on this visit; re-zero
-                                                    // moe_out and fall through seamlessly to GPU.
-                                                    hip_ok(
+                                                        dn_npu_done = true;
+                                                    } else if rc_j == -2 {
+                                                        // NPU timed out/failed on this visit; re-zero
+                                                        // moe_out and fall through seamlessly to GPU.
+                                                        hip_ok(
                                                         hipMemsetAsync(
                                                             eng.sc.moe_out.as_mut_ptr(),
                                                             0,
@@ -5328,141 +5342,141 @@ impl Inkling2Engine {
                                                         ),
                                                         "re-zero moe_out after npu join fallback",
                                                     )?;
+                                                    } else {
+                                                        check_tki(rc_j, "fv51_npu_moe_dn_join")?;
+                                                    }
                                                 } else {
-                                                    check_tki(rc_j, "fv51_npu_moe_dn_join")?;
+                                                    // Partial NPU scatters may have atomicAdd'd into moe_out;
+                                                    // join stage_stream and re-zero before GPU fallback.
+                                                    let _ = (eng.tki.tki_fv51_npu_moe_stream_join)(
+                                                        npu.ctx,
+                                                        s as *mut c_void,
+                                                    );
+                                                    hip_ok(
+                                                        hipMemsetAsync(
+                                                            eng.sc.moe_out.as_mut_ptr(),
+                                                            0,
+                                                            bytes_td,
+                                                            s,
+                                                        ),
+                                                        "re-zero moe_out after npu fallback",
+                                                    )?;
                                                 }
-                                            } else {
-                                                // Partial NPU scatters may have atomicAdd'd into moe_out;
-                                                // join stage_stream and re-zero before GPU fallback.
-                                                let _ = (eng.tki.tki_fv51_npu_moe_stream_join)(
-                                                    npu.ctx,
-                                                    s as *mut c_void,
-                                                );
-                                                hip_ok(
-                                                    hipMemsetAsync(
-                                                        eng.sc.moe_out.as_mut_ptr(),
-                                                        0,
-                                                        bytes_td,
-                                                        s,
-                                                    ),
-                                                    "re-zero moe_out after npu fallback",
-                                                )?;
                                             }
                                         }
                                     }
                                 }
-                            }
-                            if !dn_npu_done {
-                                if n_tok >= 192 {
-                                    check_tki(
-                                        (eng.tki.tki_fv51_moe_dn_wmma)(
-                                            fl.dn_pay_ptr(fv),
-                                            fv.ptr(fl.moe_dn_al),
-                                            fv.ptr(fl.moe_meta),
-                                            eng.sc.pf_moe_offsets.as_ptr() as *const i32,
-                                            eng.sc.pf_moe_idx.as_ptr() as *const i32,
-                                            eng.sc.pf_moe_w.as_ptr() as *const f32,
-                                            dn_rot as *const c_void,
-                                            fv.exp_cb128k.as_ptr(),
-                                            eng.sc.moe_out.as_mut_ptr() as *mut f32,
-                                            meta.n_experts as i32,
-                                            s as *mut c_void,
-                                        ),
-                                        "fv51_moe_dn_wmma",
-                                    )?;
-                                } else {
-                                    check_tki(
-                                        (eng.tki.tki_fv51_moe_dn_grouped)(
-                                            fl.dn_pay_ptr(fv),
-                                            fv.ptr(fl.moe_dn_al),
-                                            fv.ptr(fl.moe_meta),
-                                            eng.sc.pf_moe_offsets.as_ptr() as *const i32,
-                                            eng.sc.pf_moe_idx.as_ptr() as *const i32,
-                                            eng.sc.pf_moe_w.as_ptr() as *const f32,
-                                            dn_rot as *const c_void,
-                                            fv.exp_cb128k.as_ptr(),
-                                            eng.sc.moe_out.as_mut_ptr() as *mut f32,
-                                            meta.n_experts as i32,
-                                            s as *mut c_void,
-                                        ),
-                                        "fv51_moe_dn_grouped",
-                                    )?;
+                                if !dn_npu_done {
+                                    if n_tok >= 192 {
+                                        check_tki(
+                                            (eng.tki.tki_fv51_moe_dn_wmma)(
+                                                fl.dn_pay_ptr(fv),
+                                                fv.ptr(fl.moe_dn_al),
+                                                fv.ptr(fl.moe_meta),
+                                                eng.sc.pf_moe_offsets.as_ptr() as *const i32,
+                                                eng.sc.pf_moe_idx.as_ptr() as *const i32,
+                                                eng.sc.pf_moe_w.as_ptr() as *const f32,
+                                                dn_rot as *const c_void,
+                                                fv.exp_cb128k.as_ptr(),
+                                                eng.sc.moe_out.as_mut_ptr() as *mut f32,
+                                                meta.n_experts as i32,
+                                                s as *mut c_void,
+                                            ),
+                                            "fv51_moe_dn_wmma",
+                                        )?;
+                                    } else {
+                                        check_tki(
+                                            (eng.tki.tki_fv51_moe_dn_grouped)(
+                                                fl.dn_pay_ptr(fv),
+                                                fv.ptr(fl.moe_dn_al),
+                                                fv.ptr(fl.moe_meta),
+                                                eng.sc.pf_moe_offsets.as_ptr() as *const i32,
+                                                eng.sc.pf_moe_idx.as_ptr() as *const i32,
+                                                eng.sc.pf_moe_w.as_ptr() as *const f32,
+                                                dn_rot as *const c_void,
+                                                fv.exp_cb128k.as_ptr(),
+                                                eng.sc.moe_out.as_mut_ptr() as *mut f32,
+                                                meta.n_experts as i32,
+                                                s as *mut c_void,
+                                            ),
+                                            "fv51_moe_dn_grouped",
+                                        )?;
+                                    }
+                                }
+                            } else {
+                                check_tki(
+                                    (eng.tki.tki_fv51_moe_gu)(
+                                        fl.gu_pay_ptr(fv),
+                                        fv.ptr(fl.moe_gu_al),
+                                        fv.ptr(fl.moe_meta),
+                                        eng.sc.route_ids.as_ptr() as *const i32,
+                                        x_rot0,
+                                        fv.exp_cb128k.as_ptr(),
+                                        eng.sc.moe_gu.as_mut_ptr() as *mut f32,
+                                        n_tok as i32,
+                                        meta.top_k as i32,
+                                        s as *mut c_void,
+                                    ),
+                                    "fv51_moe_gu",
+                                )?;
+                                check_tki(
+                                    (eng.tki.tki_fv51_moe_situ_r51)(
+                                        eng.sc.moe_gu.as_ptr() as *const f32,
+                                        fv.ptr(fl.sg_dn) as *const f32,
+                                        fv.ptr(fl.q_dn) as *const f32,
+                                        dn_rot,
+                                        n_ids as i32,
+                                        meta.situ_beta,
+                                        meta.situ_lb,
+                                        s as *mut c_void,
+                                    ),
+                                    "fv51_moe_situ_r51",
+                                )?;
+                                check_tki(
+                                    (eng.tki.tki_fv51_moe_dn)(
+                                        fl.dn_pay_ptr(fv),
+                                        fv.ptr(fl.moe_dn_al),
+                                        fv.ptr(fl.moe_meta),
+                                        eng.sc.route_ids.as_ptr() as *const i32,
+                                        dn_rot as *const c_void,
+                                        fv.exp_cb128k.as_ptr(),
+                                        eng.sc.moe_dn.as_mut_ptr() as *mut f32,
+                                        n_ids as i32,
+                                        s as *mut c_void,
+                                    ),
+                                    "fv51_moe_dn",
+                                )?;
+                                hip_ok(
+                                    hipMemsetAsync(eng.sc.moe_out.as_mut_ptr(), 0, bytes_td, s),
+                                    "zero moe_out fv51",
+                                )?;
+                                let rc = (tk.tk_moe_combine_multi)(
+                                    ctx,
+                                    eng.sc.moe_dn.as_ptr() as *const f32,
+                                    eng.sc.route_w.as_ptr() as *const f32,
+                                    std::ptr::null(),
+                                    eng.sc.moe_out.as_mut_ptr() as *mut f32,
+                                    d as i64,
+                                    meta.top_k as i32,
+                                    n_tok as i32,
+                                    s as tk_stream,
+                                );
+                                if rc != TK_OK {
+                                    return Err(invalid(format!(
+                                        "tk_moe_combine_multi fv51 failed: {rc}"
+                                    )));
                                 }
                             }
-                        } else {
-                            check_tki(
-                                (eng.tki.tki_fv51_moe_gu)(
-                                    fl.gu_pay_ptr(fv),
-                                    fv.ptr(fl.moe_gu_al),
-                                    fv.ptr(fl.moe_meta),
-                                    eng.sc.route_ids.as_ptr() as *const i32,
-                                    x_rot0,
-                                    fv.exp_cb128k.as_ptr(),
-                                    eng.sc.moe_gu.as_mut_ptr() as *mut f32,
-                                    n_tok as i32,
-                                    meta.top_k as i32,
-                                    s as *mut c_void,
-                                ),
-                                "fv51_moe_gu",
-                            )?;
-                            check_tki(
-                                (eng.tki.tki_fv51_moe_situ_r51)(
-                                    eng.sc.moe_gu.as_ptr() as *const f32,
-                                    fv.ptr(fl.sg_dn) as *const f32,
-                                    fv.ptr(fl.q_dn) as *const f32,
-                                    dn_rot,
-                                    n_ids as i32,
-                                    meta.situ_beta,
-                                    meta.situ_lb,
-                                    s as *mut c_void,
-                                ),
-                                "fv51_moe_situ_r51",
-                            )?;
-                            check_tki(
-                                (eng.tki.tki_fv51_moe_dn)(
-                                    fl.dn_pay_ptr(fv),
-                                    fv.ptr(fl.moe_dn_al),
-                                    fv.ptr(fl.moe_meta),
-                                    eng.sc.route_ids.as_ptr() as *const i32,
-                                    dn_rot as *const c_void,
-                                    fv.exp_cb128k.as_ptr(),
-                                    eng.sc.moe_dn.as_mut_ptr() as *mut f32,
-                                    n_ids as i32,
-                                    s as *mut c_void,
-                                ),
-                                "fv51_moe_dn",
-                            )?;
-                            hip_ok(
-                                hipMemsetAsync(eng.sc.moe_out.as_mut_ptr(), 0, bytes_td, s),
-                                "zero moe_out fv51",
-                            )?;
-                            let rc = (tk.tk_moe_combine_multi)(
-                                ctx,
-                                eng.sc.moe_dn.as_ptr() as *const f32,
-                                eng.sc.route_w.as_ptr() as *const f32,
-                                std::ptr::null(),
-                                eng.sc.moe_out.as_mut_ptr() as *mut f32,
-                                d as i64,
-                                meta.top_k as i32,
-                                n_tok as i32,
-                                s as tk_stream,
-                            );
-                            if rc != TK_OK {
-                                return Err(invalid(format!(
-                                    "tk_moe_combine_multi fv51 failed: {rc}"
-                                )));
-                            }
                         }
-                    }
+                        Ok(())
+                    })();
                     if sparse_pinned {
-                        unsafe {
-                            let _ = hipStreamSynchronize(s);
-                        }
                         if let Some(ec) = eng.expert_cache.as_mut() {
                             ec.unpin_layer(2 * ip);
                             ec.unpin_layer(2 * ip + 1);
                         }
                     }
+                    fv_res?;
                     if prof {
                         t_moe_nvfp4 += sync_ms(s, tp_moe);
                     }
@@ -5499,302 +5513,307 @@ impl Inkling2Engine {
                             return Err(invalid(err));
                         }
                     }
-                    let use_grouped_gpu = n_tok >= 2
-                        && (gp.exp_gu.qtype == QuantType::NVFP4
-                            || (gp.exp_gu.qtype == QuantType::Q8_0
-                                && gp.exp_dn.qtype == QuantType::Q8_0));
+                    let gg_res: Result<()> = (|| {
+                        let use_grouped_gpu = n_tok >= 2
+                            && (gp.exp_gu.qtype == QuantType::NVFP4
+                                || (gp.exp_gu.qtype == QuantType::Q8_0
+                                    && gp.exp_dn.qtype == QuantType::Q8_0));
 
-                    if use_grouped_gpu {
-                        let is_nvfp4 = gp.exp_gu.qtype == QuantType::NVFP4;
-                        let wmma_bit: i32 = if n_tok >= 32 { 2 } else { 0 };
-                        let gu_scale_ptr = gp
-                            .exp_gu_scale
-                            .as_ref()
-                            .map_or(std::ptr::null(), |b| b.as_ptr() as *const f32);
-                        let dn_scale_ptr = gp
-                            .exp_dn_scale
-                            .as_ref()
-                            .map_or(std::ptr::null(), |b| b.as_ptr() as *const f32);
-                        unsafe {
-                            check_tki(
-                                (eng.tki.tki_moe_group_tokens)(
-                                    eng.sc.route_ids.as_ptr() as *const i32,
-                                    eng.sc.route_w.as_ptr() as *const f32,
-                                    eng.sc.pf_moe_offsets.as_mut_ptr() as *mut i32,
-                                    eng.sc.pf_moe_idx.as_mut_ptr() as *mut i32,
-                                    eng.sc.pf_moe_w.as_mut_ptr() as *mut f32,
-                                    n_tok as i32,
-                                    meta.top_k as i32,
-                                    meta.n_experts as i32,
-                                    s as *mut c_void,
-                                ),
-                                "moe_group_tokens",
-                            )?;
-                            if is_nvfp4 {
-                                check_tki(
-                                    (eng.tki.tki_nvfp4_grouped_mm)(
-                                        gp.exp_gu.ptr(),
-                                        gp.exp_gu.expert_bytes,
-                                        gu_scale_ptr,
-                                        eng.sc.pf_moe_offsets.as_ptr() as *const i32,
-                                        eng.sc.pf_moe_idx.as_ptr() as *const i32,
-                                        std::ptr::null(),
-                                        eng.sc.mlp_in.as_ptr() as *const f32,
-                                        eng.sc.moe_gu.as_mut_ptr() as *mut f32,
-                                        meta.n_experts as i32,
-                                        d as i32,
-                                        (2 * meta.inter) as i32,
-                                        1 | wmma_bit,
-                                        s as *mut c_void,
-                                    ),
-                                    "nvfp4_grouped_mm gu",
-                                )?;
-                            } else {
-                                check_tki(
-                                    (eng.tki.tki_q8_0_grouped_mm)(
-                                        gp.exp_gu.ptr(),
-                                        gp.exp_gu.expert_bytes,
-                                        eng.sc.pf_moe_offsets.as_ptr() as *const i32,
-                                        eng.sc.pf_moe_idx.as_ptr() as *const i32,
-                                        std::ptr::null(),
-                                        eng.sc.mlp_in.as_ptr() as *const f32,
-                                        eng.sc.moe_gu.as_mut_ptr() as *mut f32,
-                                        meta.n_experts as i32,
-                                        d as i32,
-                                        (2 * meta.inter) as i32,
-                                        1 | wmma_bit,
-                                        s as *mut c_void,
-                                    ),
-                                    "q8_0_grouped_mm gu",
-                                )?;
-                            }
-                            check_tki(
-                                (eng.tki.tki_situ_concat)(
-                                    eng.sc.moe_gu.as_ptr() as *const f32,
-                                    eng.sc.moe_act.as_mut_ptr() as *mut f32,
-                                    n_ids as i32,
-                                    meta.inter as i32,
-                                    meta.situ_beta,
-                                    meta.situ_lb,
-                                    s as *mut c_void,
-                                ),
-                                "situ_concat grouped",
-                            )?;
-                            hip_ok(
-                                hipMemsetAsync(eng.sc.moe_out.as_mut_ptr(), 0, bytes_td, s),
-                                "zero moe_out grouped",
-                            )?;
-                            if is_nvfp4 {
-                                check_tki(
-                                    (eng.tki.tki_nvfp4_grouped_mm)(
-                                        gp.exp_dn.ptr(),
-                                        gp.exp_dn.expert_bytes,
-                                        dn_scale_ptr,
-                                        eng.sc.pf_moe_offsets.as_ptr() as *const i32,
-                                        eng.sc.pf_moe_idx.as_ptr() as *const i32,
-                                        eng.sc.pf_moe_w.as_ptr() as *const f32,
-                                        eng.sc.moe_act.as_ptr() as *const f32,
-                                        eng.sc.moe_out.as_mut_ptr() as *mut f32,
-                                        meta.n_experts as i32,
-                                        meta.inter as i32,
-                                        d as i32,
-                                        wmma_bit,
-                                        s as *mut c_void,
-                                    ),
-                                    "nvfp4_grouped_mm dn",
-                                )?;
-                            } else {
-                                check_tki(
-                                    (eng.tki.tki_q8_0_grouped_mm)(
-                                        gp.exp_dn.ptr(),
-                                        gp.exp_dn.expert_bytes,
-                                        eng.sc.pf_moe_offsets.as_ptr() as *const i32,
-                                        eng.sc.pf_moe_idx.as_ptr() as *const i32,
-                                        eng.sc.pf_moe_w.as_ptr() as *const f32,
-                                        eng.sc.moe_act.as_ptr() as *const f32,
-                                        eng.sc.moe_out.as_mut_ptr() as *mut f32,
-                                        meta.n_experts as i32,
-                                        meta.inter as i32,
-                                        d as i32,
-                                        wmma_bit,
-                                        s as *mut c_void,
-                                    ),
-                                    "q8_0_grouped_mm dn",
-                                )?;
-                            }
-                        }
-                    } else {
-                        let gu_scale_ptr = gp
-                            .exp_gu_scale
-                            .as_ref()
-                            .map_or(std::ptr::null(), |b| b.as_ptr() as *const f32);
-                        let dn_scale_ptr = gp
-                            .exp_dn_scale
-                            .as_ref()
-                            .map_or(std::ptr::null(), |b| b.as_ptr() as *const f32);
-
-                        if gp.exp_gu.qtype == QuantType::NVFP4 {
+                        if use_grouped_gpu {
+                            let is_nvfp4 = gp.exp_gu.qtype == QuantType::NVFP4;
+                            let wmma_bit: i32 = if n_tok >= 32 { 2 } else { 0 };
+                            let gu_scale_ptr = gp
+                                .exp_gu_scale
+                                .as_ref()
+                                .map_or(std::ptr::null(), |b| b.as_ptr() as *const f32);
+                            let dn_scale_ptr = gp
+                                .exp_dn_scale
+                                .as_ref()
+                                .map_or(std::ptr::null(), |b| b.as_ptr() as *const f32);
                             unsafe {
                                 check_tki(
-                                    (eng.tki.tki_nvfp4_mmvq_ids)(
-                                        gp.exp_gu.ptr(),
-                                        gp.exp_gu.expert_bytes,
-                                        gu_scale_ptr,
+                                    (eng.tki.tki_moe_group_tokens)(
                                         eng.sc.route_ids.as_ptr() as *const i32,
-                                        n_ids as i32,
+                                        eng.sc.route_w.as_ptr() as *const f32,
+                                        eng.sc.pf_moe_offsets.as_mut_ptr() as *mut i32,
+                                        eng.sc.pf_moe_idx.as_mut_ptr() as *mut i32,
+                                        eng.sc.pf_moe_w.as_mut_ptr() as *mut f32,
+                                        n_tok as i32,
                                         meta.top_k as i32,
-                                        eng.sc.mlp_in.as_ptr() as *const f32,
-                                        0,
-                                        eng.sc.moe_gu.as_mut_ptr() as *mut f32,
-                                        d as i32,
-                                        (2 * meta.inter) as i32,
+                                        meta.n_experts as i32,
                                         s as *mut c_void,
                                     ),
-                                    "nvfp4_mmvq_ids gu",
+                                    "moe_group_tokens",
                                 )?;
+                                if is_nvfp4 {
+                                    check_tki(
+                                        (eng.tki.tki_nvfp4_grouped_mm)(
+                                            gp.exp_gu.ptr(),
+                                            gp.exp_gu.expert_bytes,
+                                            gu_scale_ptr,
+                                            eng.sc.pf_moe_offsets.as_ptr() as *const i32,
+                                            eng.sc.pf_moe_idx.as_ptr() as *const i32,
+                                            std::ptr::null(),
+                                            eng.sc.mlp_in.as_ptr() as *const f32,
+                                            eng.sc.moe_gu.as_mut_ptr() as *mut f32,
+                                            meta.n_experts as i32,
+                                            d as i32,
+                                            (2 * meta.inter) as i32,
+                                            1 | wmma_bit,
+                                            s as *mut c_void,
+                                        ),
+                                        "nvfp4_grouped_mm gu",
+                                    )?;
+                                } else {
+                                    check_tki(
+                                        (eng.tki.tki_q8_0_grouped_mm)(
+                                            gp.exp_gu.ptr(),
+                                            gp.exp_gu.expert_bytes,
+                                            eng.sc.pf_moe_offsets.as_ptr() as *const i32,
+                                            eng.sc.pf_moe_idx.as_ptr() as *const i32,
+                                            std::ptr::null(),
+                                            eng.sc.mlp_in.as_ptr() as *const f32,
+                                            eng.sc.moe_gu.as_mut_ptr() as *mut f32,
+                                            meta.n_experts as i32,
+                                            d as i32,
+                                            (2 * meta.inter) as i32,
+                                            1 | wmma_bit,
+                                            s as *mut c_void,
+                                        ),
+                                        "q8_0_grouped_mm gu",
+                                    )?;
+                                }
+                                check_tki(
+                                    (eng.tki.tki_situ_concat)(
+                                        eng.sc.moe_gu.as_ptr() as *const f32,
+                                        eng.sc.moe_act.as_mut_ptr() as *mut f32,
+                                        n_ids as i32,
+                                        meta.inter as i32,
+                                        meta.situ_beta,
+                                        meta.situ_lb,
+                                        s as *mut c_void,
+                                    ),
+                                    "situ_concat grouped",
+                                )?;
+                                hip_ok(
+                                    hipMemsetAsync(eng.sc.moe_out.as_mut_ptr(), 0, bytes_td, s),
+                                    "zero moe_out grouped",
+                                )?;
+                                if is_nvfp4 {
+                                    check_tki(
+                                        (eng.tki.tki_nvfp4_grouped_mm)(
+                                            gp.exp_dn.ptr(),
+                                            gp.exp_dn.expert_bytes,
+                                            dn_scale_ptr,
+                                            eng.sc.pf_moe_offsets.as_ptr() as *const i32,
+                                            eng.sc.pf_moe_idx.as_ptr() as *const i32,
+                                            eng.sc.pf_moe_w.as_ptr() as *const f32,
+                                            eng.sc.moe_act.as_ptr() as *const f32,
+                                            eng.sc.moe_out.as_mut_ptr() as *mut f32,
+                                            meta.n_experts as i32,
+                                            meta.inter as i32,
+                                            d as i32,
+                                            wmma_bit,
+                                            s as *mut c_void,
+                                        ),
+                                        "nvfp4_grouped_mm dn",
+                                    )?;
+                                } else {
+                                    check_tki(
+                                        (eng.tki.tki_q8_0_grouped_mm)(
+                                            gp.exp_dn.ptr(),
+                                            gp.exp_dn.expert_bytes,
+                                            eng.sc.pf_moe_offsets.as_ptr() as *const i32,
+                                            eng.sc.pf_moe_idx.as_ptr() as *const i32,
+                                            eng.sc.pf_moe_w.as_ptr() as *const f32,
+                                            eng.sc.moe_act.as_ptr() as *const f32,
+                                            eng.sc.moe_out.as_mut_ptr() as *mut f32,
+                                            meta.n_experts as i32,
+                                            meta.inter as i32,
+                                            d as i32,
+                                            wmma_bit,
+                                            s as *mut c_void,
+                                        ),
+                                        "q8_0_grouped_mm dn",
+                                    )?;
+                                }
                             }
                         } else {
-                            let qt = quant_type_to_tk(gp.exp_gu.qtype);
-                            let q8_row_bytes = (d / 32) * 36;
+                            let gu_scale_ptr = gp
+                                .exp_gu_scale
+                                .as_ref()
+                                .map_or(std::ptr::null(), |b| b.as_ptr() as *const f32);
+                            let dn_scale_ptr = gp
+                                .exp_dn_scale
+                                .as_ref()
+                                .map_or(std::ptr::null(), |b| b.as_ptr() as *const f32);
+
+                            if gp.exp_gu.qtype == QuantType::NVFP4 {
+                                unsafe {
+                                    check_tki(
+                                        (eng.tki.tki_nvfp4_mmvq_ids)(
+                                            gp.exp_gu.ptr(),
+                                            gp.exp_gu.expert_bytes,
+                                            gu_scale_ptr,
+                                            eng.sc.route_ids.as_ptr() as *const i32,
+                                            n_ids as i32,
+                                            meta.top_k as i32,
+                                            eng.sc.mlp_in.as_ptr() as *const f32,
+                                            0,
+                                            eng.sc.moe_gu.as_mut_ptr() as *mut f32,
+                                            d as i32,
+                                            (2 * meta.inter) as i32,
+                                            s as *mut c_void,
+                                        ),
+                                        "nvfp4_mmvq_ids gu",
+                                    )?;
+                                }
+                            } else {
+                                let qt = quant_type_to_tk(gp.exp_gu.qtype);
+                                let q8_row_bytes = (d / 32) * 36;
+                                unsafe {
+                                    (tk.tk_quantize_q8_1)(
+                                        ctx,
+                                        eng.sc.mlp_in.as_ptr() as *const f32,
+                                        eng.sc.xq.as_mut_ptr(),
+                                        d as i32,
+                                        n_tok as i32,
+                                        s as tk_stream,
+                                    );
+                                    // tk_mmvq_ids with x_per_id=false broadcasts x[0] across all n_ids;
+                                    // dispatch per token so each token's top_k experts read its own x[t].
+                                    for t in 0..n_tok {
+                                        let rc = (tk.tk_mmvq_ids)(
+                                            ctx,
+                                            qt,
+                                            gp.exp_gu.ptr(),
+                                            gp.exp_gu.expert_bytes,
+                                            (eng.sc.route_ids.as_ptr() as *const i32)
+                                                .add(t * meta.top_k),
+                                            meta.top_k as i32,
+                                            (eng.sc.xq.as_ptr() as *const u8).add(t * q8_row_bytes)
+                                                as *const c_void,
+                                            false,
+                                            (eng.sc.moe_gu.as_mut_ptr() as *mut f32)
+                                                .add(t * meta.top_k * 2 * meta.inter),
+                                            d as i32,
+                                            (2 * meta.inter) as i32,
+                                            std::ptr::null(),
+                                            std::ptr::null_mut(),
+                                            s as tk_stream,
+                                        );
+                                        if rc != TK_OK {
+                                            return Err(invalid(format!(
+                                                "tk_mmvq_ids gu failed: {rc}"
+                                            )));
+                                        }
+                                    }
+                                }
+                            }
+
                             unsafe {
-                                (tk.tk_quantize_q8_1)(
-                                    ctx,
-                                    eng.sc.mlp_in.as_ptr() as *const f32,
-                                    eng.sc.xq.as_mut_ptr(),
-                                    d as i32,
-                                    n_tok as i32,
-                                    s as tk_stream,
-                                );
-                                // tk_mmvq_ids with x_per_id=false broadcasts x[0] across all n_ids;
-                                // dispatch per token so each token's top_k experts read its own x[t].
-                                for t in 0..n_tok {
+                                check_tki(
+                                    (eng.tki.tki_situ_concat)(
+                                        eng.sc.moe_gu.as_ptr() as *const f32,
+                                        eng.sc.moe_act.as_mut_ptr() as *mut f32,
+                                        n_ids as i32,
+                                        meta.inter as i32,
+                                        meta.situ_beta,
+                                        meta.situ_lb,
+                                        s as *mut c_void,
+                                    ),
+                                    "situ_concat",
+                                )?;
+                            }
+
+                            if gp.exp_dn.qtype == QuantType::NVFP4 {
+                                unsafe {
+                                    check_tki(
+                                        (eng.tki.tki_nvfp4_mmvq_ids)(
+                                            gp.exp_dn.ptr(),
+                                            gp.exp_dn.expert_bytes,
+                                            dn_scale_ptr,
+                                            eng.sc.route_ids.as_ptr() as *const i32,
+                                            n_ids as i32,
+                                            1,
+                                            eng.sc.moe_act.as_ptr() as *const f32,
+                                            1,
+                                            eng.sc.moe_dn.as_mut_ptr() as *mut f32,
+                                            meta.inter as i32,
+                                            d as i32,
+                                            s as *mut c_void,
+                                        ),
+                                        "nvfp4_mmvq_ids dn",
+                                    )?;
+                                }
+                            } else {
+                                let qt = quant_type_to_tk(gp.exp_dn.qtype);
+                                unsafe {
+                                    (tk.tk_quantize_q8_1)(
+                                        ctx,
+                                        eng.sc.moe_act.as_ptr() as *const f32,
+                                        eng.sc.xq.as_mut_ptr(),
+                                        meta.inter as i32,
+                                        n_ids as i32,
+                                        s as tk_stream,
+                                    );
                                     let rc = (tk.tk_mmvq_ids)(
                                         ctx,
                                         qt,
-                                        gp.exp_gu.ptr(),
-                                        gp.exp_gu.expert_bytes,
-                                        (eng.sc.route_ids.as_ptr() as *const i32)
-                                            .add(t * meta.top_k),
-                                        meta.top_k as i32,
-                                        (eng.sc.xq.as_ptr() as *const u8).add(t * q8_row_bytes)
-                                            as *const c_void,
-                                        false,
-                                        (eng.sc.moe_gu.as_mut_ptr() as *mut f32)
-                                            .add(t * meta.top_k * 2 * meta.inter),
+                                        gp.exp_dn.ptr(),
+                                        gp.exp_dn.expert_bytes,
+                                        eng.sc.route_ids.as_ptr() as *const i32,
+                                        n_ids as i32,
+                                        eng.sc.xq.as_ptr(),
+                                        true,
+                                        eng.sc.moe_dn.as_mut_ptr() as *mut f32,
+                                        meta.inter as i32,
                                         d as i32,
-                                        (2 * meta.inter) as i32,
                                         std::ptr::null(),
                                         std::ptr::null_mut(),
                                         s as tk_stream,
                                     );
                                     if rc != TK_OK {
                                         return Err(invalid(format!(
-                                            "tk_mmvq_ids gu failed: {rc}"
+                                            "tk_mmvq_ids dn failed: {rc}"
                                         )));
                                     }
                                 }
                             }
-                        }
 
-                        unsafe {
-                            check_tki(
-                                (eng.tki.tki_situ_concat)(
-                                    eng.sc.moe_gu.as_ptr() as *const f32,
-                                    eng.sc.moe_act.as_mut_ptr() as *mut f32,
-                                    n_ids as i32,
-                                    meta.inter as i32,
-                                    meta.situ_beta,
-                                    meta.situ_lb,
-                                    s as *mut c_void,
-                                ),
-                                "situ_concat",
-                            )?;
-                        }
-
-                        if gp.exp_dn.qtype == QuantType::NVFP4 {
+                            // Weighted combine: moe_out[t] = sum_k route_w[t, k] * moe_dn[t*top_k + k]
                             unsafe {
-                                check_tki(
-                                    (eng.tki.tki_nvfp4_mmvq_ids)(
-                                        gp.exp_dn.ptr(),
-                                        gp.exp_dn.expert_bytes,
-                                        dn_scale_ptr,
-                                        eng.sc.route_ids.as_ptr() as *const i32,
-                                        n_ids as i32,
-                                        1,
-                                        eng.sc.moe_act.as_ptr() as *const f32,
-                                        1,
-                                        eng.sc.moe_dn.as_mut_ptr() as *mut f32,
-                                        meta.inter as i32,
-                                        d as i32,
-                                        s as *mut c_void,
-                                    ),
-                                    "nvfp4_mmvq_ids dn",
+                                hip_ok(
+                                    hipMemsetAsync(eng.sc.moe_out.as_mut_ptr(), 0, bytes_td, s),
+                                    "zero moe_out",
                                 )?;
-                            }
-                        } else {
-                            let qt = quant_type_to_tk(gp.exp_dn.qtype);
-                            unsafe {
-                                (tk.tk_quantize_q8_1)(
+                                let rc = (tk.tk_moe_combine_multi)(
                                     ctx,
-                                    eng.sc.moe_act.as_ptr() as *const f32,
-                                    eng.sc.xq.as_mut_ptr(),
-                                    meta.inter as i32,
-                                    n_ids as i32,
-                                    s as tk_stream,
-                                );
-                                let rc = (tk.tk_mmvq_ids)(
-                                    ctx,
-                                    qt,
-                                    gp.exp_dn.ptr(),
-                                    gp.exp_dn.expert_bytes,
-                                    eng.sc.route_ids.as_ptr() as *const i32,
-                                    n_ids as i32,
-                                    eng.sc.xq.as_ptr(),
-                                    true,
-                                    eng.sc.moe_dn.as_mut_ptr() as *mut f32,
-                                    meta.inter as i32,
-                                    d as i32,
+                                    eng.sc.moe_dn.as_ptr() as *const f32,
+                                    eng.sc.route_w.as_ptr() as *const f32,
                                     std::ptr::null(),
-                                    std::ptr::null_mut(),
+                                    eng.sc.moe_out.as_mut_ptr() as *mut f32,
+                                    d as i64,
+                                    meta.top_k as i32,
+                                    n_tok as i32,
                                     s as tk_stream,
                                 );
                                 if rc != TK_OK {
-                                    return Err(invalid(format!("tk_mmvq_ids dn failed: {rc}")));
+                                    return Err(invalid(format!(
+                                        "tk_moe_combine_multi failed: {rc}"
+                                    )));
                                 }
                             }
                         }
-
-                        // Weighted combine: moe_out[t] = sum_k route_w[t, k] * moe_dn[t*top_k + k]
-                        unsafe {
-                            hip_ok(
-                                hipMemsetAsync(eng.sc.moe_out.as_mut_ptr(), 0, bytes_td, s),
-                                "zero moe_out",
-                            )?;
-                            let rc = (tk.tk_moe_combine_multi)(
-                                ctx,
-                                eng.sc.moe_dn.as_ptr() as *const f32,
-                                eng.sc.route_w.as_ptr() as *const f32,
-                                std::ptr::null(),
-                                eng.sc.moe_out.as_mut_ptr() as *mut f32,
-                                d as i64,
-                                meta.top_k as i32,
-                                n_tok as i32,
-                                s as tk_stream,
-                            );
-                            if rc != TK_OK {
-                                return Err(invalid(format!("tk_moe_combine_multi failed: {rc}")));
-                            }
-                        }
-                    }
+                        Ok(())
+                    })();
                     if sparse_pinned_g {
-                        unsafe {
-                            let _ = hipStreamSynchronize(s);
-                        }
                         if let Some(ec) = eng.expert_cache.as_mut() {
                             ec.unpin_layer(2 * ip);
                             ec.unpin_layer(2 * ip + 1);
                         }
                     }
+                    gg_res?;
 
                     if prof {
                         if gp.exp_gu.qtype == QuantType::NVFP4 {

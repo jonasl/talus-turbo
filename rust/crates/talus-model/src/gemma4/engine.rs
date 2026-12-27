@@ -6636,8 +6636,9 @@ impl Gemma4Engine {
         if !dev_combine {
             unsafe { hip_sys::hipMemset(self.sc.eo.as_mut_ptr(), 0, (t * K_TOP_K * h * 4) as _) };
         }
+        let sparse_pair = self.model.layers[il].sparse_expert_pair;
         let mut sparse_pinned = false;
-        {
+        if let Some((gu_s, dn_s)) = sparse_pair {
             let mut ec_g = self.expert_cache.lock().unwrap();
             let mut es_g = self.expert_source.lock().unwrap();
             if let (Some(ec), Some(es)) = (ec_g.as_mut(), es_g.as_mut()) {
@@ -6667,14 +6668,14 @@ impl Gemma4Engine {
                 }
                 h_ids.sort_unstable();
                 h_ids.dedup();
-                ec.pin_layer(2 * il);
-                ec.pin_layer(2 * il + 1);
+                ec.pin_layer(gu_s);
+                ec.pin_layer(dn_s);
                 sparse_pinned = true;
-                let r_gu = ec.ensure_experts(2 * il, &h_ids, es);
-                let r_dn = r_gu.and_then(|_| ec.ensure_experts(2 * il + 1, &h_ids, es));
+                let r_gu = ec.ensure_experts(gu_s, &h_ids, es);
+                let r_dn = r_gu.and_then(|_| ec.ensure_experts(dn_s, &h_ids, es));
                 if let Err(err) = r_dn {
-                    ec.unpin_layer(2 * il);
-                    ec.unpin_layer(2 * il + 1);
+                    ec.unpin_layer(gu_s);
+                    ec.unpin_layer(dn_s);
                     return Err(invalid(err));
                 }
             }
@@ -6696,25 +6697,17 @@ impl Gemma4Engine {
         } else {
             self.experts_pertoken(il, t)
         };
-        let mut post_sync_err = None;
         if sparse_pinned {
-            let sy_rc = unsafe { hip_sys::hipStreamSynchronize(self.stream as _) };
-            if sy_rc != hip_sys::hipSuccess {
-                post_sync_err = Some(CoreError::HipError {
-                    code: sy_rc.0,
-                    message: "gemma4 sparse unpin hipStreamSynchronize".into(),
-                });
-            } else if let Ok(mut ec_g) = self.expert_cache.lock() {
-                if let Some(ec) = ec_g.as_mut() {
-                    ec.unpin_layer(2 * il);
-                    ec.unpin_layer(2 * il + 1);
+            if let Some((gu_s, dn_s)) = sparse_pair {
+                if let Ok(mut ec_g) = self.expert_cache.lock() {
+                    if let Some(ec) = ec_g.as_mut() {
+                        ec.unpin_layer(gu_s);
+                        ec.unpin_layer(dn_s);
+                    }
                 }
             }
         }
         exp_res?;
-        if let Some(err) = post_sync_err {
-            return Err(err);
-        }
         if ph_probe {
             unsafe { hip_sys::hipDeviceSynchronize() };
             eprintln!(

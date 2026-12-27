@@ -8,9 +8,8 @@
 //! monolithic-slab MoE kernels (`nemochonk`, `gemma4`, `inkling2`).
 
 use std::ffi::c_void;
-use std::time::Instant;
 
-use hip_sys::{hipMemcpy, hipMemcpyHostToDevice, hipSuccess};
+use hip_sys::{hipDeviceSynchronize, hipMemcpy, hipMemcpyHostToDevice, hipSuccess};
 use talus_hip::vmm::{free_chunk, granularity, VmmRange};
 
 use crate::expert_cache::EvictReport;
@@ -64,12 +63,13 @@ impl ExpertIoMode {
 /// Target residency mode for `--expert-cache`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ExpertCacheMode {
-    /// Default: reserve VA for experts and dynamically map physical 2 MiB VMM chunks up to
-    /// `MemAvailable - min_free_mib` (near-full residency when unloaded; cold eviction under pressure).
+    /// Default: disable dynamic expert caching (eager full-weight load) so decode graphs,
+    /// grouped MMQ prefill, and pipelined MoE execution have zero overhead unless opted in.
     #[default]
-    Auto,
-    /// Disable dynamic expert caching (eager full-weight load).
     Off,
+    /// Reserve VA for experts and dynamically map physical 2 MiB VMM chunks up to
+    /// `MemAvailable - min_free_mib` (near-full residency when unloaded; cold eviction under pressure).
+    Auto,
     /// Explicit maximum resident expert slot cap.
     Slots(usize),
 }
@@ -121,7 +121,7 @@ pub struct ExpertCacheConfig {
 impl Default for ExpertCacheConfig {
     fn default() -> Self {
         Self {
-            mode: ExpertCacheMode::Auto,
+            mode: ExpertCacheMode::Off,
             evict: true,
             io: ExpertIoMode::Auto,
             min_free_mib: DEFAULT_EXPERT_MIN_FREE_MIB,
@@ -132,7 +132,7 @@ impl Default for ExpertCacheConfig {
 }
 
 impl ExpertCacheConfig {
-    /// Reads optional environment overrides over unified defaults (`--expert-cache auto`,
+    /// Reads optional environment overrides over unified defaults (`--expert-cache off`,
     /// `--expert-evict`, `--expert-io auto`, `--expert-min-free-mib 4096`).
     pub fn from_env() -> Self {
         let mut cfg = Self::default();
@@ -292,7 +292,6 @@ struct SparseLayer {
     chunk_refs: Vec<i32>,
     resident: Vec<bool>,
     stamps: Vec<u64>,
-    last_used: Instant,
     pins: i32,
 }
 
@@ -427,7 +426,6 @@ impl SparseVmmExpertCache {
         if gran == 0 {
             return Err("SparseVmmExpertCache: HIP VMM unavailable on this device".into());
         }
-        let now = Instant::now();
         let mut layers = Vec::with_capacity(layer_specs.len());
         let mut max_blob = 0usize;
         for (total_bytes, spans) in layer_specs {
@@ -453,7 +451,6 @@ impl SparseVmmExpertCache {
                 chunk_refs: vec![0; n_chunks],
                 resident: vec![false; n_experts],
                 stamps: vec![0; n_experts],
-                last_used: now,
                 pins: 0,
             });
         }
@@ -547,7 +544,6 @@ impl SparseVmmExpertCache {
                 let st = self.next_stamp();
                 let l = &mut self.layers[layer];
                 l.stamps[e] = st;
-                l.last_used = Instant::now();
                 self.hits += 1;
                 continue;
             }
@@ -557,13 +553,16 @@ impl SparseVmmExpertCache {
                 self.staging.resize(blob_len, 0);
             }
             source.read_into(layer, e, &mut self.staging[..blob_len])?;
+            if let ExpertCacheMode::Slots(cap) = self.config.mode {
+                self.enforce_slot_cap(cap.saturating_sub(1));
+            }
             let need_bytes = self.layers[layer].unmapped_bytes_for_expert(e);
             if need_bytes > 0 {
                 self.enforce_min_free(need_bytes);
             }
             self.layers[layer].map_expert(e)?;
-            let (exp_off, exp_len) = self.layers[layer].expert_byte_span(e);
-            let copy_len = blob_len.min(exp_len as usize);
+            let (exp_off, exp_end) = self.layers[layer].expert_byte_span(e);
+            let copy_len = blob_len.min((exp_end.saturating_sub(exp_off)) as usize);
             let dst = unsafe {
                 self.layers[layer]
                     .vmm
@@ -588,24 +587,23 @@ impl SparseVmmExpertCache {
             let st = self.next_stamp();
             let l = &mut self.layers[layer];
             l.stamps[e] = st;
-            l.last_used = Instant::now();
             loaded += 1;
         }
         Ok(loaded)
     }
 
-    /// Evicts coldest unpinned experts across all layers in LRU + chunk-grouped order until
-    /// `freed >= target_bytes`, never dropping total resident experts below `config.min_slots`.
-    pub fn evict_coldest(&mut self, target_bytes: u64) -> EvictReport {
-        if !self.config.evict {
-            return EvictReport::default();
-        }
-        let before: u64 = self.layers.iter().map(SparseLayer::mapped_bytes).sum();
+    /// Evicts coldest unpinned experts until total resident experts `<= max_resident`
+    /// (still honoring `config.min_slots`). Used to enforce [`ExpertCacheMode::Slots`].
+    fn enforce_slot_cap(&mut self, max_resident: usize) -> EvictReport {
+        let floor_slots = max_resident.max(self.config.min_slots);
         let mut resident_total: usize = self
             .layers
             .iter()
             .map(|l| l.resident.iter().filter(|&&r| r).count())
             .sum();
+        if resident_total <= floor_slots {
+            return EvictReport::default();
+        }
         let mut cands: Vec<(u64, usize, usize)> = Vec::new();
         for (li, l) in self.layers.iter().enumerate() {
             if l.pins > 0 {
@@ -617,29 +615,87 @@ impl SparseVmmExpertCache {
                 }
             }
         }
+        if cands.is_empty() {
+            return EvictReport::default();
+        }
+        cands.sort_unstable();
+        if self.layers.iter().any(|l| !l.vmm.base().is_null()) {
+            unsafe {
+                let _ = hipDeviceSynchronize();
+            }
+        }
+        let mut report = EvictReport::default();
+        for (_, li, ei) in cands {
+            if resident_total <= floor_slots {
+                break;
+            }
+            let unmapped = self.layers[li].unmap_expert(ei);
+            let bytes = (unmapped as u64).saturating_mul(self.layers[li].gran as u64);
+            resident_total -= 1;
+            self.evictions += 1;
+            report.slots += 1;
+            report.chunks_unmapped += unmapped;
+            report.bytes = report.bytes.saturating_add(bytes);
+        }
+        report
+    }
+
+    /// Evicts coldest unpinned experts across all layers in LRU + chunk-grouped order until
+    /// `freed >= target_bytes`, never dropping total resident experts below `config.min_slots`.
+    pub fn evict_coldest(&mut self, target_bytes: u64) -> EvictReport {
+        if !self.config.evict {
+            return EvictReport::default();
+        }
+        let mut resident_total: usize = self
+            .layers
+            .iter()
+            .map(|l| l.resident.iter().filter(|&&r| r).count())
+            .sum();
+        if resident_total <= self.config.min_slots {
+            return EvictReport::default();
+        }
+        let mut cands: Vec<(u64, usize, usize)> = Vec::new();
+        for (li, l) in self.layers.iter().enumerate() {
+            if l.pins > 0 {
+                continue;
+            }
+            for (ei, &res) in l.resident.iter().enumerate() {
+                if res {
+                    cands.push((l.stamps[ei], li, ei));
+                }
+            }
+        }
+        if cands.is_empty() {
+            return EvictReport::default();
+        }
         // Coldest first; tie-break by (layer, expert) so adjacent experts sharing a 2 MiB VMM
         // chunk unmap together.
         cands.sort_unstable();
+
+        // Drain in-flight GPU work before unmapping real VMM chunks so no prior layer's async
+        // MoE kernel can touch a chunk freed during eviction.
+        if self.layers.iter().any(|l| !l.vmm.base().is_null()) {
+            unsafe {
+                let _ = hipDeviceSynchronize();
+            }
+        }
 
         let mut report = EvictReport::default();
         for (_, li, ei) in cands {
             if resident_total <= self.config.min_slots {
                 break;
             }
-            if target_bytes > 0 {
-                let cur: u64 = self.layers.iter().map(SparseLayer::mapped_bytes).sum();
-                if before.saturating_sub(cur) >= target_bytes {
-                    break;
-                }
+            if target_bytes > 0 && report.bytes >= target_bytes {
+                break;
             }
             let unmapped = self.layers[li].unmap_expert(ei);
+            let bytes = (unmapped as u64).saturating_mul(self.layers[li].gran as u64);
             resident_total -= 1;
             self.evictions += 1;
             report.slots += 1;
             report.chunks_unmapped += unmapped;
+            report.bytes = report.bytes.saturating_add(bytes);
         }
-        let after: u64 = self.layers.iter().map(SparseLayer::mapped_bytes).sum();
-        report.bytes = before.saturating_sub(after);
         report
     }
 
@@ -1124,7 +1180,7 @@ mod tests {
     #[test]
     fn parse_expert_cache_args_defaults_and_round_trips() {
         let def = ExpertCacheConfig::default();
-        assert_eq!(def.mode, ExpertCacheMode::Auto);
+        assert_eq!(def.mode, ExpertCacheMode::Off);
         assert!(def.evict);
         assert_eq!(def.io, ExpertIoMode::Auto);
         assert_eq!(def.min_free_mib, DEFAULT_EXPERT_MIN_FREE_MIB);
@@ -1189,7 +1245,6 @@ mod tests {
             chunk_refs: vec![2],
             resident: vec![true, true],
             stamps: vec![1, 2],
-            last_used: Instant::now(),
             pins: 0,
         };
         assert_eq!(l.mapped_bytes(), 2 << 20);
@@ -1210,7 +1265,6 @@ mod tests {
             chunk_refs: vec![1, 1],
             resident: vec![true, true],
             stamps: vec![stamp0, stamp1],
-            last_used: Instant::now(),
             pins,
         };
         let cfg = ExpertCacheConfig {
@@ -1244,6 +1298,44 @@ mod tests {
         assert_eq!(rep.bytes, 4 << 20);
         // Layer 0 evicted; pinned layer 1 untouched.
         assert!(!cache.layers[0].resident[0] && !cache.layers[0].resident[1]);
+        assert!(cache.layers[1].resident[0] && cache.layers[1].resident[1]);
+    }
+
+    #[test]
+    fn enforce_slot_cap_evicts_coldest_unpinned_to_target() {
+        let gran = 2usize << 20;
+        let mk_layer = |stamp0: u64, stamp1: u64, pins: i32| SparseLayer {
+            n_experts: 2,
+            spans: vec![(0, gran as u64), (gran as u64, gran as u64)],
+            stride: gran,
+            vmm: VmmRange::default(),
+            gran,
+            chunk_refs: vec![1, 1],
+            resident: vec![true, true],
+            stamps: vec![stamp0, stamp1],
+            pins,
+        };
+        let cfg = ExpertCacheConfig {
+            mode: ExpertCacheMode::Slots(3),
+            min_slots: 1,
+            evict: true,
+            ..ExpertCacheConfig::default()
+        };
+        let mut cache = SparseVmmExpertCache {
+            layers: vec![mk_layer(5, 30, 0), mk_layer(1, 2, 1)],
+            config: cfg,
+            mem_probe: Box::new(crate::probe::MockMemProbe::new(1 << 30)),
+            stamp_clock: 50,
+            hits: 0,
+            misses: 0,
+            evictions: 0,
+            staging: Vec::new(),
+        };
+        // 4 resident -> enforce_slot_cap(3) evicts only coldest unpinned (layer 0, expert 0).
+        let rep = cache.enforce_slot_cap(3);
+        assert_eq!(rep.slots, 1);
+        assert_eq!(rep.bytes, gran as u64);
+        assert!(!cache.layers[0].resident[0] && cache.layers[0].resident[1]);
         assert!(cache.layers[1].resident[0] && cache.layers[1].resident[1]);
     }
 

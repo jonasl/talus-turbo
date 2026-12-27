@@ -4673,7 +4673,26 @@ impl NemochonkEngine {
         } else {
             1
         };
-        let mut sparse_pinned_pair: Option<usize> = None;
+        struct SparsePinGuard<'a> {
+            cache: &'a std::sync::Mutex<Option<talus_mem::SparseVmmExpertCache>>,
+            pair: Option<usize>,
+        }
+        impl Drop for SparsePinGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(pair_idx) = self.pair {
+                    if let Ok(mut ec_g) = self.cache.lock() {
+                        if let Some(ec) = ec_g.as_mut() {
+                            ec.unpin_layer(2 * pair_idx);
+                            ec.unpin_layer(2 * pair_idx + 1);
+                        }
+                    }
+                }
+            }
+        }
+        let mut _sparse_pin = SparsePinGuard {
+            cache: &self.expert_cache,
+            pair: None,
+        };
         if let Some(pair_idx) = sparse_pair_idx {
             let mut ec_g = self.expert_cache.lock().unwrap();
             let mut es_g = self.expert_source.lock().unwrap();
@@ -4700,12 +4719,10 @@ impl NemochonkEngine {
                 h_ids.dedup();
                 ec.pin_layer(2 * pair_idx);
                 ec.pin_layer(2 * pair_idx + 1);
-                sparse_pinned_pair = Some(pair_idx);
+                _sparse_pin.pair = Some(pair_idx);
                 let r_up = ec.ensure_experts(2 * pair_idx, &h_ids, es);
                 let r_dn = r_up.and_then(|_| ec.ensure_experts(2 * pair_idx + 1, &h_ids, es));
                 if let Err(err) = r_dn {
-                    ec.unpin_layer(2 * pair_idx);
-                    ec.unpin_layer(2 * pair_idx + 1);
                     return Err(CoreError::InvalidArgument { reason: err });
                 }
             }
@@ -4789,15 +4806,7 @@ impl NemochonkEngine {
             },
             "tkn_mxfp4_ids_matvec_q8 down",
         )?;
-        if let Some(pair_idx) = sparse_pinned_pair {
-            let _ = unsafe { hip_sys::hipStreamSynchronize(self.stream) };
-            if let Ok(mut ec_g) = self.expert_cache.lock() {
-                if let Some(ec) = ec_g.as_mut() {
-                    ec.unpin_layer(2 * pair_idx);
-                    ec.unpin_layer(2 * pair_idx + 1);
-                }
-            }
-        }
+        drop(_sparse_pin);
         self.prof_mark(PF_B_MOE_MX_DN);
         // For T > 2048 hybrid split: run shared expert tail [t0_n..t] on GPU while NPU finishes [0..t0_n]!
         if npu_shexp_active {

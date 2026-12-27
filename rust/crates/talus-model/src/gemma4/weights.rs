@@ -359,6 +359,8 @@ pub struct Gemma4Layer {
     pub exp_gate_up: DevTensor,
     /// `[n_experts, n_embd, n_ffn_expert]`.
     pub exp_down: DevTensor,
+    /// `(gate_up_layer, down_layer)` indices in [`talus_mem::SparseVmmExpertCache`] when sparse-backed.
+    pub sparse_expert_pair: Option<(usize, usize)>,
 }
 
 /// Target-model device catalog.
@@ -846,6 +848,7 @@ impl Gemma4Model {
                 per_expert_scale: per_expert_scale.into_boxed_slice(),
                 exp_gate_up: gate_up,
                 exp_down,
+                sparse_expert_pair: None,
             });
             // Upload the folded router after constructing its DevTensor slot.
             let l = layers.last_mut().unwrap();
@@ -915,6 +918,7 @@ impl Gemma4Model {
             for (il, gu_s, dn_s) in sparse_layer_ids {
                 layers[il].exp_gate_up.dev = sc.layer_base(gu_s) as *mut c_void;
                 layers[il].exp_down.dev = sc.layer_base(dn_s) as *mut c_void;
+                layers[il].sparse_expert_pair = Some((gu_s, dn_s));
             }
             eprintln!(
                 "gemma4: sparse VMM expert cache active ({} expert tensors, io={})",

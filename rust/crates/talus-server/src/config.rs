@@ -675,6 +675,8 @@ impl ServerConfig {
                 }
                 if exp.evict {
                     push_engine_flag(&mut self.engine_args, "--expert-evict", None);
+                } else {
+                    push_engine_flag(&mut self.engine_args, "--no-expert-evict", None);
                 }
                 if let Some(p) = &exp.profile {
                     push_engine_flag(&mut self.engine_args, "--expert-profile", Some(p.clone()));
@@ -723,6 +725,8 @@ impl ServerConfig {
                 }
                 if cache.async_park {
                     push_engine_flag(&mut self.engine_args, "--conversation-cache-async", None);
+                } else {
+                    push_engine_flag(&mut self.engine_args, "--no-conversation-cache-async", None);
                 }
             }
             push_engine_env(
