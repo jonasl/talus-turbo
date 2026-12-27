@@ -187,6 +187,8 @@ pub struct Q4CliOptions {
     pub conversation_cache_min_tokens: i64,
     /// Unified RAM+disk+async conversation cache config parsed via `talus_state::parse_conv_cache_arg`.
     pub conv_cache_config: talus_state::ConvCacheCliConfig,
+    /// Unified MoE expert cache config parsed via `talus_mem::parse_expert_cache_arg`.
+    pub expert_cache_config: talus_mem::ExpertCacheConfig,
     pub memory_limit_mib: i64,
     pub session_min_free_mib: i64,
     pub session_save_reclaim: bool,
@@ -380,6 +382,7 @@ impl Default for Q4CliOptions {
             conversation_cache_min_free_mib: 2560,
             conversation_cache_min_tokens: 0,
             conv_cache_config: talus_state::ConvCacheCliConfig::from_env(),
+            expert_cache_config: talus_mem::ExpertCacheConfig::from_env(),
             memory_limit_mib: -1,
             session_min_free_mib: 4096,
             session_save_reclaim: false,
@@ -460,6 +463,26 @@ impl Q4CliOptions {
 
         let argv_owned: Vec<String> = argv.iter().map(|s| s.as_ref().to_string()).collect();
         while i < argv.len() {
+            if talus_mem::parse_expert_cache_arg(
+                "talus generate",
+                &argv_owned,
+                &mut i,
+                &mut o.expert_cache_config,
+            )
+            .map_err(|e| (2, e))?
+            {
+                o.expert_cache = match o.expert_cache_config.mode {
+                    talus_mem::ExpertCacheMode::Off => 0,
+                    talus_mem::ExpertCacheMode::Auto => -1,
+                    talus_mem::ExpertCacheMode::Slots(n) => n.min(i32::MAX as usize) as i32,
+                };
+                o.expert_evict = o.expert_cache_config.evict;
+                if let Some(ref p) = o.expert_cache_config.profile {
+                    o.expert_profile = p.clone();
+                }
+                i += 1;
+                continue;
+            }
             if talus_state::parse_conv_cache_arg(
                 "talus generate",
                 &argv_owned,
@@ -646,10 +669,6 @@ impl Q4CliOptions {
                 "--no-ple-prefetch" => o.no_ple_prefetch = true,
                 "--coupled-draft" => o.coupled_draft = true,
                 "--no-coupled-draft" => o.coupled_draft = false,
-                "--expert-cache" => {
-                    let v = next(&mut i, "--expert-cache")?;
-                    o.expert_cache = if v == "auto" { -1 } else { c_atoll(&v) as i32 };
-                }
                 "--expert-cache-device1" | "--expert-cache-device2" | "--expert-cache-device3" => {
                     let r = (a.as_bytes().last().copied().unwrap_or(b'1') - b'1') as usize;
                     let v = next(&mut i, a)?;
@@ -914,8 +933,6 @@ impl Q4CliOptions {
                 "--adapt-swaps" => o.adapt_swaps = c_atoll(&next(&mut i, "--adapt-swaps")?) as i32,
                 "--expert-cache-cpu-order" => o.expert_cache_cpu_order = true,
                 "--expert-cache-per-layer" => o.expert_cache_per_layer = true,
-                "--expert-evict" => o.expert_evict = true,
-                "--no-expert-evict" => o.expert_evict = false,
                 "--vram-reserve-mib" => {
                     o.vram_reserve_mib = c_atoll(&next(&mut i, "--vram-reserve-mib")?) as i32;
                     o.vram_reserve_given = true;
@@ -932,7 +949,6 @@ impl Q4CliOptions {
                     o.peer_prefill_rows = c_atoll(&next(&mut i, "--peer-prefill-rows")?)
                 }
                 "--no-hit-poke" => o.no_hit_poke = true,
-                "--expert-profile" => o.expert_profile = next(&mut i, "--expert-profile")?,
                 "--expert-profile-save" => {
                     o.expert_profile_save = next(&mut i, "--expert-profile-save")?
                 }

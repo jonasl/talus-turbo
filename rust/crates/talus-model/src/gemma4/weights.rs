@@ -361,6 +361,67 @@ pub struct Gemma4Layer {
     pub exp_down: DevTensor,
     /// `(gate_up_layer, down_layer)` indices in [`talus_mem::SparseVmmExpertCache`] when sparse-backed.
     pub sparse_expert_pair: Option<(usize, usize)>,
+    /// Optional K-padded down-projection layer index in [`talus_mem::SparseVmmExpertCache`] for
+    /// grouped MMQ prefill when `n_ffn_expert % 256 != 0` (`n_ffn_expert % 32 == 0`).
+    pub sparse_dn_pad: Option<usize>,
+}
+
+/// File-backed [`talus_mem::ExpertSource`] for Gemma-4 supporting on-fault row K-padding
+/// (`n_ffn_expert -> ceil_256(n_ffn_expert)`) for grouped MMQ prefill without eager VRAM duplication.
+pub struct Gemma4ExpertSource {
+    inner: talus_mem::FileExpertSource,
+    /// Per-layer optional `(n_rows, row_orig_bytes, row_pad_bytes)` K-pad descriptor.
+    kpad: Vec<Option<(usize, usize, usize)>>,
+    raw_buf: Vec<u8>,
+}
+
+impl talus_mem::ExpertSource for Gemma4ExpertSource {
+    fn n_layers(&self) -> usize {
+        self.inner.n_layers()
+    }
+
+    fn n_experts(&self) -> usize {
+        self.inner.n_experts()
+    }
+
+    fn blob_bytes(&self, layer: usize, expert: usize) -> usize {
+        if let Some((n_rows, _, row_pad)) = self.kpad.get(layer).copied().flatten() {
+            n_rows.saturating_mul(row_pad)
+        } else {
+            self.inner.blob_bytes(layer, expert)
+        }
+    }
+
+    fn read_into(
+        &mut self,
+        layer: usize,
+        expert: usize,
+        dst: &mut [u8],
+    ) -> std::result::Result<(), String> {
+        let Some((n_rows, row_orig, row_pad)) = self.kpad.get(layer).copied().flatten() else {
+            return self.inner.read_into(layer, expert, dst);
+        };
+        let raw_len = n_rows.saturating_mul(row_orig);
+        let pad_len = n_rows.saturating_mul(row_pad);
+        if dst.len() < pad_len {
+            return Err(format!(
+                "Gemma4ExpertSource: buffer {} < padded blob {pad_len}",
+                dst.len()
+            ));
+        }
+        if self.raw_buf.len() < raw_len {
+            self.raw_buf.resize(raw_len, 0);
+        }
+        self.inner
+            .read_into(layer, expert, &mut self.raw_buf[..raw_len])?;
+        dst[..pad_len].fill(0);
+        for r in 0..n_rows {
+            let s = r * row_orig;
+            let d = r * row_pad;
+            dst[d..d + row_orig].copy_from_slice(&self.raw_buf[s..s + row_orig]);
+        }
+        Ok(())
+    }
 }
 
 /// Target-model device catalog.
@@ -451,7 +512,7 @@ impl Gemma4Model {
     ) -> Result<(
         Self,
         Option<talus_mem::SparseVmmExpertCache>,
-        Option<talus_mem::FileExpertSource>,
+        Option<Gemma4ExpertSource>,
     )> {
         let file = GgufFile::open(path)?;
         let mut meta = Gemma4Meta::from_gguf(&file)?;
@@ -560,10 +621,11 @@ impl Gemma4Model {
         let n_e = meta.n_experts;
         let mut sparse_specs: Vec<(usize, usize)> = Vec::new();
         let mut sparse_layout: Vec<(u64, usize, usize)> = Vec::new();
+        let mut sparse_kpad: Vec<Option<(usize, usize, usize)>> = Vec::new();
         let want_sparse = expert_cfg.mode != talus_mem::ExpertCacheMode::Off
             && talus_hip::vmm::available()
             && file.path().is_some();
-        let mut sparse_layer_ids: Vec<(usize, usize, usize)> = Vec::new();
+        let mut sparse_layer_ids: Vec<(usize, usize, usize, Option<usize>)> = Vec::new();
         let describe_sparse_exp = |name: &str,
                                    scale_name: Option<&str>|
          -> Result<Option<(DevTensor, u64, usize, usize)>> {
@@ -665,10 +727,29 @@ impl Gemma4Model {
                     let gu_s = sparse_specs.len();
                     sparse_specs.push((gn, gb));
                     sparse_layout.push((go, gn, gb));
+                    sparse_kpad.push(None);
                     let dn_s = sparse_specs.len();
                     sparse_specs.push((dn_n, db));
                     sparse_layout.push((doff, dn_n, db));
-                    sparse_layer_ids.push((il, gu_s, dn_s));
+                    sparse_kpad.push(None);
+                    let f = meta.n_ffn_expert;
+                    let h = meta.n_embd;
+                    let dn_pad_s =
+                        if f % 256 != 0 && f % 32 == 0 && h > 0 && db % (h * (f / 32)) == 0 {
+                            let dn_kpad = f.div_ceil(256) * 256;
+                            let blk = db / (h * (f / 32));
+                            let row_orig = (f / 32) * blk;
+                            let row_pad = (dn_kpad / 32) * blk;
+                            let pad_eb = h * row_pad;
+                            let ps = sparse_specs.len();
+                            sparse_specs.push((dn_n, pad_eb));
+                            sparse_layout.push((doff, dn_n, db));
+                            sparse_kpad.push(Some((h, row_orig, row_pad)));
+                            Some(ps)
+                        } else {
+                            None
+                        };
+                    sparse_layer_ids.push((il, gu_s, dn_s, dn_pad_s));
                     (gu, dn)
                 } else {
                     (
@@ -849,6 +930,7 @@ impl Gemma4Model {
                 exp_gate_up: gate_up,
                 exp_down,
                 sparse_expert_pair: None,
+                sparse_dn_pad: None,
             });
             // Upload the folded router after constructing its DevTensor slot.
             let l = layers.last_mut().unwrap();
@@ -909,16 +991,22 @@ impl Gemma4Model {
         let (expert_cache, expert_source) = if want_sparse && !sparse_specs.is_empty() {
             let sc = talus_mem::SparseVmmExpertCache::open(expert_cfg.clone(), &sparse_specs)
                 .map_err(invalid)?;
-            let es = talus_mem::FileExpertSource::open(
+            let inner = talus_mem::FileExpertSource::open(
                 file.path().unwrap(),
                 sparse_layout,
                 expert_cfg.io,
             )
             .map_err(invalid)?;
-            for (il, gu_s, dn_s) in sparse_layer_ids {
+            let es = Gemma4ExpertSource {
+                inner,
+                kpad: sparse_kpad,
+                raw_buf: Vec::new(),
+            };
+            for (il, gu_s, dn_s, dn_pad_s) in sparse_layer_ids {
                 layers[il].exp_gate_up.dev = sc.layer_base(gu_s) as *mut c_void;
                 layers[il].exp_down.dev = sc.layer_base(dn_s) as *mut c_void;
                 layers[il].sparse_expert_pair = Some((gu_s, dn_s));
+                layers[il].sparse_dn_pad = dn_pad_s;
             }
             eprintln!(
                 "gemma4: sparse VMM expert cache active ({} expert tensors, io={})",

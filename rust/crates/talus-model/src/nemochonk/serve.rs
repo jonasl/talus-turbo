@@ -3137,7 +3137,10 @@ impl EngineCore for NemochonkCore<'_> {
                         let rel = self.core.eng.shrink_expert_cache(rem);
                         out.freed_bytes = out.freed_bytes.saturating_add(rel);
                     }
-                    ShedClass::DecodeGraphs | ShedClass::PromptSnapshots => {}
+                    ShedClass::DecodeGraphs => {
+                        self.core.eng.drop_graphs();
+                    }
+                    ShedClass::PromptSnapshots => {}
                 }
             }
         }

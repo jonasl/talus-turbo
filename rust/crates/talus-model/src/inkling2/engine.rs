@@ -1227,9 +1227,8 @@ impl Inkling2Engine {
         unsafe {
             check_tki((tki.tki_blas_create)(&mut blas_handle), "tki_blas_create")?;
         }
-        let use_graphs = expert_cache.is_none()
-            && !std::env::var_os("TALUS_INKLING2_GRAPH")
-                .is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off"));
+        let use_graphs = !std::env::var_os("TALUS_INKLING2_GRAPH")
+            .is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off"));
         let dspark = if let Some(ref dp) = opts.dspark_path {
             if is_feag3_weights(dp) {
                 if !weights.is_fv51() {
@@ -1337,12 +1336,27 @@ impl Inkling2Engine {
             .unwrap_or_default()
     }
 
+    /// True when HIP decode/verify graphs may safely capture and replay: either expert caching is
+    /// off, or every expert across all layers is currently mapped in VMM (zero host sync needed).
+    #[inline]
+    fn graphs_allowed(&self) -> bool {
+        self.use_graphs
+            && self
+                .expert_cache
+                .as_ref()
+                .is_none_or(talus_mem::SparseVmmExpertCache::all_resident)
+    }
+
     /// Reclaims up to `target_bytes` of cold unpinned VMM expert chunks (`ShedClass::ExpertCache`).
     pub fn shrink_expert_cache(&mut self, target_bytes: u64) -> u64 {
         let Some(ref mut ec) = self.expert_cache else {
             return 0;
         };
         let rep = ec.evict_coldest(target_bytes);
+        if rep.slots > 0 {
+            // Unmapped VMM chunks invalidate any captured decode/verify graph.
+            self.drop_graphs();
+        }
         rep.bytes
     }
 
@@ -2306,7 +2320,7 @@ impl Inkling2Engine {
         }
         self.upload_decode_tables(slot_ids)?;
 
-        if self.use_graphs {
+        if self.graphs_allowed() {
             if let Some(&exec) = self.decode_graphs.get(&b_len) {
                 unsafe {
                     hip_ok(hipGraphLaunch(exec, self.stream), "hipGraphLaunch decode")?;
@@ -3011,7 +3025,7 @@ impl Inkling2Engine {
                 "h2d verify pos_dev",
             )?;
         }
-        if self.use_graphs {
+        if self.graphs_allowed() {
             let key = (slot, m);
             if let Some(&exec) = self.verify_graphs.get(&key) {
                 unsafe {
@@ -3258,7 +3272,7 @@ impl Inkling2Engine {
             )?;
         }
 
-        if self.use_graphs {
+        if self.graphs_allowed() {
             let key = (slot, m);
             if let Some(&exec) = self.verify_tree_graphs.get(&key) {
                 unsafe {
@@ -5035,31 +5049,33 @@ impl Inkling2Engine {
                     if let (Some(ec), Some(es)) =
                         (eng.expert_cache.as_mut(), eng.expert_source.as_mut())
                     {
-                        let mut h_ids = vec![0i32; n_ids];
-                        unsafe {
-                            hip_ok(
-                                hipMemcpyAsync(
-                                    h_ids.as_mut_ptr() as *mut c_void,
-                                    eng.sc.route_ids.as_ptr(),
-                                    n_ids * 4,
-                                    hipMemcpyDeviceToHost,
-                                    s,
-                                ),
-                                "fv51 sparse route_ids D2H",
-                            )?;
-                            hip_ok(hipStreamSynchronize(s), "fv51 sparse route_ids sync")?;
-                        }
-                        h_ids.sort_unstable();
-                        h_ids.dedup();
-                        ec.pin_layer(2 * ip);
-                        ec.pin_layer(2 * ip + 1);
-                        sparse_pinned = true;
-                        let r_gu = ec.ensure_experts(2 * ip, &h_ids, es);
-                        let r_dn = r_gu.and_then(|_| ec.ensure_experts(2 * ip + 1, &h_ids, es));
-                        if let Err(err) = r_dn {
-                            ec.unpin_layer(2 * ip);
-                            ec.unpin_layer(2 * ip + 1);
-                            return Err(invalid(err));
+                        if !ec.layer_all_resident(2 * ip) || !ec.layer_all_resident(2 * ip + 1) {
+                            let mut h_ids = vec![0i32; n_ids];
+                            unsafe {
+                                hip_ok(
+                                    hipMemcpyAsync(
+                                        h_ids.as_mut_ptr() as *mut c_void,
+                                        eng.sc.route_ids.as_ptr(),
+                                        n_ids * 4,
+                                        hipMemcpyDeviceToHost,
+                                        s,
+                                    ),
+                                    "fv51 sparse route_ids D2H",
+                                )?;
+                                hip_ok(hipStreamSynchronize(s), "fv51 sparse route_ids sync")?;
+                            }
+                            h_ids.sort_unstable();
+                            h_ids.dedup();
+                            ec.pin_layer(2 * ip);
+                            ec.pin_layer(2 * ip + 1);
+                            sparse_pinned = true;
+                            let r_gu = ec.ensure_experts(2 * ip, &h_ids, es);
+                            let r_dn = r_gu.and_then(|_| ec.ensure_experts(2 * ip + 1, &h_ids, es));
+                            if let Err(err) = r_dn {
+                                ec.unpin_layer(2 * ip);
+                                ec.unpin_layer(2 * ip + 1);
+                                return Err(invalid(err));
+                            }
                         }
                     }
                     let fv = eng.weights.fv51().unwrap();
@@ -5486,31 +5502,33 @@ impl Inkling2Engine {
                     if let (Some(ec), Some(es)) =
                         (eng.expert_cache.as_mut(), eng.expert_source.as_mut())
                     {
-                        let mut h_ids = vec![0i32; n_ids];
-                        unsafe {
-                            hip_ok(
-                                hipMemcpyAsync(
-                                    h_ids.as_mut_ptr() as *mut c_void,
-                                    eng.sc.route_ids.as_ptr(),
-                                    n_ids * 4,
-                                    hipMemcpyDeviceToHost,
-                                    s,
-                                ),
-                                "gguf sparse route_ids D2H",
-                            )?;
-                            hip_ok(hipStreamSynchronize(s), "gguf sparse route_ids sync")?;
-                        }
-                        h_ids.sort_unstable();
-                        h_ids.dedup();
-                        ec.pin_layer(2 * ip);
-                        ec.pin_layer(2 * ip + 1);
-                        sparse_pinned_g = true;
-                        let r_gu = ec.ensure_experts(2 * ip, &h_ids, es);
-                        let r_dn = r_gu.and_then(|_| ec.ensure_experts(2 * ip + 1, &h_ids, es));
-                        if let Err(err) = r_dn {
-                            ec.unpin_layer(2 * ip);
-                            ec.unpin_layer(2 * ip + 1);
-                            return Err(invalid(err));
+                        if !ec.layer_all_resident(2 * ip) || !ec.layer_all_resident(2 * ip + 1) {
+                            let mut h_ids = vec![0i32; n_ids];
+                            unsafe {
+                                hip_ok(
+                                    hipMemcpyAsync(
+                                        h_ids.as_mut_ptr() as *mut c_void,
+                                        eng.sc.route_ids.as_ptr(),
+                                        n_ids * 4,
+                                        hipMemcpyDeviceToHost,
+                                        s,
+                                    ),
+                                    "gguf sparse route_ids D2H",
+                                )?;
+                                hip_ok(hipStreamSynchronize(s), "gguf sparse route_ids sync")?;
+                            }
+                            h_ids.sort_unstable();
+                            h_ids.dedup();
+                            ec.pin_layer(2 * ip);
+                            ec.pin_layer(2 * ip + 1);
+                            sparse_pinned_g = true;
+                            let r_gu = ec.ensure_experts(2 * ip, &h_ids, es);
+                            let r_dn = r_gu.and_then(|_| ec.ensure_experts(2 * ip + 1, &h_ids, es));
+                            if let Err(err) = r_dn {
+                                ec.unpin_layer(2 * ip);
+                                ec.unpin_layer(2 * ip + 1);
+                                return Err(invalid(err));
+                            }
                         }
                     }
                     let gg_res: Result<()> = (|| {

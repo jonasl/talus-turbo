@@ -2238,7 +2238,7 @@ impl NemochonkEngine {
     /// Pre-captures solo/verify/MTP HIP graphs (including W=2..=8 + W=16 for CopyProposer/SuffixDrafter/MTP)
     /// on session 0 during server boot so live requests pay 0 ms capture overhead.
     pub fn warmup_graphs(&mut self, mtp_depth: usize) -> Result<()> {
-        if !self.use_graphs {
+        if !self.graphs_allowed() {
             return Ok(());
         }
         let t0 = std::time::Instant::now();
@@ -2697,15 +2697,50 @@ impl NemochonkEngine {
             .unwrap_or_default()
     }
 
+    /// True when HIP graphs may safely capture and replay: either expert caching is off, or
+    /// every expert across all MoE layers is currently mapped in VMM (zero host sync needed).
+    #[inline]
+    fn graphs_allowed(&self) -> bool {
+        if !self.use_graphs {
+            return false;
+        }
+        self.expert_cache.lock().ok().is_some_and(|g| {
+            g.as_ref()
+                .is_none_or(talus_mem::SparseVmmExpertCache::all_resident)
+        })
+    }
+
+    /// Destroys all captured HIP graphs (re-captured lazily on next use).
+    pub fn drop_graphs(&mut self) {
+        if self.graph_cache.is_empty() {
+            return;
+        }
+        unsafe {
+            let _ = hip_sys::hipStreamSynchronize(self.stream);
+        }
+        for (_, exec) in self.graph_cache.drain() {
+            if !exec.is_null() {
+                unsafe {
+                    let _ = hip_sys::hipGraphExecDestroy(exec);
+                }
+            }
+        }
+    }
+
     /// Reclaims up to `target_bytes` of cold unpinned VMM expert chunks (`ShedClass::ExpertCache`).
     pub fn shrink_expert_cache(&mut self, target_bytes: u64) -> u64 {
-        let Ok(mut guard) = self.expert_cache.lock() else {
-            return 0;
+        let rep = {
+            let Ok(mut guard) = self.expert_cache.lock() else {
+                return 0;
+            };
+            let Some(ref mut ec) = *guard else {
+                return 0;
+            };
+            ec.evict_coldest(target_bytes)
         };
-        let Some(ref mut ec) = *guard else {
-            return 0;
-        };
-        let rep = ec.evict_coldest(target_bytes);
+        if rep.slots > 0 {
+            self.drop_graphs();
+        }
         if rep.bytes > 0 {
             self.mem_dirty = true;
         }
@@ -4697,33 +4732,36 @@ impl NemochonkEngine {
             let mut ec_g = self.expert_cache.lock().unwrap();
             let mut es_g = self.expert_source.lock().unwrap();
             if let (Some(ec), Some(es)) = (ec_g.as_mut(), es_g.as_mut()) {
-                let n_ids = t * k;
-                let mut h_ids = vec![0i32; n_ids];
-                ckh(
-                    unsafe {
-                        hip_sys::hipMemcpyAsync(
-                            h_ids.as_mut_ptr() as *mut c_void,
-                            self.router_ids.as_ptr(),
-                            n_ids * 4,
-                            hip_sys::hipMemcpyDeviceToHost,
-                            self.stream,
-                        )
-                    },
-                    "nemochonk sparse router_ids D2H",
-                )?;
-                ckh(
-                    unsafe { hip_sys::hipStreamSynchronize(self.stream) },
-                    "nemochonk sparse router_ids sync",
-                )?;
-                h_ids.sort_unstable();
-                h_ids.dedup();
-                ec.pin_layer(2 * pair_idx);
-                ec.pin_layer(2 * pair_idx + 1);
-                _sparse_pin.pair = Some(pair_idx);
-                let r_up = ec.ensure_experts(2 * pair_idx, &h_ids, es);
-                let r_dn = r_up.and_then(|_| ec.ensure_experts(2 * pair_idx + 1, &h_ids, es));
-                if let Err(err) = r_dn {
-                    return Err(CoreError::InvalidArgument { reason: err });
+                if !ec.layer_all_resident(2 * pair_idx) || !ec.layer_all_resident(2 * pair_idx + 1)
+                {
+                    let n_ids = t * k;
+                    let mut h_ids = vec![0i32; n_ids];
+                    ckh(
+                        unsafe {
+                            hip_sys::hipMemcpyAsync(
+                                h_ids.as_mut_ptr() as *mut c_void,
+                                self.router_ids.as_ptr(),
+                                n_ids * 4,
+                                hip_sys::hipMemcpyDeviceToHost,
+                                self.stream,
+                            )
+                        },
+                        "nemochonk sparse router_ids D2H",
+                    )?;
+                    ckh(
+                        unsafe { hip_sys::hipStreamSynchronize(self.stream) },
+                        "nemochonk sparse router_ids sync",
+                    )?;
+                    h_ids.sort_unstable();
+                    h_ids.dedup();
+                    ec.pin_layer(2 * pair_idx);
+                    ec.pin_layer(2 * pair_idx + 1);
+                    _sparse_pin.pair = Some(pair_idx);
+                    let r_up = ec.ensure_experts(2 * pair_idx, &h_ids, es);
+                    let r_dn = r_up.and_then(|_| ec.ensure_experts(2 * pair_idx + 1, &h_ids, es));
+                    if let Err(err) = r_dn {
+                        return Err(CoreError::InvalidArgument { reason: err });
+                    }
                 }
             }
         }
@@ -6943,7 +6981,7 @@ impl NemochonkEngine {
         )?;
 
         let hp = self.weights.hp.clone();
-        if self.use_graphs
+        if self.graphs_allowed()
             && t == 1
             && compute_logits
             && self.mtp.is_none()
@@ -8304,7 +8342,7 @@ impl NemochonkEngine {
                         + step
                 })
                 .collect();
-            let can_graph = self.use_graphs;
+            let can_graph = self.graphs_allowed();
             let want_prob = min_p > 0.0 && step + 1 < depth;
             // Ping-pong mtp_h_in <-> mtp_h_out across steps (zero inter-step D2D copies!).
             let swap_io = (step & 1) == 1;
@@ -8684,7 +8722,7 @@ impl NemochonkEngine {
         }
         self.ensure_kv_capacities(&requests)?;
 
-        if self.use_graphs && b <= MAX_BATCH_SLOTS {
+        if self.graphs_allowed() && b <= MAX_BATCH_SLOTS {
             let hp = &self.weights.hp;
             if hp.head_dim == 256 && is_q8_1_weight_qtype(self.weights.output.qtype) {
                 let positions: Vec<usize> = slots.iter().map(|&si| self.sessions[si].pos).collect();
@@ -9262,7 +9300,9 @@ impl NemochonkEngine {
         )?;
 
         let hp = &self.weights.hp;
-        if self.use_graphs && hp.head_dim == 256 && is_q8_1_weight_qtype(self.weights.output.qtype)
+        if self.graphs_allowed()
+            && hp.head_dim == 256
+            && is_q8_1_weight_qtype(self.weights.output.qtype)
         {
             let is_sparse = pos0 + total > hp.idx_topk;
             let sparse_mask = u8::from(is_sparse);
@@ -10663,7 +10703,7 @@ impl NemochonkEngine {
         self.ensure_kv_capacities(&requests)?;
 
         // Graphed fast path for B = 1..=8 packed decode (both dense AND sparse DSA via pos_d!).
-        if self.use_graphs {
+        if self.graphs_allowed() {
             let hp = &self.weights.hp;
             if hp.head_dim == 256 && is_q8_1_weight_qtype(self.weights.output.qtype) {
                 let pos_before: Vec<usize> =

@@ -291,6 +291,7 @@ struct SparseLayer {
     gran: usize,
     chunk_refs: Vec<i32>,
     resident: Vec<bool>,
+    resident_count: usize,
     stamps: Vec<u64>,
     pins: i32,
 }
@@ -352,6 +353,7 @@ impl SparseLayer {
             self.chunk_refs[idx] += 1;
         }
         self.resident[expert] = true;
+        self.resident_count += 1;
         Ok(())
     }
 
@@ -376,6 +378,7 @@ impl SparseLayer {
             }
         }
         self.resident[expert] = false;
+        self.resident_count = self.resident_count.saturating_sub(1);
         self.stamps[expert] = 0;
         unmapped
     }
@@ -450,6 +453,7 @@ impl SparseVmmExpertCache {
                 gran,
                 chunk_refs: vec![0; n_chunks],
                 resident: vec![false; n_experts],
+                resident_count: 0,
                 stamps: vec![0; n_experts],
                 pins: 0,
             });
@@ -505,6 +509,25 @@ impl SparseVmmExpertCache {
     #[inline]
     pub fn layer_stride(&self, layer: usize) -> usize {
         self.layers.get(layer).map_or(0, |l| l.stride)
+    }
+
+    /// True when every expert in `layer` is currently mapped in VMM (zero host sync needed).
+    #[inline]
+    pub fn layer_all_resident(&self, layer: usize) -> bool {
+        self.layers
+            .get(layer)
+            .is_some_and(|l| l.n_experts > 0 && l.resident_count == l.n_experts)
+    }
+
+    /// True when every expert in every layer is currently mapped in VMM (full-model HIP graphs
+    /// and zero-sync MoE dispatch are safe until a subsequent `evict_coldest` / `SHRINK`).
+    #[inline]
+    pub fn all_resident(&self) -> bool {
+        !self.layers.is_empty()
+            && self
+                .layers
+                .iter()
+                .all(|l| l.n_experts > 0 && l.resident_count == l.n_experts)
     }
 
     #[inline]
@@ -1244,12 +1267,14 @@ mod tests {
             gran: 2 << 20,
             chunk_refs: vec![2],
             resident: vec![true, true],
+            resident_count: 2,
             stamps: vec![1, 2],
             pins: 0,
         };
         assert_eq!(l.mapped_bytes(), 2 << 20);
         assert_eq!(l.unmap_expert(0), 0); // chunk still held by expert 1
         assert_eq!(l.chunk_refs, vec![1]);
+        assert_eq!(l.resident_count, 1);
         assert!(!l.resident[0] && l.resident[1]);
     }
 
@@ -1264,6 +1289,7 @@ mod tests {
             gran,
             chunk_refs: vec![1, 1],
             resident: vec![true, true],
+            resident_count: 2,
             stamps: vec![stamp0, stamp1],
             pins,
         };
@@ -1312,6 +1338,7 @@ mod tests {
             gran,
             chunk_refs: vec![1, 1],
             resident: vec![true, true],
+            resident_count: 2,
             stamps: vec![stamp0, stamp1],
             pins,
         };
@@ -1331,10 +1358,15 @@ mod tests {
             evictions: 0,
             staging: Vec::new(),
         };
+        assert!(cache.all_resident());
+        assert!(cache.layer_all_resident(0));
         // 4 resident -> enforce_slot_cap(3) evicts only coldest unpinned (layer 0, expert 0).
         let rep = cache.enforce_slot_cap(3);
         assert_eq!(rep.slots, 1);
         assert_eq!(rep.bytes, gran as u64);
+        assert!(!cache.all_resident());
+        assert!(!cache.layer_all_resident(0));
+        assert!(cache.layer_all_resident(1));
         assert!(!cache.layers[0].resident[0] && cache.layers[0].resident[1]);
         assert!(cache.layers[1].resident[0] && cache.layers[1].resident[1]);
     }
