@@ -458,6 +458,32 @@ pub struct KvSlotMeta {
     pub pinned: bool,
 }
 
+/// Canonical wire prefix for KV-pool exhaustion errors mapped by `talus-server` to HTTP 503
+/// (`code: "kv_pool_full"`).
+pub const KV_POOL_FULL_PREFIX: &str = "KV pool full";
+
+/// Builds a [`CoreError::InvalidArgument`] carrying the canonical [`KV_POOL_FULL_PREFIX`].
+pub fn kv_pool_full_err(detail: impl std::fmt::Display) -> CoreError {
+    CoreError::InvalidArgument {
+        reason: format!("{KV_POOL_FULL_PREFIX}: {detail}"),
+    }
+}
+
+/// True when `reason` begins with [`KV_POOL_FULL_PREFIX`].
+pub fn is_kv_pool_full_reason(reason: &str) -> bool {
+    reason.starts_with(KV_POOL_FULL_PREFIX)
+}
+
+/// Formats a [`CoreError`] for engine-to-server wire output, stripping
+/// `CoreError::InvalidArgument`'s `"invalid argument: "` Display prefix for pool-full errors so
+/// `talus-server` matches `POOL_FULL_PREFIX` and returns HTTP 503 / `kv_pool_full`.
+pub fn kv_pool_error_text(err: &CoreError) -> String {
+    match err {
+        CoreError::InvalidArgument { reason } if is_kv_pool_full_reason(reason) => reason.clone(),
+        _ => err.to_string(),
+    }
+}
+
 /// Outcome of [`KvPoolLedger::ensure_capacity`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GrowOutcome {
@@ -658,11 +684,9 @@ impl KvPoolLedger {
         self.slots[slot].allocated_rows = current_cap;
 
         if needed_rows > cap_limit {
-            return Err(CoreError::InvalidArgument {
-                reason: format!(
-                    "KV pool full: session {slot} needs {needed_rows} rows (cap {cap_limit}); increase --kv-pool-tokens or --max-context"
-                ),
-            });
+            return Err(kv_pool_full_err(format_args!(
+                "session {slot} needs {needed_rows} rows (cap {cap_limit}); increase --kv-pool-tokens or --max-context"
+            )));
         }
         if needed_rows <= current_cap {
             self.slots[slot].last_active = Instant::now();
@@ -729,11 +753,9 @@ impl KvPoolLedger {
                 }
                 if projected > budget {
                     let _ = backend.flush_retained();
-                    return Err(CoreError::InvalidArgument {
-                        reason: format!(
-                            "KV pool full: session {slot} needs {new_cap} rows ({other_alloc} rows held by other sessions, budget {budget}); increase --kv-pool-tokens or finish/evict idle sessions"
-                        ),
-                    });
+                    return Err(kv_pool_full_err(format_args!(
+                        "session {slot} needs {new_cap} rows ({other_alloc} rows held by other sessions, budget {budget}); increase --kv-pool-tokens or finish/evict idle sessions"
+                    )));
                 }
             }
         }

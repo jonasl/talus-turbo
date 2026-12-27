@@ -143,12 +143,11 @@ fn is_swa_truncate_safe(stored: usize, rows: usize, swa_window: usize, target: u
 }
 
 /// Checks whether a global-layer KV pool can hold `add` additional rows
-/// without exceeding `grow_max`.  Returns a `KV pool full`-prefixed error so
-/// `talus-server` maps it directly to `EngineError::PoolFull` (HTTP 503).
+/// without exceeding `grow_max`.
 fn check_global_pool_fit(sess: usize, stored: usize, add: usize, grow_max: usize) -> Result<()> {
     if stored.saturating_add(add) > grow_max {
-        return Err(invalid(format!(
-            "KV pool full: session {sess} needs {} rows (has {stored}/{grow_max}); increase --kv-pool-tokens / --max-context",
+        return Err(talus_mem::kv_pool_full_err(format_args!(
+            "session {sess} needs {} rows (has {stored}/{grow_max}); increase --kv-pool-tokens / --max-context",
             stored.saturating_add(add)
         )));
     }
@@ -2089,12 +2088,10 @@ impl Gemma4Engine {
             let pool = &mut self.sessions[s].pools[il];
             if saved.rows > pool.rows {
                 if saved.rows > pool.grow_max {
-                    return Err(talus_core_api::CoreError::InvalidArgument {
-                        reason: format!(
-                            "KV pool full: parked layer {il} needs {} rows > max {}",
-                            saved.rows, pool.grow_max
-                        ),
-                    });
+                    return Err(talus_mem::kv_pool_full_err(format_args!(
+                        "parked layer {il} needs {} rows > max {}",
+                        saved.rows, pool.grow_max
+                    )));
                 }
                 let mut new_rows = pool.rows.max(1);
                 while new_rows < saved.rows {

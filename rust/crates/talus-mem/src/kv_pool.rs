@@ -475,11 +475,9 @@ pub fn check_shared_kv_pool_fit(
     let other_rows = allocated_rows.saturating_sub(current_rows);
     let proposed_total = other_rows.saturating_add(new_rows);
     if proposed_total > kv_pool_tokens {
-        return Err(CoreError::InvalidArgument {
-            reason: format!(
-                "KV pool full: session {session} needs {new_rows} rows ({allocated_rows} rows allocated across the pool, budget {kv_pool_tokens}); increase --kv-pool-tokens or finish/evict idle sessions"
-            ),
-        });
+        return Err(crate::kv::kv_pool_full_err(format_args!(
+            "session {session} needs {new_rows} rows ({allocated_rows} rows allocated across the pool, budget {kv_pool_tokens}); increase --kv-pool-tokens or finish/evict idle sessions"
+        )));
     }
     Ok(())
 }

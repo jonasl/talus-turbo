@@ -3126,6 +3126,17 @@ impl StandaloneRuntime {
         Ok((live_ids.len(), bytes, ms))
     }
 
+    /// Clamp speculative KV headroom (`+ 64`) to the lane's `cap_limit` when `base_cells`
+    /// itself fits within the lane cap, so requests omitting `max_tokens` (where the server
+    /// sets `max_new = ctx - prompt_len - margin`) don't trip `KV pool full` on headroom alone.
+    fn clamp_kv_headroom(&self, lane_idx: usize, base_cells: usize, headroom: usize) -> usize {
+        clamp_kv_headroom_for_cap(
+            self.kv_ledger.slot_cap_limit(lane_idx),
+            base_cells,
+            headroom,
+        )
+    }
+
     /// Restore `slot`'s full conversation state from a `STRSESS\x01`/`STRSEND\x01` file at `path`.
     /// Updates `live_ids`, `ple_prev`, and `ple_token` on the target lane so the next `GEN`
     /// continues seamlessly without resetting the restored session.
@@ -3160,7 +3171,7 @@ impl StandaloneRuntime {
                 None => 0,
                 Some(idx) => idx + 1,
             };
-            let need_cells = (n_tokens as usize) + 64;
+            let need_cells = self.clamp_kv_headroom(lane_idx, n_tokens, 64);
             let mut busy = vec![true; 1 + self.batch_lanes.len()];
             busy[lane_idx] = true;
             let out = self
@@ -3173,7 +3184,13 @@ impl StandaloneRuntime {
                     &busy,
                     |_, _| {},
                 )
-                .map_err(|e| (SessionError::Memory, false, e.to_string()))?;
+                .map_err(|e| {
+                    (
+                        SessionError::Memory,
+                        false,
+                        talus_mem::kv_pool_error_text(&e),
+                    )
+                })?;
             let _ = out;
         }
         let dev = Self::p5_device_standalone();
@@ -4336,11 +4353,12 @@ impl StandaloneRuntime {
             }
         };
         if self.objects.kv_pool.active() {
-            let need_cells = prompt.len() + max_new.max(0) as usize + 64;
             let lane_idx = match slot {
                 None => 0,
                 Some(idx) => idx + 1,
             };
+            let need_cells =
+                self.clamp_kv_headroom(lane_idx, prompt.len() + max_new.max(0) as usize, 64);
             let busy = vec![true; 1 + self.batch_lanes.len()];
             let _ = self
                 .kv_ledger
@@ -4352,7 +4370,7 @@ impl StandaloneRuntime {
                     &busy,
                     |_, _| {},
                 )
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| talus_mem::kv_pool_error_text(&e))?;
         }
         let mut recent: Vec<i32> = prompt.iter().map(|&t| t as i32).collect();
         let mut rng = talus_spec::sampling::Mt19937_64::new(if samp.seed == 0 {
@@ -6678,7 +6696,7 @@ impl StandaloneServeAdapter {
                 &busy_lanes,
                 |_, _| {},
             )
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| talus_mem::kv_pool_error_text(&e))?;
         let mut evicted = Vec::new();
         for cand_lane in out.evicted {
             if cand_lane == 0 {
@@ -8425,8 +8443,9 @@ impl talus_sched::EngineCore for Qwen4Core<'_> {
             && bias.is_empty()
             && grammar_matcher.is_none();
         if self.rt.objects.kv_pool.active() {
-            let need_cells = (req.ids.len() as i64) + req.max_new.max(0) + 64;
             let lane_idx = slot_opt.map_or(0, |idx| idx + 1);
+            let base_cells = req.ids.len().saturating_add(req.max_new.max(0) as usize);
+            let need_cells = self.rt.clamp_kv_headroom(lane_idx, base_cells, 64) as i64;
             let ev = StandaloneServeAdapter::reserve_lane_or_evict_slots(
                 self.rt,
                 self.main_active,
@@ -9276,6 +9295,15 @@ impl talus_sched::EngineCore for Qwen4Core<'_> {
     }
 }
 
+fn clamp_kv_headroom_for_cap(cap: usize, base_cells: usize, headroom: usize) -> usize {
+    let with_headroom = base_cells.saturating_add(headroom);
+    if cap > 0 && base_cells <= cap {
+        with_headroom.min(cap)
+    } else {
+        with_headroom
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -9759,5 +9787,18 @@ mod tests {
         batch.slots[1].prompt_pos = 2;
         assert_eq!(batch.pick_next_active_decoder(), Some(Some(1)));
         assert_eq!(batch.pick_next_active_decoder(), Some(None));
+    }
+
+    #[test]
+    fn clamp_kv_headroom_respects_lane_cap() {
+        // Fits with full headroom.
+        assert_eq!(clamp_kv_headroom_for_cap(262_144, 1_000, 64), 1_064);
+        // Base fits (e.g. request omitting max_tokens: 24 + 262112 = 262136), headroom clamped.
+        assert_eq!(clamp_kv_headroom_for_cap(262_144, 262_136, 64), 262_144);
+        assert_eq!(clamp_kv_headroom_for_cap(262_144, 262_144, 64), 262_144);
+        // Base itself exceeds cap: must stay > cap so ensure_capacity rejects with KV pool full.
+        assert_eq!(clamp_kv_headroom_for_cap(262_144, 262_200, 64), 262_264);
+        // Zero cap (unbounded/inactive): keep headroom untouched.
+        assert_eq!(clamp_kv_headroom_for_cap(0, 1_000, 64), 1_064);
     }
 }

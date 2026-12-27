@@ -1149,12 +1149,10 @@ impl crate::kv::KvStorageBackend for KvVmmPool {
             .reserve_lane(slot, new_cap as i64)
             .map_err(|reason| talus_core_api::CoreError::InvalidArgument { reason })?;
         if !ok {
-            return Err(talus_core_api::CoreError::InvalidArgument {
-                reason: format!(
-                    "KV pool full: lane {slot} could not reserve {new_cap} cells (pool {})",
-                    self.pool_stats(0).0
-                ),
-            });
+            return Err(crate::kv::kv_pool_full_err(format_args!(
+                "lane {slot} could not reserve {new_cap} cells (pool {})",
+                self.pool_stats(0).0
+            )));
         }
         Ok(())
     }

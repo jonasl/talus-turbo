@@ -516,20 +516,13 @@ fn emit_mem_report(
 /// `CoreError::InvalidArgument` adds an `invalid argument:` prefix.  Pool-full errors must start
 /// with `KV pool full` on the wire so the server selects its HTTP 503/`kv_pool_full` path.
 fn engine_error_text(e: &talus_core_api::CoreError) -> String {
-    match e {
-        talus_core_api::CoreError::InvalidArgument { reason }
-            if reason.starts_with("KV pool full") =>
-        {
-            reason.clone()
-        }
-        _ => e.to_string(),
-    }
+    talus_mem::kv_pool_error_text(e)
 }
 
 #[cfg(test)]
 fn bgen_error_message(e: &talus_core_api::CoreError, context: &str) -> String {
     let msg = engine_error_text(e);
-    if msg.starts_with("KV pool full") {
+    if talus_mem::is_kv_pool_full_reason(&msg) {
         // A hard ERR is intentional: `ERR BGEN:` is retried as a slot refusal by BatchClient.
         format!("ERR {msg}")
     } else {
@@ -539,7 +532,7 @@ fn bgen_error_message(e: &talus_core_api::CoreError, context: &str) -> String {
 
 #[cfg(test)]
 fn bp_error_message_from_text(slot: usize, msg: String, context: &str) -> String {
-    if msg.starts_with("KV pool full") {
+    if talus_mem::is_kv_pool_full_reason(&msg) {
         format!("BPERR {slot} {msg}")
     } else {
         format!("BPERR {slot} {context}{msg}")

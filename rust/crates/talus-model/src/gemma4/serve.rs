@@ -89,13 +89,12 @@ pub const SSAMP_ENV: &str = "TALUS_GEMMA4_SSAMP";
 /// (warm follow-ups fall back to full re-prefill).
 const PREFIX_CONT_ENV: &str = "TALUS_GEMMA4_PREFIX_CONT";
 
-/// Returns the `KV pool full` message when an engine error carries it directly
-/// (stripping `CoreError::InvalidArgument`'s Display prefix so `talus-server`
-/// matches `POOL_FULL_PREFIX`).
+/// Returns the error text with `CoreError::InvalidArgument`'s Display prefix stripped for
+/// KV-pool-full errors so `talus-server` matches `POOL_FULL_PREFIX`.
 fn pool_full_reason(e: &talus_core_api::CoreError) -> Option<&str> {
     match e {
         talus_core_api::CoreError::InvalidArgument { reason }
-            if reason.starts_with("KV pool full") =>
+            if talus_mem::is_kv_pool_full_reason(reason) =>
         {
             Some(reason.as_str())
         }
@@ -944,13 +943,14 @@ impl EngineCore for Gemma4Core<'_> {
         let row_cap = self.engine.session_row_cap(sess);
         let prompt = req.gen.prompt_ids;
         if prompt.len() > row_cap {
+            let err = talus_mem::kv_pool_full_err(format_args!(
+                "prompt ({} tokens) exceeds session cap ({row_cap}); increase --kv-pool-tokens or TALUS_GEMMA4_SLOT_CTX",
+                prompt.len()
+            ));
             return Err(SlotRequestError::new(
                 req.slot,
                 is_bp,
-                format!(
-                    "KV pool full: prompt ({} tokens) exceeds session cap ({row_cap}); increase --kv-pool-tokens or TALUS_GEMMA4_SLOT_CTX",
-                    prompt.len()
-                ),
+                talus_mem::kv_pool_error_text(&err),
             ));
         }
 

@@ -25,9 +25,10 @@ pub use budget::{
 };
 pub use error::{MemError, Result};
 pub use kv::{
-    align_up_rows, extract_kv_args, parse_kv_arg, plan_kv_growth, GrowOutcome, KvConfig,
-    KvGrowthMode, KvGrowthPolicy, KvPoolLedger, KvPoolManager, KvSlotMeta, KvStorageBackend,
-    DEFAULT_KV_GROW_STEP, DEFAULT_KV_INITIAL_ROWS,
+    align_up_rows, extract_kv_args, is_kv_pool_full_reason, kv_pool_error_text, kv_pool_full_err,
+    parse_kv_arg, plan_kv_growth, GrowOutcome, KvConfig, KvGrowthMode, KvGrowthPolicy,
+    KvPoolLedger, KvPoolManager, KvSlotMeta, KvStorageBackend, DEFAULT_KV_GROW_STEP,
+    DEFAULT_KV_INITIAL_ROWS, KV_POOL_FULL_PREFIX,
 };
 pub use kv_pool::{
     check_shared_kv_pool_fit, kv_pool_cap_warning, kv_pool_eviction_plan, kv_pool_pressure_victims,
