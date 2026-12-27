@@ -5845,6 +5845,15 @@ impl StdioSubprocessEngine {
         req: &GenerateRequest,
         prompt: &[u32],
     ) -> (String, Option<Arc<Vec<u8>>>, String) {
+        self.gen_body_with_share(req, prompt, true)
+    }
+
+    fn gen_body_with_share(
+        &self,
+        req: &GenerateRequest,
+        prompt: &[u32],
+        include_decode_share: bool,
+    ) -> (String, Option<Arc<Vec<u8>>>, String) {
         let csv_ids: String = prompt
             .iter()
             .map(|id| id.to_string())
@@ -5856,8 +5865,10 @@ impl StdioSubprocessEngine {
         // and the server's size predictions ride for the tower to check - both keys before the
         // emb-path token, which is the engine's own line order.
         let mut keys = req.sampling.to_gen_keys();
-        if let Some(ds) = self.current_decode_share() {
-            keys += &format!(" decode_share={ds:.3}");
+        if include_decode_share {
+            if let Some(ds) = self.current_decode_share() {
+                keys += &format!(" decode_share={ds:.3}");
+            }
         }
         let mut frame = None;
         if let (Some(f), true) = (&req.raw_frame, req.embeddings.as_deref() == Some("@raw")) {
@@ -6305,15 +6316,24 @@ impl StdioSubprocessEngine {
         on_token: &mut dyn FnMut(u32, Option<TokenLogprob>) -> bool,
         on_progress: &mut dyn FnMut(usize, usize),
     ) -> Result<Leg, EngineError> {
-        let (keys, frame, csv) = self.gen_body(req, prompt);
-        let cmd = |slot: usize| match (&req.embeddings, &req.img_keys) {
-            (Some(path), Some(k)) => {
-                format!("BPREFILL {slot} {max_new}{keys} img_keys={k} {path} {csv}")
+        // Compute `decode_share=` inside `cmd(slot)` *after* `admit_prefill_with_imgs` marks the
+        // slot prefilling on `bus`, so concurrent `BPREFILL` arrivals stamp the queued share
+        // (`0.300`) instead of clobbering the engine back to `base_decode_share` (`0.500`).
+        let (keys, frame, csv) = self.gen_body_with_share(req, prompt, false);
+        let cmd = |slot: usize| {
+            let share_kv = self
+                .current_decode_share_with(Some(bus))
+                .map(|ds| format!(" decode_share={ds:.3}"))
+                .unwrap_or_default();
+            match (&req.embeddings, &req.img_keys) {
+                (Some(path), Some(k)) => {
+                    format!("BPREFILL {slot} {max_new}{keys}{share_kv} img_keys={k} {path} {csv}")
+                }
+                (Some(path), None) => {
+                    format!("BPREFILL {slot} {max_new}{keys}{share_kv} {path} {csv}")
+                }
+                _ => format!("BPREFILL {slot} {max_new}{keys}{share_kv} {csv}"),
             }
-            (Some(path), None) => {
-                format!("BPREFILL {slot} {max_new}{keys} {path} {csv}")
-            }
-            _ => format!("BPREFILL {slot} {max_new}{keys} {csv}"),
         };
         let client = BatchClient {
             bus,

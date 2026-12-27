@@ -458,6 +458,15 @@ impl<'a> BatchClient<'a> {
                 self.bus.release_done(slot, Vec::new());
                 return Err(e);
             }
+            // If a sibling slot entered prefill while we were building/sending `BPREFILL`,
+            // emit `BSHARE` immediately so our `BPREFILL` cannot leave the engine stuck at the
+            // unqueued `base_decode_share` during a simultaneous burst.
+            if let Some(next) = share_update.and_then(|f| f()) {
+                if last_share.is_none_or(|prev| (prev - next).abs() > 1e-6) {
+                    let _ = self.sink.send(&format!("BSHARE {next:.3}"), None);
+                    last_share = Some(next);
+                }
+            }
             let written_at = Instant::now();
             let mut answered = false;
             let mut leg = Leg {
@@ -562,6 +571,11 @@ impl<'a> BatchClient<'a> {
                                     .or(leg.vision_prep_ms);
                         } else if let Some(rest) = trimmed.strip_prefix("BPADMIT ") {
                             self.bus.set_slot_prefilling(slot, false);
+                            if let Some(next) = share_update.and_then(|f| f()) {
+                                if last_share.is_none_or(|prev| (prev - next).abs() > 1e-6) {
+                                    let _ = self.sink.send(&format!("BSHARE {next:.3}"), None);
+                                }
+                            }
                             let f: Vec<&str> = rest.split_whitespace().collect();
                             leg.cont = f.get(1).is_some_and(|x| *x == "1");
                             if (cancel.load(Ordering::Relaxed) || aborted) && leg.cont {
@@ -2275,6 +2289,56 @@ mod tests {
             .unwrap();
         assert_eq!(leg.finish, "cancel");
         assert!(!leg.cont);
+        assert!(bus.slots_idle());
+    }
+
+    #[test]
+    fn admit_prefill_concurrent_burst_stamps_queued_share_and_restores_on_admit() {
+        let (bus, feeder) = EngineBus::manual(2);
+        let (tx, rx) = mpsc::channel::<String>();
+        let sink = ScriptSink(tx);
+        let client = BatchClient {
+            bus: &bus,
+            sink: &sink,
+            groups: 1,
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let share_fn = || Some(if bus.prefilling_count() > 1 { 0.3 } else { 0.5 });
+        // Case 1: Slot 0 starts alone (`last_share=0.500`), then Slot 1 enters prefill while
+        // Slot 0 is building/sending `BPREFILL 0`; Slot 0 must emit `BSHARE 0.300` immediately
+        // after `BPREFILL 0`, and restore `BSHARE 0.500` when Slot 0 finishes (`BPADMIT`).
+        let feeder_th = std::thread::spawn(move || {
+            let cmd = rx.recv().unwrap();
+            assert!(cmd.starts_with("BPREFILL 0 "));
+            let burst_share = rx.recv().unwrap();
+            assert_eq!(burst_share, "BSHARE 0.300");
+            feeder.push("BPRESUME 0 0");
+            feeder.push("BPT 0 42");
+            feeder.push("BPDONE 0 16 10.0 0.0 stop 0 16");
+            feeder.push("BPADMIT 0 0");
+            let restored = rx.recv().unwrap();
+            assert_eq!(restored, "BSHARE 0.500");
+        });
+        let leg = client
+            .admit_prefill(
+                &|s| {
+                    // Sibling enters prefill concurrently before `BPREFILL 0` hits stdin.
+                    bus.mark_slot_active(1, 16);
+                    bus.set_slot_prefilling(1, true);
+                    format!("BPREFILL {s} 4 decode_share=0.500 1,2,3")
+                },
+                &[1, 2, 3],
+                &mut || Ok(0),
+                Some(&share_fn),
+                &cancel,
+                &mut |_, _| true,
+                &mut |_, _| {},
+            )
+            .unwrap();
+        feeder_th.join().unwrap();
+        assert_eq!(leg.admission, Some(42));
+        bus.set_slot_prefilling(1, false);
+        bus.release_done(1, Vec::new());
         assert!(bus.slots_idle());
     }
 
