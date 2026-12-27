@@ -1,0 +1,26 @@
+{
+  "exe": "<talus-repo>/rust/target/release/talus-cli",
+  "args": [
+    "--model",
+    "<models-dir>/SenseNova-Decision-4B-GGUF-Q8/SenseNova-Decision-4B-Q8_0.gguf",
+    "--mmproj",
+    "<models-dir>/SenseNova-Decision-4B-GGUF-Q8/mmproj-SenseNova-Decision-4B-F16.gguf",
+    "--serve"
+  ],
+  "cwd": "<talus-repo>",
+  "tokenizer": "<models-dir>/SenseNova-Decision-4B-GGUF-Q8/SenseNova-Decision-4B-Q8_0.gguf",
+  "model_name": "SenseNova-Decision",
+  "log": "talus-sensenova.engine.log",
+  "lib_dirs": [
+    "<talus-repo>/build",
+    "<rocm-sdk>/lib"
+  ],
+  "env": {
+    "TALUS_KERNELS_LIB": "<talus-repo>/build/libtalus_kernels_common.so"
+  },
+  "host": "127.0.0.1",
+  "port": 8003,
+  "backend": "hip",
+  "open_browser": false,
+  "warmup_tokens": 0
+}
