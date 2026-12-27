@@ -216,7 +216,7 @@ impl Default for Q4CliOptions {
             .ok()
             .is_some_and(|v| v == "1");
         Self {
-            pack: "pack/full".to_string(),
+            pack: String::new(),
             tokens: Vec::new(),
             max_new: 16,
             max_context: 4096,
