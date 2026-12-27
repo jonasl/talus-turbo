@@ -38,22 +38,33 @@ CODE = [
 ]
 
 
+def _edit_slice(text, inc_end, start_line, end_line):
+    lines = text.splitlines(True)
+    head = "".join(lines[:inc_end]).rstrip("\n")
+    body = "".join(lines[start_line - 1:end_line]).strip("\n")
+    return (head + "\n\n" + body) if head else body
+
+
 def _edit_tasks():
     ed = os.environ.get("TALUS_EDITSRC_DIR", os.path.join(os.path.dirname(os.path.abspath(__file__)), "editsrc"))
-    files = [
-        os.path.join(ed, "sampling.cpp"),
-        os.path.join(ed, "speculative.cpp"),
-        os.path.join(ed, "llama-batch.cpp"),
-    ]
-    asks = [
-        "Add a short doc comment above every function that lacks one. Output the complete updated file, nothing else.",
-        "Rename every local variable named `i` to `idx` and every `n` to `count`. Output the complete updated file, nothing else.",
-        "Replace every use of `fprintf(stderr, ...)` or LOG_* macro message text so it starts with the function name. Output the complete updated file, nothing else.",
+    specs = [
+        (
+            "sampling.cpp", 15, 448, 688,
+            "Add a short doc comment above every function that lacks one. Output the complete updated file, nothing else.",
+        ),
+        (
+            "speculative.cpp", 11, 2286, 2529,
+            "Change every `std::invalid_argument` to `std::runtime_error` and prefix each error message with `[spec] `. Output the complete updated file, nothing else.",
+        ),
+        (
+            "llama-batch.cpp", 13, 989, 1151,
+            "Change every `LLAMA_LOG_DEBUG` call to `LLAMA_LOG_INFO` and prefix each format string with `[batch] `. Output the complete updated file, nothing else.",
+        ),
     ]
     out = []
-    for f, a in zip(files, asks):
-        src = open(f).read()[:9000]
-        out.append(f"Here is a C++ source file:\n```cpp\n{src}\n```\n{a}")
+    for fname, inc_end, start_line, end_line, ask in specs:
+        src = _edit_slice(open(os.path.join(ed, fname)).read(), inc_end, start_line, end_line)
+        out.append(f"Here is a C++ source file:\n```cpp\n{src}\n```\n{ask}")
     return out
 
 

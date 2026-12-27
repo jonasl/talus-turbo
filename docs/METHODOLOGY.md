@@ -61,7 +61,7 @@ Tier 1 (speed, every candidate build):
 |---|---|
 | `chat` | Decode speed over a mix of six chat prompts, sampled at temperature 1.0 / top-p 0.95, up to 700 tokens each |
 | `code` | Decode speed over six coding prompts, greedy, thinking off, up to 700 tokens each |
-| `edit` | Decode speed over three whole-file edits of a C++ source file (about 9 KB each), greedy, up to 1,500 tokens |
+| `edit` | Decode speed over three whole-file edits of complete C++ source excerpts (about 6.5–9 KB each, sliced on top-level function boundaries), greedy, up to 1,500 tokens |
 | `pp2k`, `pp32k` | Prompt (prefill) speed for a cold prompt of about 2K and 32K tokens, with the prompt cache off |
 | `tg2k`, `tg32k` | Decode speed of a 128-token greedy continuation after that 2K / 32K prompt (multi-prompt, see below) |
 | TTFT a / b / c | Time to first streamed token: a = cold 2K prompt, b = cold 32K prompt, c = a warm follow-up that adds about 300 new tokens to the cached 32K conversation |
@@ -71,9 +71,12 @@ The decode cells report generated tokens divided by decode time, summed over the
 each model ships it, so the cells include draft acceptance. TTFT is recorded passively from the streamed requests;
 we run no separate latency job.
 
-The `edit` prompts are three source files from llama.cpp (MIT), each with a mechanical instruction ("add a doc comment
-above every function that lacks one", "rename these locals", "prefix log messages with the function name"). Edits
-repeat most of the input, so they reward drafters that copy from the prompt.
+The `edit` prompts are complete function-boundary excerpts (~6.5–9 KB each, with `#include` headers and balanced braces)
+from three llama.cpp (MIT) source files (`sampling.cpp`, `speculative.cpp`, `llama-batch.cpp`), each paired with a
+concrete mechanical edit ("add a short doc comment above every function that lacks one", "change `std::invalid_argument`
+to `std::runtime_error` and prefix each error message with `[spec] `", "change `LLAMA_LOG_DEBUG` to `LLAMA_LOG_INFO`
+and prefix format strings with `[batch] `"). Edits repeat most of the input, so they reward drafters that copy from the
+prompt without triggering truncation refusals.
 
 The 2K / 32K prompts are cut from a fixed corpus: the source files of the Python standard library (`[a-m]*.py`,
 sorted by name, concatenated), followed by "Continue the code above:".

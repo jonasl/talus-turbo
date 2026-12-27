@@ -24,10 +24,8 @@ OUT = REEVAL_PATH if REEVAL else (sys.argv[3] if len(sys.argv) > 3 else os.path.
 sys.argv = sys.argv[:1]
 from bench import post, post_ttft, corpus, memavail  # noqa: E402
 
-src = open(os.path.join(HERE, "bench27.py")).read()          # bench27.py runs at import: take only its prompt lists
-ns = {"__name__": "bench27_prompts"}
-exec(src[src.index("CHAT = ["):src.index("label = sys.argv[1]")], ns)
-CHAT, CODE, EDIT = ns["CHAT"], ns["CODE"], ns["EDIT"]
+import bench27 as _b27  # noqa: E402
+CHAT, CODE, EDIT = _b27.CHAT, _b27.CODE, _b27._edit_tasks()
 ROT_ROUNDS = max((len(CODE) + 1) // 2, (len(CHAT) + 1) // 2, len(EDIT))   # 3 rounds = 1st full CODE/CHAT/EDIT rotation
 CACHE_REUSE_KINDS = {"warm32k"}   # served from the prefix cache: greedy baseline is round 1 (steady cache state)
 SAMPLED_KINDS = {"chat"}          # sampled (temperature > 0, per-round seed): never scored for greedy identity even when cache_n > 0

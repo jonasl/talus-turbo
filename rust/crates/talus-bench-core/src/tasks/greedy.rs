@@ -1,9 +1,9 @@
 //! `greedy_identity`: the greedy byte-identity gate of docs/METHODOLOGY.md. The cases are the bench27 `code`
-//! mix (6 prompts) and `edit` mix (3 whole-file C++ edits of bench/editsrc, first 9000 characters), sent exactly
-//! as bench/bench27.py sends them: temperature 0, thinking off, seed = the prompt's index in its mix, 700 / 1500
-//! output tokens. Each case "passes" for itself when an answer came back; the gate compares the candidate's
-//! answer text and reasoning with the reference's byte for byte (the identity gate), which is the check for
-//! changes that claim to keep numerics unchanged.
+//! mix (6 prompts) and `edit` mix (3 whole-file C++ edits of complete function-boundary excerpts from
+//! bench/editsrc), sent exactly as bench/bench27.py sends them: temperature 0, thinking off, seed = the
+//! prompt's index in its mix, 700 / 1500 output tokens. Each case "passes" for itself when an answer came
+//! back; the gate compares the candidate's answer text and reasoning with the reference's byte for byte (the
+//! identity gate), which is the check for changes that claim to keep numerics unchanged.
 
 use super::{take_limit, Task, TaskContext};
 use crate::case::{Case, RawOutput, Score};
@@ -23,35 +23,60 @@ pub const CODE: [&str; 6] = [
     "Write a SQL schema for orders, order_items and products, then a query returning the top 5 products by revenue in the last 30 days, with indexes.",
 ];
 
-const EDIT_SRC: [(&str, &str); 3] = [
+const EDIT_SRC: [(&str, &str, usize, usize, usize); 3] = [
     (
         "sampling.cpp",
         include_str!("../../../../../bench/editsrc/sampling.cpp"),
+        15,
+        448,
+        688,
     ),
     (
         "speculative.cpp",
         include_str!("../../../../../bench/editsrc/speculative.cpp"),
+        11,
+        2286,
+        2529,
     ),
     (
         "llama-batch.cpp",
         include_str!("../../../../../bench/editsrc/llama-batch.cpp"),
+        13,
+        989,
+        1151,
     ),
 ];
 
 const EDIT_ASK: [&str; 3] = [
     "Add a short doc comment above every function that lacks one. Output the complete updated file, nothing else.",
-    "Rename every local variable named `i` to `idx` and every `n` to `count`. Output the complete updated file, nothing else.",
-    "Replace every use of `fprintf(stderr, ...)` or LOG_* macro message text so it starts with the function name. Output the complete updated file, nothing else.",
+    "Change every `std::invalid_argument` to `std::runtime_error` and prefix each error message with `[spec] `. Output the complete updated file, nothing else.",
+    "Change every `LLAMA_LOG_DEBUG` call to `LLAMA_LOG_INFO` and prefix each format string with `[batch] `. Output the complete updated file, nothing else.",
 ];
+
+fn edit_slice(src: &str, inc_end: usize, start_line: usize, end_line: usize) -> String {
+    let lines: Vec<&str> = src.split_inclusive('\n').collect();
+    let head = lines[..inc_end.min(lines.len())]
+        .concat()
+        .trim_end_matches('\n')
+        .to_string();
+    let lo = start_line.saturating_sub(1).min(lines.len());
+    let hi = end_line.min(lines.len());
+    let body = lines[lo..hi].concat().trim_matches('\n').to_string();
+    if head.is_empty() {
+        body
+    } else {
+        format!("{head}\n\n{body}")
+    }
+}
 
 /// The edit prompts as bench27.py builds them.
 pub fn edit_prompts() -> Vec<String> {
     EDIT_SRC
         .iter()
         .zip(EDIT_ASK)
-        .map(|((_, src), ask)| {
-            let head: String = src.chars().take(9000).collect();
-            format!("Here is a C++ source file:\n```cpp\n{head}\n```\n{ask}")
+        .map(|((_, src, inc_end, start_line, end_line), ask)| {
+            let excerpt = edit_slice(src, *inc_end, *start_line, *end_line);
+            format!("Here is a C++ source file:\n```cpp\n{excerpt}\n```\n{ask}")
         })
         .collect()
 }
@@ -70,18 +95,13 @@ impl Task for GreedyTask {
     }
 
     fn cases(&self, ctx: &TaskContext) -> Result<Vec<Case>, String> {
-        let src_sha = sha256_hex(
-            EDIT_SRC
-                .iter()
-                .map(|(_, s)| *s)
-                .collect::<String>()
-                .as_bytes(),
-        );
+        let edits = edit_prompts();
+        let src_sha = sha256_hex(edits.join("\u{0}").as_bytes());
         let rev = format!("bench27+editsrc@{}", &src_sha[..12]);
         let mut out = Vec::new();
         let mixes: [(&str, Vec<String>, u32); 2] = [
             ("code", CODE.iter().map(|s| s.to_string()).collect(), 700),
-            ("edit", edit_prompts(), 1500),
+            ("edit", edits, 1500),
         ];
         for (mix, prompts, max) in mixes {
             for (i, p) in prompts.into_iter().enumerate() {
@@ -130,7 +150,7 @@ mod tests {
         // python3: the three prompts bench27.py builds, joined with NUL
         assert_eq!(
             sha256_hex(e.join("\u{0}").as_bytes()),
-            "a4b4e38fc283bf5b4e7e3489f0efb3622596ce5026815462c9d4c59eef869305"
+            "86286a4727b612251a1c51e32b396d74fb1ddbd1eeddbfdd4289c752ef4d1bc1"
         );
         assert!(e[0].starts_with("Here is a C++ source file:\n```cpp\n"));
         assert!(e[2].ends_with("Output the complete updated file, nothing else."));
@@ -143,6 +163,15 @@ mod tests {
                 .next()
                 .unwrap();
             assert!(body.chars().count() <= 9000);
+            assert_eq!(
+                body.matches('{').count(),
+                body.matches('}').count(),
+                "edit snippet must end on balanced top-level boundaries"
+            );
+            assert!(
+                body.ends_with('}') || body.ends_with("};"),
+                "edit snippet must not truncate mid-statement"
+            );
         }
     }
 }
