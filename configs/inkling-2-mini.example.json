@@ -1,0 +1,49 @@
+{
+  "engine": "inkling2",
+  "exe": "<talus-repo>/rust/target/release/talus-cli",
+  "host": "127.0.0.1",
+  "port": 8088,
+  "model": "<models-dir>/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-Q4_K_XL.gguf",
+  "model_name": "inkling-2-mini",
+  "n_parallel": 4,
+  "args": [
+    "--serve",
+    "--dspark-gguf", "<models-dir>/Inkling-2-Mini-GGUF/dspark-Inkling-2-Mini-Q8_0.gguf",
+    "--mmproj", "<models-dir>/Inkling-2-Mini-GGUF/mmproj-BF16.gguf",
+    "--max-context", "131072",
+    "--eos-ids", "200006"
+  ],
+  "kv": {
+    "pool_tokens": 262144,
+    "grow": true,
+    "idle_evict_s": 3600,
+    "format": "fp16"
+  },
+  "tokenizer": "<models-dir>/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-Q4_K_XL.gguf",
+  "stop_tokens": [
+    "<|content_model_end_sampling|>"
+  ],
+  "think_open": "<|content_thinking|>",
+  "think_close": "<|end_message|>",
+  "thinking_tagged": true,
+  "env": {
+    "TALUS_KERNELS_PREBUILT": "<talus-repo>/build",
+    "TALUS_INKLING2_KERNELS_LIB": "<talus-repo>/build/libtalus_kernels_inkling2.so",
+    "STRATA_HIPBLASLT_TUNING": "<talus-repo>/tools/hip",
+    "TALUS_WARMUP_BATCH": "0"
+  },
+  "lib_dirs": [
+    "<rocm-sdk>/lib"
+  ],
+  "sampling": {
+    "temperature": 1.0,
+    "top_p": 1.0,
+    "top_k": 0,
+    "min_p": 0.0
+  },
+  "coresidency": {
+    "enabled": true,
+    "priority": "normal",
+    "min_headroom_gib": 10
+  }
+}
