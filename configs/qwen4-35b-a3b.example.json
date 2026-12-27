@@ -37,7 +37,7 @@
     "pool_tokens": 786432,
     "grow": true,
     "idle_evict_s": 43200,
-    "format": "rht_k4v4"
+    "format": "int8"
   },
   "speculation": {
     "drafter": "auto",
