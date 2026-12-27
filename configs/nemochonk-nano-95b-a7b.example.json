@@ -1,0 +1,70 @@
+{
+  "exe": "<talus-repo>/rust/target/release/talus-cli",
+  "engine": "nemochonk",
+  "host": "127.0.0.1",
+  "port": 8087,
+  "web-port": 8097,
+  "model": "<models-dir>/NemoChonk-Nano-95B-A7B-Preview-GGUF/NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE.gguf",
+  "model_name": "nemochonk-nano-95b-a7b",
+  "parallel_solo": false,
+  "think_repair": true,
+  "tool_call_recovery_tight": true,
+  "adaptive_decode_share": true,
+  "n_parallel": 4,
+  "args": [
+    "--serve",
+    "--spec", "3",
+    "--spec-min-p", "0.45",
+    "--mtp-draft-vocab", "en:49152",
+    "--trunk-quant", "balanced",
+    "--prefill-i8",
+    "--npu",
+    "--batch-mtp",
+    "--prefill", "2048",
+    "--mtp-window", "2048",
+    "--max-context", "262144"
+  ],
+  "kv": {
+    "pool_tokens": 524288,
+    "grow": true,
+    "idle_evict_s": 43200,
+    "format": "rht_k4v4"
+  },
+  "speculation": {
+    "drafter": "mtp",
+    "mtp_gguf": "<models-dir>/NemoChonk-Nano-95B-A7B-Preview-GGUF/mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE.gguf"
+  },
+  "tokenizer": "<models-dir>/NemoChonk-Nano-95B-A7B-Preview-GGUF/NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE.gguf",
+  "stop_tokens": [
+    "</s>"
+  ],
+  "think_open": "[THINK]",
+  "think_close": "[/THINK]",
+  "thinking_tagged": true,
+  "env": {
+    "TALUS_KERNELS_LIB": "<talus-repo>/build/libtalus_kernels_nemochonk.so",
+    "TALUS_NPU_DIR": "<talus-repo>/tools/npu",
+    "STRATA_HIPBLASLT_TUNING": "<talus-repo>/tools/hip",
+    "TALUS_WARMUP_BATCH": "0"
+  },
+  "lib_dirs": [
+    "<rocm-sdk>/lib"
+  ],
+  "sampling": {
+    "temperature": 1.0,
+    "top_p": 1.0,
+    "top_k": 0,
+    "min_p": 0.005
+  },
+  "vision": {
+    "native": true,
+    "family": "nemochonk",
+    "mmproj": "<models-dir>/NemoChonk-Nano-95B-A7B-Preview-GGUF/mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf",
+    "max_rows": 16384
+  },
+  "coresidency": {
+    "enabled": true,
+    "priority": "normal",
+    "min_headroom_gib": 10
+  }
+}

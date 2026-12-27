@@ -1,0 +1,51 @@
+{
+  "engine": "neutrino2",
+  "exe": "<talus-repo>/rust/target/release/talus-cli",
+  "host": "127.0.0.1",
+  "port": 8088,
+  "model": "<models-dir>/Neutrino-2/neutrino-2-mac.weights",
+  "model_name": "neutrino-2",
+  "adaptive_decode_share": true,
+  "n_parallel": 8,
+  "args": [
+    "--serve",
+    "--draft", "<models-dir>/Neutrino-2-Draft/neutrino-2-draft-mac-v4.weights",
+    "--max-context", "131072",
+    "--chunk", "1024",
+    "--eos-ids", "200006"
+  ],
+  "kv": {
+    "pool_tokens": 262144,
+    "grow": true,
+    "idle_evict_s": 3600,
+    "format": "rht_k4v4"
+  },
+  "tokenizer": "<models-dir>/Neutrino-2",
+  "stop_tokens": [
+    "<|content_model_end_sampling|>"
+  ],
+  "think_open": "<|content_thinking|>",
+  "think_close": "<|end_message|>",
+  "thinking_tagged": true,
+  "env": {
+    "TALUS_KERNELS_PREBUILT": "<talus-repo>/build",
+    "TALUS_INKLING2_KERNELS_LIB": "<talus-repo>/build/libtalus_kernels_inkling2.so",
+    "TALUS_NPU_DIR": "<talus-repo>/tools/npu",
+    "STRATA_HIPBLASLT_TUNING": "<talus-repo>/tools/hip",
+    "TALUS_WARMUP_BATCH": "0"
+  },
+  "lib_dirs": [
+    "<rocm-sdk>/lib"
+  ],
+  "sampling": {
+    "temperature": 1.0,
+    "top_p": 1.0,
+    "top_k": 0,
+    "min_p": 0.0
+  },
+  "coresidency": {
+    "enabled": true,
+    "priority": "normal",
+    "min_headroom_gib": 10
+  }
+}

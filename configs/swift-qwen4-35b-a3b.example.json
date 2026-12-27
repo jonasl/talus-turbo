@@ -1,0 +1,108 @@
+{
+  "_note": "Swift-Qwen4-35B-A3B serves from a locally constructed Strata pack plus a trunk-view GGUF, not straight from the HF download: build the trunk with tools/qwen4_split_gguf.py (--ple-gguf keeps pointing at the original shard), the pack with tools/iq_pack.py (it carries <pack>/tokenizer), the 40x256 expert profile with tools/qwen4_neutral_profile.py, and the --mtp runtime directory with tools/mtp_fetch.py + tools/mtp_pack.py + tools/mtp_qwen4_rt.py. Any quant or fine-tune of the family serves the same way; swap the pack/native/ple-gguf/dflash paths together.",
+  "exe": "<talus-repo>/rust/target/release/talus-cli",
+  "engine": "qwen4exp",
+  "host": "127.0.0.1",
+  "port": 8081,
+  "web-port": 8084,
+  "model_name": "swift-qwen4-35b-a3b",
+  "think_repair": true,
+  "tool_call_recovery_tight": true,
+  "adaptive_decode_share": true,
+  "n_parallel": 8,
+  "args": [
+    "--serve",
+    "--pack", "<models-dir>/Swift-Qwen4-35B-A3B-GGUF/packs/q4_k_xl",
+    "--native", "<models-dir>/Swift-Qwen4-35B-A3B-GGUF/Q4_K_XL/swift-qwen4-35b-a3b-q4_k_xl-trunk40.gguf",
+    "--ple-gguf", "<models-dir>/Swift-Qwen4-35B-A3B-GGUF/Q4_K_XL/Swift-Qwen4-35B-A3B-Q4_K_XL-00002-of-00002.gguf",
+    "--expert-profile", "<models-dir>/Swift-Qwen4-35B-A3B-GGUF/expert-profile-40x256.bin",
+    "--expert-cache", "10240",
+    "--prefill", "8192",
+    "--spec", "7",
+    "--spec-min-p", "0.75",
+    "--dflash", "<models-dir>/Swift-Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf",
+    "--mtp-window", "2048",
+    "--mtp-q4", "proj",
+    "--batch-mtp",
+    "--max-context", "262144",
+    "--conversation-cache-mib", "4096",
+    "--conversation-cache-min-tokens", "4096",
+    "--pcie-frac", "0",
+    "--ple-io", "mmap",
+    "--vram-reserve-mib", "1536",
+    "--pool-workers", "2",
+    "--aux-cpus", "9-15",
+    "--short-read", "24"
+  ],
+  "kv": {
+    "pool_tokens": 786432,
+    "grow": true,
+    "idle_evict_s": 43200,
+    "format": "rht_k4v4"
+  },
+  "speculation": {
+    "drafter": "auto",
+    "mtp_gguf": "<models-dir>/Swift-Qwen4-35B-A3B-GGUF/mtp/rt-dec7",
+    "draft_vocab": "<talus-repo>/data/draft_vocab_en.bin"
+  },
+  "tokenizer": "<models-dir>/Swift-Qwen4-35B-A3B-GGUF/packs/q4_k_xl/tokenizer",
+  "stop_tokens": [
+    "<|im_end|>"
+  ],
+  "env": {
+    "TALUS_KERNELS_LIB": "<talus-repo>/build/libtalus_kernels_qwen4_q4lite.so",
+    "STRATA_ARENA_MMAP": "1",
+    "STRATA_HIPBLASLT_TUNING": "<talus-repo>/tools/hip",
+    "STRATA_PF_FUSED": "1",
+    "STRATA_PF_GEMM": "1",
+    "STRATA_HC_UPMIX": "1",
+    "STRATA_PA_FAST": "1",
+    "STRATA_HIP_WMMA": "1",
+    "STRATA_SELECT_WMMA": "1",
+    "STRATA_HC_Q8": "1",
+    "STRATA_PF_SWITCH_MIN_T": "0",
+    "STRATA_PREFILL_STREAM_MIN": "32",
+    "STRATA_SH_STREAM": "1",
+    "STRATA_QFUSE": "1",
+    "STRATA_PF_HCDOWN_4K": "1",
+    "STRATA_Q8_PACKED": "1",
+    "STRATA_MMVQ_IL_HIP": "1",
+    "STRATA_HC_Q8_FUSED": "1",
+    "STRATA_PF_W16": "1",
+    "STRATA_PF_DM16": "1",
+    "STRATA_PF_HCDOWN": "1",
+    "TALUS_BATCH_MAX_T": "16",
+    "TALUS_SOLO_FIRST_MAX_TOKENS": "65536",
+    "STRATA_PF_W16_MIN": "1",
+    "TALUS_SOLO_AGAIN_MIN_LEFT": "96",
+    "STRATA_SELECT_F16": "1",
+    "TALUS_PF_W16_NCMP": "1",
+    "TALUS_PREFILL_FINAL_HEAD": "1"
+  },
+  "lib_dirs": [
+    "<rocm-sdk>/lib"
+  ],
+  "sampling": {
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "top_k": 20,
+    "min_p": 0.0
+  },
+  "vision": {
+    "native": true,
+    "mmproj": "<models-dir>/Swift-Qwen4-35B-A3B-GGUF/mmproj-BF16.gguf",
+    "max_rows": 65536,
+    "video": {
+      "ffmpeg_path": "/usr/bin/ffmpeg",
+      "ffprobe_path": "/usr/bin/ffprobe",
+      "fps": 2.0,
+      "max_frames": 64,
+      "timeout_secs": 120
+    }
+  },
+  "coresidency": {
+    "enabled": true,
+    "priority": "normal",
+    "min_headroom_gib": 10
+  }
+}

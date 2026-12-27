@@ -1,0 +1,55 @@
+{
+  "exe": "<talus-repo>/rust/target/release/talus-cli",
+  "engine": "gemma4",
+  "host": "127.0.0.1",
+  "port": 8085,
+  "model": "<models-dir>/gemma-4-26B-A4B-it-GGUF/gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf",
+  "model_name": "gemma-4-26b-a4b-it",
+  "args": [
+    "--serve",
+    "--eos-ids", "106,1",
+    "--max-context", "262144",
+    "--batch-mtp"
+  ],
+  "kv": {
+    "pool_tokens": 786432,
+    "grow": true,
+    "idle_evict_s": 43200,
+    "format": "int8"
+  },
+  "speculation": {
+    "mtp_gguf": "<models-dir>/gemma-4-26B-A4B-it-GGUF/MTP/mtp-gemma-4-26B-A4B-it-Q8_0.gguf"
+  },
+  "think_open": "<|channel>thought\n",
+  "think_close": "<channel|>",
+  "thinking_tagged": true,
+  "env": {
+    "STRATA_UMA_RESERVE_GIB": "5",
+    "STRATA_HIPBLASLT_TUNING": "<talus-repo>/tools/hip",
+    "TALUS_GEMMA4_TEMP": "0",
+    "STRATA_MMQ_KQ": "1",
+    "TALUS_GEMMA4_SLOT_RING": "1024",
+    "TALUS_WARMUP_BATCH": "0"
+  },
+  "lib_dirs": [
+    "<rocm-sdk>/lib"
+  ],
+  "sampling": {
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "top_k": 64,
+    "min_p": 0.0
+  },
+  "tokenizer": "<models-dir>/gemma-4-26B-A4B-it",
+  "n_parallel": 8,
+  "coresidency": {
+    "enabled": true,
+    "priority": "normal",
+    "min_headroom_gib": 10
+  },
+  "vision": {
+    "native": true,
+    "family": "gemma4",
+    "mmproj": "<models-dir>/gemma-4-26B-A4B-it-GGUF/mmproj-BF16.gguf"
+  }
+}
