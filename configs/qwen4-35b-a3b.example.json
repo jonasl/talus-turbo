@@ -29,7 +29,6 @@
     "--conversation-cache-min-tokens", "4096",
     "--pcie-frac", "0",
     "--ple-io", "mmap",
-    "--vram-reserve-mib", "1536",
     "--pool-workers", "2",
     "--aux-cpus", "9-15",
     "--short-read", "24"
