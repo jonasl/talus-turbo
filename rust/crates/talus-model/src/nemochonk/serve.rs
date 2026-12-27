@@ -2887,8 +2887,8 @@ impl EngineCore for NemochonkCore<'_> {
             self.eng.clear_vision_rows();
             let outcome = r.map_err(|e| {
                 let msg = engine_error_text(&e);
+                let _ = self.eng.reset_session(pick_s);
                 if msg.contains("nonfinite") {
-                    let _ = self.eng.reset_session(pick_s);
                     PrefillError::nonfinite(msg)
                 } else {
                     PrefillError::err(format!("prefill failed: {msg}"))
