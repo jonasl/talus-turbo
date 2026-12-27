@@ -427,10 +427,14 @@ impl KvVmmPool {
         } else {
             0
         };
-        if grow && !self.map_chunk(n as i64) {
-            // the trash chunk must always be backed so writes past reservation cannot fault
-            self.reset();
-            return Err("kv pool: cannot map initial trash chunk in VRAM".into());
+        if grow {
+            if let Err(reason) = self.map_chunk_detailed(n as i64) {
+                // the trash chunk must always be backed so writes past reservation cannot fault
+                self.reset();
+                return Err(format!(
+                    "kv pool: cannot map initial trash chunk in VRAM ({reason})"
+                ));
+            }
         }
         self.map.init(n);
         Ok(())
@@ -544,24 +548,29 @@ impl KvVmmPool {
         Some((&l.off, &l.per_chunk))
     }
 
-    /// Backs KV chunk `c` (and the trash at `n_chunks`) across every stage/layer: maps the VMM
-    /// granularity chunks it overlaps (refcounted), zeroing new and reused spans on the stage's stream.
-    /// False with everything rolled back when the driver refuses.
-    pub fn map_chunk(&mut self, c: i64) -> bool {
+    /// Returns `Ok(())` when KV chunk `c` (and the trash at `n_chunks`) is backed across every
+    /// stage/layer, or a descriptive error (with everything rolled back) when the driver refuses.
+    pub fn map_chunk_detailed(&mut self, c: i64) -> Result<(), String> {
         if !self.grow {
-            return true;
+            return Ok(());
         }
-        if c < 0 || c > self.n_chunks as i64 || self.chunk_mapped[c as usize] {
-            return c >= 0 && c <= self.n_chunks as i64 && self.chunk_mapped[c as usize];
+        if c < 0 || c > self.n_chunks as i64 {
+            return Err(format!(
+                "kv pool: chunk index {c} out of range (n_chunks={})",
+                self.n_chunks
+            ));
+        }
+        if self.chunk_mapped[c as usize] {
+            return Ok(());
         }
         let g = self.gran as u64;
         // (stage, layer, vmm chunk, newly mapped) of everything done so far, for the rollback.
         let mut done: Vec<(usize, usize, i64, bool)> = Vec::new();
-        let mut ok = true;
+        let mut fail_reason: Option<String> = None;
         'stages: for (si, st) in self.stages.iter_mut().enumerate() {
             let dev = st.device;
             let stream = st.stream;
-            let r = with_device(dev, || {
+            let r = with_device(dev, || -> Result<(), String> {
                 for (li, lp) in st.layers.iter_mut().enumerate() {
                     let Some(vmm) = lp.vmm.as_mut() else { continue };
                     for a in 0..lp.off.len() {
@@ -573,11 +582,13 @@ impl KvVmmPool {
                         for v in vc0..vc1 {
                             if lp.refs[v as usize] == 0 {
                                 if !vmm.map_range(v, v + 1, VmmChunk::default) {
-                                    return Err(());
+                                    return Err(format!(
+                                        "kv pool: VMM map_range failed for chunk {c} (stage={si} layer={li} array={a} granule={v})"
+                                    ));
                                 }
                                 // SAFETY: the granularity chunk `v` is mapped in this range and zeroed
                                 // before any lane can read it; the stream belongs to this stage.
-                                if unsafe {
+                                let rc = unsafe {
                                     hipMemsetAsync(
                                         (vmm.base() as usize + (v as u64 * g) as usize)
                                             as *mut c_void,
@@ -585,12 +596,14 @@ impl KvVmmPool {
                                         g as usize,
                                         stream,
                                     )
-                                } != hipSuccess
-                                {
+                                };
+                                if rc != hipSuccess {
                                     // as the C++ does: give this chunk straight back before rolling back.
                                     let h = vmm.unmap(v);
                                     unsafe { talus_hip::vmm::free_chunk(h) };
-                                    return Err(());
+                                    return Err(format!(
+                                        "kv pool: hipMemsetAsync failed for chunk {c} (stage={si} layer={li} array={a} granule={v}): {rc:?}"
+                                    ));
                                 }
                                 done.push((si, li, v, true));
                             } else {
@@ -601,32 +614,37 @@ impl KvVmmPool {
                         }
                         if any_reused {
                             // SAFETY: the reused span belongs to this layer's mapped range.
-                            if unsafe {
+                            let rc = unsafe {
                                 hipMemsetAsync(
                                     (vmm.base() as usize + byte0 as usize) as *mut c_void,
                                     0,
                                     (byte1 - byte0) as usize,
                                     stream,
                                 )
-                            } != hipSuccess
-                            {
-                                return Err(());
+                            };
+                            if rc != hipSuccess {
+                                return Err(format!(
+                                    "kv pool: hipMemsetAsync failed for reused span of chunk {c} (stage={si} layer={li} array={a}): {rc:?}"
+                                ));
                             }
                         }
                     }
                 }
                 // SAFETY: draining the stage's own stream.
-                if unsafe { hipStreamSynchronize(stream) } != hipSuccess {
-                    return Err(());
+                let rc = unsafe { hipStreamSynchronize(stream) };
+                if rc != hipSuccess {
+                    return Err(format!(
+                        "kv pool: hipStreamSynchronize failed for chunk {c} (stage={si}): {rc:?}"
+                    ));
                 }
                 Ok(())
             });
-            if r.is_err() {
-                ok = false;
+            if let Err(reason) = r {
+                fail_reason = Some(reason);
                 break 'stages;
             }
         }
-        if !ok {
+        if let Some(reason) = fail_reason {
             // rollback: drop refs and unmap+free what this call mapped, newest first.
             for (si, li, v, newly) in done.into_iter().rev() {
                 let st = &mut self.stages[si];
@@ -641,9 +659,20 @@ impl KvVmmPool {
                     }
                 }
             }
-            return false;
+            return Err(reason);
         }
         self.chunk_mapped[c as usize] = true;
+        Ok(())
+    }
+
+    /// Backs KV chunk `c` (and the trash at `n_chunks`) across every stage/layer: maps the VMM
+    /// granularity chunks it overlaps (refcounted), zeroing new and reused spans on the stage's stream.
+    /// False with everything rolled back when the driver refuses.
+    pub fn map_chunk(&mut self, c: i64) -> bool {
+        if let Err(reason) = self.map_chunk_detailed(c) {
+            eprintln!("{reason}");
+            return false;
+        }
         true
     }
 
@@ -1001,19 +1030,20 @@ impl KvVmmPool {
                 if let Some(pos) = self.retained_free.iter().position(|&r| r == c) {
                     self.retained_free.swap_remove(pos);
                 }
-                let mut mapped = self.map_chunk(c as i64);
-                if !mapped && !self.retained_free.is_empty() {
+                let mut map_res = self.map_chunk_detailed(c as i64);
+                if map_res.is_err() && !self.retained_free.is_empty() {
                     self.flush_retained();
-                    mapped = self.map_chunk(c as i64);
+                    map_res = self.map_chunk_detailed(c as i64);
                 }
-                if !mapped {
+                if let Err(reason) = map_res {
                     // undo: shrink the map back and unmap what this call mapped.
                     let undo: Vec<i32> = self.map.table(id)[old_held..idx].to_vec();
                     let _ = self.map.shrink(id, old_held);
                     for uc in undo {
                         self.unmap_chunk(uc as i64);
                     }
-                    return Ok(false);
+                    eprintln!("{reason}");
+                    return Err(reason);
                 }
             }
         }
@@ -1237,6 +1267,17 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("VMM unavailable"), "{err}");
         assert!(!p.active());
+    }
+
+    #[test]
+    fn map_chunk_detailed_reports_out_of_range() {
+        let mut p = KvVmmPool::default();
+        p.grow = true;
+        p.n_chunks = 4;
+        let err = p.map_chunk_detailed(5).unwrap_err();
+        assert!(err.contains("chunk index 5 out of range"), "{err}");
+        assert!(err.contains("n_chunks=4"), "{err}");
+        assert!(!p.map_chunk(5));
     }
 
     #[test]

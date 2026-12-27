@@ -98,7 +98,9 @@ fn chunk_new(gran: usize) -> VmmChunk {
     };
     let mut h: VmmChunk = std::ptr::null_mut();
     // SAFETY: `h` and `prop` are valid for the call; one granularity-sized pinned device chunk.
-    if unsafe { hipMemCreate(&mut h, gran, &prop, 0) } != hipSuccess {
+    let rc = unsafe { hipMemCreate(&mut h, gran, &prop, 0) };
+    if rc != hipSuccess {
+        eprintln!("talus-hip vmm: hipMemCreate({gran}) failed on device {dev}: {rc:?}");
         let _ = unsafe { hipGetLastError() };
         return std::ptr::null_mut();
     }
@@ -249,7 +251,7 @@ impl VmmRange {
 
     fn map_one(&mut self, i: i64, h: VmmChunk) -> bool {
         // SAFETY: the chunk maps exactly `gran` bytes at `base + i * gran` inside this range.
-        if unsafe {
+        let rc = unsafe {
             hipMemMap(
                 (self.base + i as usize * self.gran) as *mut c_void,
                 self.gran,
@@ -257,8 +259,12 @@ impl VmmRange {
                 h,
                 0,
             )
-        } != hipSuccess
-        {
+        };
+        if rc != hipSuccess {
+            eprintln!(
+                "talus-hip vmm: hipMemMap(chunk={i}, gran={}) failed: {rc:?}",
+                self.gran
+            );
             let _ = unsafe { hipGetLastError() };
             return false;
         }
@@ -283,15 +289,19 @@ impl VmmRange {
             flags: hipMemAccessFlagsProtReadWrite,
         };
         // SAFETY: the range covers `(hi - lo) * gran` readable+writable bytes inside this reservation.
-        if unsafe {
+        let rc = unsafe {
             hipMemSetAccess(
                 (self.base + lo as usize * self.gran) as *mut c_void,
                 (hi - lo) as usize * self.gran,
                 &d,
                 1,
             )
-        } != hipSuccess
-        {
+        };
+        if rc != hipSuccess {
+            eprintln!(
+                "talus-hip vmm: hipMemSetAccess(lo={lo}, hi={hi}, gran={}) failed on device {dev}: {rc:?}",
+                self.gran
+            );
             let _ = unsafe { hipGetLastError() };
             return false;
         }
