@@ -1,7 +1,8 @@
 {
-  "_note": "Swift-Qwen4-35B-A3B serves from a locally constructed Strata pack plus a trunk-view GGUF, not straight from the HF download: build the trunk with tools/qwen4_split_gguf.py (--ple-gguf keeps pointing at the original shard), the pack with tools/iq_pack.py (it carries <pack>/tokenizer), the 40x256 expert profile with tools/qwen4_neutral_profile.py, and the --mtp runtime directory with tools/mtp_fetch.py + tools/mtp_pack.py + tools/mtp_qwen4_rt.py. Any quant or fine-tune of the family serves the same way; swap the pack/native/ple-gguf/dflash paths together.",
+  "_note": "Swift-Qwen4-35B-A3B serves directly from the downloaded HF GGUF shards (no split GGUF, no Strata pack, no expert profile, and no pre-packed MTP directory needed). Pass speculation.mtp_gguf (a separate .gguf file) only if overriding the in-file blk.40 MTP head. tokenizer defaults to model when omitted.",
   "exe": "<talus-repo>/rust/target/release/talus-cli",
   "engine": "qwen4exp",
+  "model": "<models-dir>/Swift-Qwen4-35B-A3B-GGUF/Q4_K_XL/Swift-Qwen4-35B-A3B-Q4_K_XL-00001-of-00002.gguf",
   "host": "127.0.0.1",
   "port": 8081,
   "web-port": 8084,
@@ -12,10 +13,6 @@
   "n_parallel": 8,
   "args": [
     "--serve",
-    "--pack", "<models-dir>/Swift-Qwen4-35B-A3B-GGUF/packs/q4_k_xl",
-    "--native", "<models-dir>/Swift-Qwen4-35B-A3B-GGUF/Q4_K_XL/swift-qwen4-35b-a3b-q4_k_xl-trunk40.gguf",
-    "--ple-gguf", "<models-dir>/Swift-Qwen4-35B-A3B-GGUF/Q4_K_XL/Swift-Qwen4-35B-A3B-Q4_K_XL-00002-of-00002.gguf",
-    "--expert-profile", "<models-dir>/Swift-Qwen4-35B-A3B-GGUF/expert-profile-40x256.bin",
     "--expert-cache", "10240",
     "--prefill", "8192",
     "--spec", "7",
@@ -41,10 +38,8 @@
   },
   "speculation": {
     "drafter": "auto",
-    "mtp_gguf": "<models-dir>/Swift-Qwen4-35B-A3B-GGUF/mtp/rt-dec7",
     "draft_vocab": "<talus-repo>/data/draft_vocab_en.bin"
   },
-  "tokenizer": "<models-dir>/Swift-Qwen4-35B-A3B-GGUF/packs/q4_k_xl/tokenizer",
   "stop_tokens": [
     "<|im_end|>"
   ],

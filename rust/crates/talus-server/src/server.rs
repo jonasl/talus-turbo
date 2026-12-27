@@ -294,8 +294,13 @@ impl ServiceState {
                     .iter()
                     .any(|a| a == "--model" || a == "-m" || a == "--native" || a == "--pack");
                 if !has_model_arg && !config.model_path.is_empty() {
+                    let flag = if config.engine_kind == crate::config::EngineKind::Qwen4Exp {
+                        "--native"
+                    } else {
+                        "--model"
+                    };
                     args.insert(0, config.model_path.clone());
-                    args.insert(0, "--model".to_string());
+                    args.insert(0, flag.to_string());
                 }
                 let sub = StdioSubprocessEngine::spawn_with_log(
                     exe,
