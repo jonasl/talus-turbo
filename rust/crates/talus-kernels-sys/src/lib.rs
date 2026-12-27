@@ -30,6 +30,22 @@ pub struct tk_ctx {
 /// Opaque HIP stream handle (`hipStream_t`), created and owned by the host.
 pub type tk_stream = *mut c_void;
 
+/// Function pointer type for `tk_expert_residency_guard`.
+pub type TkExpertResidencyGuardFn = unsafe extern "C" fn(
+    *mut tk_ctx,
+    *mut i32,
+    i32,
+    *const u8,
+    *const u8,
+    i32,
+    *const i32,
+    i32,
+    *mut u32,
+    *mut i32,
+    i32,
+    tk_stream,
+) -> tk_status;
+
 /// Status return code (`0` == `TK_OK`; non-zero == [`tk_status_code`]).
 pub type tk_status = i32;
 
@@ -1002,6 +1018,21 @@ extern "C" {
         rows: i32,
         experts: i32,
         used: i32,
+        stream: tk_stream,
+    ) -> tk_status;
+    /// Speculative GPU-side MoE expert residency guard (HIP-graph capturable).
+    pub fn tk_expert_residency_guard(
+        ctx: *mut tk_ctx,
+        route_ids: *mut i32,
+        n_ids: i32,
+        resident_a: *const u8,
+        resident_b: *const u8,
+        n_experts: i32,
+        fallback_ptr: *const i32,
+        layer_id: i32,
+        miss_count: *mut u32,
+        miss_pairs: *mut i32,
+        max_misses: i32,
         stream: tk_stream,
     ) -> tk_status;
     pub fn tk_fill_pos(
@@ -3706,6 +3737,8 @@ pub struct LibTalusKernels {
             tk_stream,
         ) -> tk_status,
     >,
+    /// Speculative GPU-side MoE expert residency guard (optional: absent on older .so builds).
+    pub tk_expert_residency_guard: Option<TkExpertResidencyGuardFn>,
     pub tk_fill_pos:
         unsafe extern "C" fn(*mut tk_ctx, *mut i32, i32, i32, i32, tk_stream) -> tk_status,
     pub tk_fill_pos_dev:
@@ -6339,6 +6372,7 @@ impl LibTalusKernels {
                     tk_gemma4_qkv_post_store: pool.sym("tk_gemma4_qkv_post_store").ok(),
                     tk_gufo_wmma_attn_derived: pool.sym_g4("tk_gufo_wmma_attn_derived").ok(),
                     tk_gemma4_route_topk: pool.sym("tk_gemma4_route_topk").ok(),
+                    tk_expert_residency_guard: pool.sym("tk_expert_residency_guard").ok(),
                     tk_fill_pos: pool.sym("tk_fill_pos")?,
                     tk_fill_pos_dev: pool.sym("tk_fill_pos_dev")?,
                     tk_argmax_advance: pool.sym("tk_argmax_advance")?,
@@ -6723,6 +6757,7 @@ impl LibTalusKernels {
             tk_gemma4_qkv_post_store: Some(tk_gemma4_qkv_post_store),
             tk_gufo_wmma_attn_derived: Some(tk_gufo_wmma_attn_derived),
             tk_gemma4_route_topk: Some(tk_gemma4_route_topk),
+            tk_expert_residency_guard: Some(tk_expert_residency_guard),
             tk_fill_pos,
             tk_fill_pos_dev,
             tk_argmax_advance,
@@ -7410,6 +7445,7 @@ tk_status tk_gemma4_kv_mirror_kder(tk_ctx* ctx, const float* k_src, void* k_dst,
 tk_status tk_gemma4_qkv_post_store(tk_ctx* ctx, float* q, float* k, float* v, const float* q_norm, const float* k_norm, float eps, int32_t head_dim, int32_t n_kv, int32_t q_heads, int32_t t, const float* omega, const int32_t* pos, const float* post_w, int32_t pairs, float* kp_pool, float* vp_pool, void* k16, void* v16, int64_t p0, int32_t pool_rows, int32_t kder, int64_t qstride, int64_t stride, int32_t vk, float* q_out, tk_stream stream) { (void)ctx; (void)q; (void)k; (void)v; (void)q_norm; (void)k_norm; (void)eps; (void)head_dim; (void)n_kv; (void)q_heads; (void)t; (void)omega; (void)pos; (void)post_w; (void)pairs; (void)kp_pool; (void)vp_pool; (void)k16; (void)v16; (void)p0; (void)pool_rows; (void)kder; (void)qstride; (void)stride; (void)vk; (void)q_out; (void)stream; return TK_OK; }
 tk_status tk_gufo_wmma_attn_derived(tk_ctx* ctx, const float* q, const void* k_cache, const void* v_cache, float* out, int32_t rows, int32_t heads, int32_t kv_heads, int32_t head_dim, int32_t first_position, int32_t rope_pairs, tk_stream stream) { (void)ctx; (void)q; (void)k_cache; (void)v_cache; (void)out; (void)rows; (void)heads; (void)kv_heads; (void)head_dim; (void)first_position; (void)rope_pairs; (void)stream; return TK_OK; }
 tk_status tk_gemma4_route_topk(tk_ctx* ctx, const float* logits, const float* down_scale, int32_t* ids, float* weights, uint32_t* counts, int32_t rows, int32_t experts, int32_t used, tk_stream stream) { (void)ctx; (void)logits; (void)down_scale; (void)ids; (void)weights; (void)counts; (void)rows; (void)experts; (void)used; (void)stream; return TK_OK; }
+tk_status tk_expert_residency_guard(tk_ctx* ctx, int32_t* route_ids, int32_t n_ids, const uint8_t* resident_a, const uint8_t* resident_b, int32_t n_experts, const int32_t* fallback_ptr, int32_t layer_id, uint32_t* miss_count, int32_t* miss_pairs, int32_t max_misses, tk_stream stream) { (void)ctx; (void)route_ids; (void)n_ids; (void)resident_a; (void)resident_b; (void)n_experts; (void)fallback_ptr; (void)layer_id; (void)miss_count; (void)miss_pairs; (void)max_misses; (void)stream; return TK_OK; }
 tk_status tk_gemma4_head_norm_rope(tk_ctx* ctx, float* x, const float* w, int32_t rows, float eps, int32_t head_dim, const float* omega, const int32_t* pos_dev, int32_t pos_div, tk_stream stream) { (void)ctx; (void)x; (void)w; (void)rows; (void)eps; (void)head_dim; (void)omega; (void)pos_dev; (void)pos_div; (void)stream; return TK_OK; }
 tk_status tk_gemma4_head_norm_rope_post(tk_ctx* ctx, float* x, const float* w, int32_t rows, float eps, int32_t head_dim, const float* omega, const int32_t* pos_dev, int32_t pos_div, const float* post_w, int32_t pairs, tk_stream stream) { (void)ctx; (void)x; (void)w; (void)rows; (void)eps; (void)head_dim; (void)omega; (void)pos_dev; (void)pos_div; (void)post_w; (void)pairs; (void)stream; return TK_OK; }
 tk_status tk_gemma4_softcap_rows(tk_ctx* ctx, float* x, int64_t n, float cap, float inv_embd, tk_stream stream) { (void)ctx; (void)x; (void)n; (void)cap; (void)inv_embd; (void)stream; return TK_OK; }

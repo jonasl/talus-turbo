@@ -85,6 +85,10 @@ void rms_norm_weighted(float* x, const float* w, int64_t rows, int64_t cols, flo
 void post_attn_norm_residual(float* x, const float* w, float* y, float gamma, int64_t rows,
                              int64_t cols, float eps, void* stream);
 void router_prep(const float* x, float* y, int64_t rows, int64_t cols, float eps, void* stream);
+void expert_residency_guard(int32_t* route_ids, int32_t n_ids, const uint8_t* resident_a,
+                            const uint8_t* resident_b, int32_t n_experts, const int32_t* fallback_ptr,
+                            int32_t layer_id, uint32_t* miss_count, int32_t* miss_pairs,
+                            int32_t max_misses, void* stream);
 
 /// *seq = v in MAPPED PINNED memory - THE DOORBELL.  A KERNEL and not cudaEventRecord, because round 199
 /// found that an event record inside a capture is SILENTLY DROPPED while a kernel is captured normally, and

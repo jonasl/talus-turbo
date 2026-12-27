@@ -1114,6 +1114,11 @@ pub struct Inkling2Engine {
     pub expert_cache: Option<talus_mem::SparseVmmExpertCache>,
     pub expert_source: Option<talus_mem::AnyExpertSource>,
     pub expert_cache_cfg: talus_mem::ExpertCacheConfig,
+    /// True while capturing/running a GPU-guarded speculative step (emits `tk_expert_residency_guard`
+    /// instead of host-synced `route_ids` D2H).
+    guard_active: bool,
+    /// Lazily-allocated device shadow buffer for ShortConv-4 rollback on rare speculative decode misses.
+    sconv_shadow: DevBuf,
     pub conv_cache: TieredConvCache<Inkling2ParkedState>,
     pub dspark: Option<Inkling2Drafter>,
     fv51_npu: Option<Fv51NpuState>,
@@ -1173,8 +1178,14 @@ impl Inkling2Engine {
             .expert_cache_config
             .clone()
             .unwrap_or_else(talus_mem::ExpertCacheConfig::from_env);
-        let (weights, expert_cache, expert_source) =
+        let (weights, mut expert_cache, expert_source) =
             Inkling2Weights::load_with_expert_cache(&opts.model_path, &backend, &expert_cache_cfg)?;
+        if let Some(ref mut ec) = expert_cache {
+            let pairs: Vec<(usize, usize)> = (0..weights.meta.n_phys)
+                .map(|ip| (2 * ip, 2 * ip + 1))
+                .collect();
+            let _ = ec.init_gpu_guard(talus_core_api::DeviceId(0), pairs);
+        }
         let max_t = opts.max_chunk.max(MAX_VERIFY_TOKENS);
         let sc = Inkling2Scratch::alloc(&weights.meta, max_t, weights.is_fv51())?;
         let n_slots = opts.batch_slots.clamp(1, MAX_BATCH_SLOTS);
@@ -1274,6 +1285,8 @@ impl Inkling2Engine {
             expert_cache,
             expert_source,
             expert_cache_cfg,
+            guard_active: false,
+            sconv_shadow: DevBuf::empty(),
             conv_cache,
             dspark,
             fv51_npu,
@@ -1336,28 +1349,117 @@ impl Inkling2Engine {
             .unwrap_or_default()
     }
 
-    /// True when HIP decode/verify graphs may safely capture and replay: either expert caching is
-    /// off, or every expert across all layers is currently mapped in VMM (zero host sync needed).
+    /// True when the GPU residency guard kernel is available and every MoE layer has at least one
+    /// resident fallback expert (allowing zero-sync speculative HIP graph execution under partial
+    /// residency).
     #[inline]
-    fn graphs_allowed(&self) -> bool {
-        self.use_graphs
+    fn can_speculate_guard(&self) -> bool {
+        self.backend.lib().tk_expert_residency_guard.is_some()
             && self
                 .expert_cache
                 .as_ref()
-                .is_none_or(talus_mem::SparseVmmExpertCache::all_resident)
+                .is_some_and(talus_mem::SparseVmmExpertCache::guard_ready)
+    }
+
+    /// True when HIP decode/verify graphs may safely capture and replay: either expert caching is
+    /// off, all experts are resident, or the GPU residency guard is ready for partial residency.
+    #[inline]
+    fn graphs_allowed(&self) -> bool {
+        self.use_graphs
+            && match self.expert_cache.as_ref() {
+                None => true,
+                Some(ec) => ec.all_resident() || self.can_speculate_guard(),
+            }
+    }
+
+    /// Async GPU-side snapshot of `slot_ids`' ShortConv-4 histories into `self.sconv_shadow`
+    /// (~1.76 MiB/slot, ~7 us D2D, zero CPU sync) for exact rollback on a speculative decode miss.
+    fn snapshot_sconv_dev(&mut self, slot_ids: &[usize]) -> Result<()> {
+        let total_b: usize = slot_ids.iter().map(|&s| self.sessions[s].sc_bytes).sum();
+        if total_b == 0 {
+            return Ok(());
+        }
+        if self.sconv_shadow.bytes() < total_b {
+            self.sconv_shadow = DevBuf::alloc(total_b)?;
+        }
+        let mut off = 0usize;
+        let base = self.sconv_shadow.as_mut_ptr() as *mut u8;
+        for &s in slot_ids {
+            let sess = &self.sessions[s];
+            for b in sess
+                .sc_k_hist
+                .iter()
+                .chain(sess.sc_v_hist.iter())
+                .chain(sess.sc_attn_hist.iter())
+                .chain(sess.sc_mlp_hist.iter())
+            {
+                let n = b.bytes();
+                unsafe {
+                    hip_ok(
+                        hipMemcpyAsync(
+                            base.add(off) as *mut c_void,
+                            b.as_ptr(),
+                            n,
+                            hipMemcpyDeviceToDevice,
+                            self.stream,
+                        ),
+                        "sconv shadow save D2D",
+                    )?;
+                }
+                off += n;
+            }
+        }
+        Ok(())
+    }
+
+    /// Restores `slot_ids`' ShortConv-4 histories from `self.sconv_shadow` after a speculative miss.
+    fn restore_sconv_dev(&mut self, slot_ids: &[usize]) -> Result<()> {
+        let mut off = 0usize;
+        let base = self.sconv_shadow.as_ptr() as *const u8;
+        for &s in slot_ids {
+            let sess = &mut self.sessions[s];
+            for b in sess
+                .sc_k_hist
+                .iter_mut()
+                .chain(sess.sc_v_hist.iter_mut())
+                .chain(sess.sc_attn_hist.iter_mut())
+                .chain(sess.sc_mlp_hist.iter_mut())
+            {
+                let n = b.bytes();
+                unsafe {
+                    hip_ok(
+                        hipMemcpyAsync(
+                            b.as_mut_ptr(),
+                            base.add(off) as *const c_void,
+                            n,
+                            hipMemcpyDeviceToDevice,
+                            self.stream,
+                        ),
+                        "sconv shadow restore D2D",
+                    )?;
+                }
+                off += n;
+            }
+        }
+        Ok(())
     }
 
     /// Reclaims up to `target_bytes` of cold unpinned VMM expert chunks (`ShedClass::ExpertCache`).
     pub fn shrink_expert_cache(&mut self, target_bytes: u64) -> u64 {
-        let Some(ref mut ec) = self.expert_cache else {
-            return 0;
+        let (bytes, drop_g) = {
+            let Some(ref mut ec) = self.expert_cache else {
+                return 0;
+            };
+            let rep = ec.evict_coldest(target_bytes);
+            // Captured graphs remain valid as long as every layer still has >= 1 fallback expert
+            // for `tk_expert_residency_guard`; only drop if a layer was completely emptied.
+            let drop_g = rep.slots > 0 && !ec.all_resident() && !ec.guard_ready();
+            (rep.bytes, drop_g)
         };
-        let rep = ec.evict_coldest(target_bytes);
-        if rep.slots > 0 {
-            // Unmapped VMM chunks invalidate any captured decode/verify graph.
+        if drop_g {
             self.drop_graphs();
         }
-        rep.bytes
+        bytes
     }
 
     pub fn mem_figures(&self) -> Inkling2MemFigures {
@@ -2320,58 +2422,131 @@ impl Inkling2Engine {
         }
         self.upload_decode_tables(slot_ids)?;
 
-        if self.graphs_allowed() {
-            if let Some(&exec) = self.decode_graphs.get(&b_len) {
-                unsafe {
-                    hip_ok(hipGraphLaunch(exec, self.stream), "hipGraphLaunch decode")?;
+        let v_u = meta.vocab_unpadded;
+        let v_p = meta.vocab_padded;
+        let mut flat = vec![0.0f32; b_len * v_p];
+        let spec_guard = self.can_speculate_guard();
+        let max_attempts = if spec_guard { 4 } else { 1 };
+        let mut done = false;
+        for _attempt in 0..max_attempts {
+            let use_guard = self.can_speculate_guard();
+            if use_guard {
+                if !self
+                    .expert_cache
+                    .as_ref()
+                    .is_some_and(talus_mem::SparseVmmExpertCache::all_resident)
+                {
+                    self.snapshot_sconv_dev(slot_ids)?;
                 }
-            } else {
-                let mut graph: hipGraph_t = std::ptr::null_mut();
-                let mut exec: hipGraphExec_t = std::ptr::null_mut();
-                unsafe {
-                    hip_ok(
-                        hipStreamBeginCapture(
-                            self.stream,
-                            hipStreamCaptureMode::hipStreamCaptureModeThreadLocal,
-                        ),
-                        "hipStreamBeginCapture decode",
+                if let Some(ref mut ec) = self.expert_cache {
+                    ec.reset_guard_misses();
+                }
+                self.guard_active = true;
+            }
+            let step_res: Result<()> = (|| {
+                if self.graphs_allowed() {
+                    if let Some(&exec) = self.decode_graphs.get(&b_len) {
+                        unsafe {
+                            hip_ok(hipGraphLaunch(exec, self.stream), "hipGraphLaunch decode")?;
+                        }
+                    } else {
+                        let mut graph: hipGraph_t = std::ptr::null_mut();
+                        let mut exec: hipGraphExec_t = std::ptr::null_mut();
+                        unsafe {
+                            hip_ok(
+                                hipStreamBeginCapture(
+                                    self.stream,
+                                    hipStreamCaptureMode::hipStreamCaptureModeThreadLocal,
+                                ),
+                                "hipStreamBeginCapture decode",
+                            )?;
+                        }
+                        let mut no_cb: Option<&mut dyn FnMut(usize)> = None;
+                        let cap_res = self.run_48_visits(
+                            slot_ids,
+                            None,
+                            b_len,
+                            true,
+                            true,
+                            false,
+                            &[],
+                            &mut no_cb,
+                            None,
+                        );
+                        unsafe {
+                            let end_rc = hipStreamEndCapture(self.stream, &mut graph);
+                            if cap_res.is_err() || !end_rc.is_success() || graph.is_null() {
+                                if !graph.is_null() {
+                                    let _ = hipGraphDestroy(graph);
+                                }
+                                cap_res?;
+                                hip_ok(end_rc, "hipStreamEndCapture decode")?;
+                            }
+                            let inst_rc = hipGraphInstantiate(
+                                &mut exec,
+                                graph,
+                                std::ptr::null_mut(),
+                                std::ptr::null_mut(),
+                                0,
+                            );
+                            let _ = hipGraphDestroy(graph);
+                            hip_ok(inst_rc, "hipGraphInstantiate decode")?;
+                            hip_ok(hipGraphLaunch(exec, self.stream), "hipGraphLaunch decode")?;
+                        }
+                        self.decode_graphs.insert(b_len, exec);
+                    }
+                } else {
+                    let mut no_cb: Option<&mut dyn FnMut(usize)> = None;
+                    self.run_48_visits(
+                        slot_ids,
+                        None,
+                        b_len,
+                        true,
+                        true,
+                        false,
+                        &[],
+                        &mut no_cb,
+                        None,
                     )?;
                 }
-                let mut no_cb: Option<&mut dyn FnMut(usize)> = None;
-                let cap_res = self.run_48_visits(
-                    slot_ids,
-                    None,
-                    b_len,
-                    true,
-                    true,
-                    false,
-                    &[],
-                    &mut no_cb,
-                    None,
-                );
                 unsafe {
-                    let end_rc = hipStreamEndCapture(self.stream, &mut graph);
-                    if cap_res.is_err() || !end_rc.is_success() || graph.is_null() {
-                        if !graph.is_null() {
-                            let _ = hipGraphDestroy(graph);
-                        }
-                        cap_res?;
-                        hip_ok(end_rc, "hipStreamEndCapture decode")?;
-                    }
-                    let inst_rc = hipGraphInstantiate(
-                        &mut exec,
-                        graph,
-                        std::ptr::null_mut(),
-                        std::ptr::null_mut(),
-                        0,
-                    );
-                    let _ = hipGraphDestroy(graph);
-                    hip_ok(inst_rc, "hipGraphInstantiate decode")?;
-                    hip_ok(hipGraphLaunch(exec, self.stream), "hipGraphLaunch decode")?;
+                    hip_ok(
+                        hipMemcpyAsync(
+                            flat.as_mut_ptr() as *mut c_void,
+                            self.sc.logits.as_ptr(),
+                            b_len * v_p * 4,
+                            hipMemcpyDeviceToHost,
+                            self.stream,
+                        ),
+                        "d2h decode logits",
+                    )?;
+                    hip_ok(hipStreamSynchronize(self.stream), "sync decode logits")?;
                 }
-                self.decode_graphs.insert(b_len, exec);
+                Ok(())
+            })();
+            self.guard_active = false;
+            step_res?;
+            if use_guard {
+                let misses = self
+                    .expert_cache
+                    .as_mut()
+                    .map(talus_mem::SparseVmmExpertCache::take_guard_misses)
+                    .unwrap_or_default();
+                if !misses.is_empty() {
+                    self.restore_sconv_dev(slot_ids)?;
+                    if let (Some(ref mut ec), Some(ref mut es)) =
+                        (&mut self.expert_cache, &mut self.expert_source)
+                    {
+                        ec.fault_guard_misses(&misses, es).map_err(invalid)?;
+                    }
+                    continue;
+                }
             }
-        } else {
+            done = true;
+            break;
+        }
+        if !done {
+            // Pathological tiny slot cap: fall back to host-synced ungraphed step.
             let mut no_cb: Option<&mut dyn FnMut(usize)> = None;
             self.run_48_visits(
                 slot_ids,
@@ -2384,28 +2559,24 @@ impl Inkling2Engine {
                 &mut no_cb,
                 None,
             )?;
+            unsafe {
+                hip_ok(
+                    hipMemcpyAsync(
+                        flat.as_mut_ptr() as *mut c_void,
+                        self.sc.logits.as_ptr(),
+                        b_len * v_p * 4,
+                        hipMemcpyDeviceToHost,
+                        self.stream,
+                    ),
+                    "d2h decode logits",
+                )?;
+                hip_ok(hipStreamSynchronize(self.stream), "sync decode logits")?;
+            }
         }
 
         for (&s, &tok) in slot_ids.iter().zip(tokens.iter()) {
             self.sessions[s].n_seen += 1;
             self.sessions[s].seen_tokens.push(tok);
-        }
-
-        let v_u = meta.vocab_unpadded;
-        let v_p = meta.vocab_padded;
-        let mut flat = vec![0.0f32; b_len * v_p];
-        unsafe {
-            hip_ok(
-                hipMemcpyAsync(
-                    flat.as_mut_ptr() as *mut c_void,
-                    self.sc.logits.as_ptr(),
-                    b_len * v_p * 4,
-                    hipMemcpyDeviceToHost,
-                    self.stream,
-                ),
-                "d2h decode logits",
-            )?;
-            hip_ok(hipStreamSynchronize(self.stream), "sync decode logits")?;
         }
         if let Some(ref ds) = self.dspark {
             let d = meta.hidden;
@@ -3025,44 +3196,41 @@ impl Inkling2Engine {
                 "h2d verify pos_dev",
             )?;
         }
-        if self.graphs_allowed() {
-            let key = (slot, m);
-            if let Some(&exec) = self.verify_graphs.get(&key) {
-                unsafe {
-                    hip_ok(hipGraphLaunch(exec, self.stream), "hipGraphLaunch verify")?;
+        let v_u = meta.vocab_unpadded;
+        let v_p = meta.vocab_padded;
+        let mut flat = vec![0.0f32; m * v_p];
+        let spec_guard = self.can_speculate_guard();
+        let max_attempts = if spec_guard { 4 } else { 1 };
+        let mut done = false;
+        for _attempt in 0..max_attempts {
+            let use_guard = self.can_speculate_guard();
+            if use_guard {
+                if let Some(ref mut ec) = self.expert_cache {
+                    ec.reset_guard_misses();
                 }
-            } else {
-                let mut graph: hipGraph_t = std::ptr::null_mut();
-                let mut exec: hipGraphExec_t = std::ptr::null_mut();
-                unsafe {
-                    hip_ok(
-                        hipStreamBeginCapture(
-                            self.stream,
-                            hipStreamCaptureMode::hipStreamCaptureModeThreadLocal,
-                        ),
-                        "hipStreamBeginCapture verify",
-                    )?;
-                }
-                let mut no_cb: Option<&mut dyn FnMut(usize)> = None;
-                let cap_res = self.run_48_visits(
-                    &[slot],
-                    Some((slot, pos0)),
-                    m,
-                    true,
-                    true,
-                    false,
-                    &[],
-                    &mut no_cb,
-                    None,
-                );
-                unsafe {
-                    let end_rc = hipStreamEndCapture(self.stream, &mut graph);
-                    if cap_res.is_err() || !end_rc.is_success() || graph.is_null() {
-                        if !graph.is_null() {
-                            let _ = hipGraphDestroy(graph);
+                self.guard_active = true;
+            }
+            let step_res: Result<()> = (|| {
+                if self.graphs_allowed() {
+                    let key = (slot, m);
+                    if let Some(&exec) = self.verify_graphs.get(&key) {
+                        unsafe {
+                            hip_ok(hipGraphLaunch(exec, self.stream), "hipGraphLaunch verify")?;
                         }
-                        self.use_graphs = false;
-                        self.run_48_visits(
+                    } else {
+                        let mut graph: hipGraph_t = std::ptr::null_mut();
+                        let mut exec: hipGraphExec_t = std::ptr::null_mut();
+                        unsafe {
+                            hip_ok(
+                                hipStreamBeginCapture(
+                                    self.stream,
+                                    hipStreamCaptureMode::hipStreamCaptureModeThreadLocal,
+                                ),
+                                "hipStreamBeginCapture verify",
+                            )?;
+                        }
+                        let mut no_cb: Option<&mut dyn FnMut(usize)> = None;
+                        let cap_res = self.run_48_visits(
                             &[slot],
                             Some((slot, pos0)),
                             m,
@@ -3072,40 +3240,107 @@ impl Inkling2Engine {
                             &[],
                             &mut no_cb,
                             None,
-                        )?;
-                    } else {
-                        let inst_rc = hipGraphInstantiate(
-                            &mut exec,
-                            graph,
-                            std::ptr::null_mut(),
-                            std::ptr::null_mut(),
-                            0,
                         );
-                        let _ = hipGraphDestroy(graph);
-                        if !inst_rc.is_success() || exec.is_null() {
-                            self.use_graphs = false;
-                            self.run_48_visits(
-                                &[slot],
-                                Some((slot, pos0)),
-                                m,
-                                true,
-                                true,
-                                false,
-                                &[],
-                                &mut no_cb,
-                                None,
-                            )?;
-                        } else {
-                            self.verify_graphs.insert(key, exec);
-                            hip_ok(
-                                hipGraphLaunch(exec, self.stream),
-                                "hipGraphLaunch verify (first)",
-                            )?;
+                        unsafe {
+                            let end_rc = hipStreamEndCapture(self.stream, &mut graph);
+                            if cap_res.is_err() || !end_rc.is_success() || graph.is_null() {
+                                if !graph.is_null() {
+                                    let _ = hipGraphDestroy(graph);
+                                }
+                                self.use_graphs = false;
+                                self.run_48_visits(
+                                    &[slot],
+                                    Some((slot, pos0)),
+                                    m,
+                                    true,
+                                    true,
+                                    false,
+                                    &[],
+                                    &mut no_cb,
+                                    None,
+                                )?;
+                            } else {
+                                let inst_rc = hipGraphInstantiate(
+                                    &mut exec,
+                                    graph,
+                                    std::ptr::null_mut(),
+                                    std::ptr::null_mut(),
+                                    0,
+                                );
+                                let _ = hipGraphDestroy(graph);
+                                if !inst_rc.is_success() || exec.is_null() {
+                                    self.use_graphs = false;
+                                    self.run_48_visits(
+                                        &[slot],
+                                        Some((slot, pos0)),
+                                        m,
+                                        true,
+                                        true,
+                                        false,
+                                        &[],
+                                        &mut no_cb,
+                                        None,
+                                    )?;
+                                } else {
+                                    self.verify_graphs.insert(key, exec);
+                                    hip_ok(
+                                        hipGraphLaunch(exec, self.stream),
+                                        "hipGraphLaunch verify (first)",
+                                    )?;
+                                }
+                            }
                         }
                     }
+                } else {
+                    let mut no_cb: Option<&mut dyn FnMut(usize)> = None;
+                    self.run_48_visits(
+                        &[slot],
+                        Some((slot, pos0)),
+                        m,
+                        true,
+                        true,
+                        false,
+                        &[],
+                        &mut no_cb,
+                        None,
+                    )?;
+                }
+                unsafe {
+                    hip_ok(
+                        hipMemcpyAsync(
+                            flat.as_mut_ptr() as *mut c_void,
+                            self.sc.logits.as_ptr(),
+                            m * v_p * 4,
+                            hipMemcpyDeviceToHost,
+                            self.stream,
+                        ),
+                        "d2h verify logits",
+                    )?;
+                    hip_ok(hipStreamSynchronize(self.stream), "sync verify logits")?;
+                }
+                Ok(())
+            })();
+            self.guard_active = false;
+            step_res?;
+            if use_guard {
+                let misses = self
+                    .expert_cache
+                    .as_mut()
+                    .map(talus_mem::SparseVmmExpertCache::take_guard_misses)
+                    .unwrap_or_default();
+                if !misses.is_empty() {
+                    if let (Some(ref mut ec), Some(ref mut es)) =
+                        (&mut self.expert_cache, &mut self.expert_source)
+                    {
+                        ec.fault_guard_misses(&misses, es).map_err(invalid)?;
+                    }
+                    continue;
                 }
             }
-        } else {
+            done = true;
+            break;
+        }
+        if !done {
             let mut no_cb: Option<&mut dyn FnMut(usize)> = None;
             self.run_48_visits(
                 &[slot],
@@ -3118,27 +3353,23 @@ impl Inkling2Engine {
                 &mut no_cb,
                 None,
             )?;
+            unsafe {
+                hip_ok(
+                    hipMemcpyAsync(
+                        flat.as_mut_ptr() as *mut c_void,
+                        self.sc.logits.as_ptr(),
+                        m * v_p * 4,
+                        hipMemcpyDeviceToHost,
+                        self.stream,
+                    ),
+                    "d2h verify logits",
+                )?;
+                hip_ok(hipStreamSynchronize(self.stream), "sync verify logits")?;
+            }
         }
 
         self.sessions[slot].n_seen = end_pos;
         self.sessions[slot].seen_tokens.extend_from_slice(tokens);
-
-        let v_u = meta.vocab_unpadded;
-        let v_p = meta.vocab_padded;
-        let mut flat = vec![0.0f32; m * v_p];
-        unsafe {
-            hip_ok(
-                hipMemcpyAsync(
-                    flat.as_mut_ptr() as *mut c_void,
-                    self.sc.logits.as_ptr(),
-                    m * v_p * 4,
-                    hipMemcpyDeviceToHost,
-                    self.stream,
-                ),
-                "d2h verify logits",
-            )?;
-            hip_ok(hipStreamSynchronize(self.stream), "sync verify logits")?;
-        }
         Ok((0..m)
             .map(|i| flat[i * v_p..i * v_p + v_u].to_vec())
             .collect())
@@ -3272,47 +3503,44 @@ impl Inkling2Engine {
             )?;
         }
 
-        if self.graphs_allowed() {
-            let key = (slot, m);
-            if let Some(&exec) = self.verify_tree_graphs.get(&key) {
-                unsafe {
-                    hip_ok(
-                        hipGraphLaunch(exec, self.stream),
-                        "hipGraphLaunch verify_tree",
-                    )?;
+        let v_u = meta.vocab_unpadded;
+        let v_p = meta.vocab_padded;
+        let mut flat = vec![0.0f32; m * v_p];
+        let spec_guard = self.can_speculate_guard();
+        let max_attempts = if spec_guard { 4 } else { 1 };
+        let mut done = false;
+        for _attempt in 0..max_attempts {
+            let use_guard = self.can_speculate_guard();
+            if use_guard {
+                if let Some(ref mut ec) = self.expert_cache {
+                    ec.reset_guard_misses();
                 }
-            } else {
-                let mut graph: hipGraph_t = std::ptr::null_mut();
-                let mut exec: hipGraphExec_t = std::ptr::null_mut();
-                unsafe {
-                    hip_ok(
-                        hipStreamBeginCapture(
-                            self.stream,
-                            hipStreamCaptureMode::hipStreamCaptureModeThreadLocal,
-                        ),
-                        "hipStreamBeginCapture verify_tree",
-                    )?;
-                }
-                let mut no_cb: Option<&mut dyn FnMut(usize)> = None;
-                let cap_res = self.run_48_visits(
-                    &[slot],
-                    Some((slot, pos0)),
-                    m,
-                    true,
-                    true,
-                    true,
-                    &[],
-                    &mut no_cb,
-                    None,
-                );
-                unsafe {
-                    let end_rc = hipStreamEndCapture(self.stream, &mut graph);
-                    if cap_res.is_err() || !end_rc.is_success() || graph.is_null() {
-                        if !graph.is_null() {
-                            let _ = hipGraphDestroy(graph);
+                self.guard_active = true;
+            }
+            let step_res: Result<()> = (|| {
+                if self.graphs_allowed() {
+                    let key = (slot, m);
+                    if let Some(&exec) = self.verify_tree_graphs.get(&key) {
+                        unsafe {
+                            hip_ok(
+                                hipGraphLaunch(exec, self.stream),
+                                "hipGraphLaunch verify_tree",
+                            )?;
                         }
-                        self.use_graphs = false;
-                        self.run_48_visits(
+                    } else {
+                        let mut graph: hipGraph_t = std::ptr::null_mut();
+                        let mut exec: hipGraphExec_t = std::ptr::null_mut();
+                        unsafe {
+                            hip_ok(
+                                hipStreamBeginCapture(
+                                    self.stream,
+                                    hipStreamCaptureMode::hipStreamCaptureModeThreadLocal,
+                                ),
+                                "hipStreamBeginCapture verify_tree",
+                            )?;
+                        }
+                        let mut no_cb: Option<&mut dyn FnMut(usize)> = None;
+                        let cap_res = self.run_48_visits(
                             &[slot],
                             Some((slot, pos0)),
                             m,
@@ -3322,40 +3550,107 @@ impl Inkling2Engine {
                             &[],
                             &mut no_cb,
                             None,
-                        )?;
-                    } else {
-                        let inst_rc = hipGraphInstantiate(
-                            &mut exec,
-                            graph,
-                            std::ptr::null_mut(),
-                            std::ptr::null_mut(),
-                            0,
                         );
-                        let _ = hipGraphDestroy(graph);
-                        if !inst_rc.is_success() || exec.is_null() {
-                            self.use_graphs = false;
-                            self.run_48_visits(
-                                &[slot],
-                                Some((slot, pos0)),
-                                m,
-                                true,
-                                true,
-                                true,
-                                &[],
-                                &mut no_cb,
-                                None,
-                            )?;
-                        } else {
-                            self.verify_tree_graphs.insert(key, exec);
-                            hip_ok(
-                                hipGraphLaunch(exec, self.stream),
-                                "hipGraphLaunch verify_tree (first)",
-                            )?;
+                        unsafe {
+                            let end_rc = hipStreamEndCapture(self.stream, &mut graph);
+                            if cap_res.is_err() || !end_rc.is_success() || graph.is_null() {
+                                if !graph.is_null() {
+                                    let _ = hipGraphDestroy(graph);
+                                }
+                                self.use_graphs = false;
+                                self.run_48_visits(
+                                    &[slot],
+                                    Some((slot, pos0)),
+                                    m,
+                                    true,
+                                    true,
+                                    true,
+                                    &[],
+                                    &mut no_cb,
+                                    None,
+                                )?;
+                            } else {
+                                let inst_rc = hipGraphInstantiate(
+                                    &mut exec,
+                                    graph,
+                                    std::ptr::null_mut(),
+                                    std::ptr::null_mut(),
+                                    0,
+                                );
+                                let _ = hipGraphDestroy(graph);
+                                if !inst_rc.is_success() || exec.is_null() {
+                                    self.use_graphs = false;
+                                    self.run_48_visits(
+                                        &[slot],
+                                        Some((slot, pos0)),
+                                        m,
+                                        true,
+                                        true,
+                                        true,
+                                        &[],
+                                        &mut no_cb,
+                                        None,
+                                    )?;
+                                } else {
+                                    self.verify_tree_graphs.insert(key, exec);
+                                    hip_ok(
+                                        hipGraphLaunch(exec, self.stream),
+                                        "hipGraphLaunch verify_tree (first)",
+                                    )?;
+                                }
+                            }
                         }
                     }
+                } else {
+                    let mut no_cb: Option<&mut dyn FnMut(usize)> = None;
+                    self.run_48_visits(
+                        &[slot],
+                        Some((slot, pos0)),
+                        m,
+                        true,
+                        true,
+                        true,
+                        &[],
+                        &mut no_cb,
+                        None,
+                    )?;
+                }
+                unsafe {
+                    hip_ok(
+                        hipMemcpyAsync(
+                            flat.as_mut_ptr() as *mut c_void,
+                            self.sc.logits.as_ptr(),
+                            m * v_p * 4,
+                            hipMemcpyDeviceToHost,
+                            self.stream,
+                        ),
+                        "d2h verify_tree logits",
+                    )?;
+                    hip_ok(hipStreamSynchronize(self.stream), "sync verify_tree logits")?;
+                }
+                Ok(())
+            })();
+            self.guard_active = false;
+            step_res?;
+            if use_guard {
+                let misses = self
+                    .expert_cache
+                    .as_mut()
+                    .map(talus_mem::SparseVmmExpertCache::take_guard_misses)
+                    .unwrap_or_default();
+                if !misses.is_empty() {
+                    if let (Some(ref mut ec), Some(ref mut es)) =
+                        (&mut self.expert_cache, &mut self.expert_source)
+                    {
+                        ec.fault_guard_misses(&misses, es).map_err(invalid)?;
+                    }
+                    continue;
                 }
             }
-        } else {
+            done = true;
+            break;
+        }
+        if !done {
             let mut no_cb: Option<&mut dyn FnMut(usize)> = None;
             self.run_48_visits(
                 &[slot],
@@ -3368,23 +3663,19 @@ impl Inkling2Engine {
                 &mut no_cb,
                 None,
             )?;
-        }
-
-        let v_u = meta.vocab_unpadded;
-        let v_p = meta.vocab_padded;
-        let mut flat = vec![0.0f32; m * v_p];
-        unsafe {
-            hip_ok(
-                hipMemcpyAsync(
-                    flat.as_mut_ptr() as *mut c_void,
-                    self.sc.logits.as_ptr(),
-                    m * v_p * 4,
-                    hipMemcpyDeviceToHost,
-                    self.stream,
-                ),
-                "d2h verify_tree logits",
-            )?;
-            hip_ok(hipStreamSynchronize(self.stream), "sync verify_tree logits")?;
+            unsafe {
+                hip_ok(
+                    hipMemcpyAsync(
+                        flat.as_mut_ptr() as *mut c_void,
+                        self.sc.logits.as_ptr(),
+                        m * v_p * 4,
+                        hipMemcpyDeviceToHost,
+                        self.stream,
+                    ),
+                    "d2h verify_tree logits",
+                )?;
+                hip_ok(hipStreamSynchronize(self.stream), "sync verify_tree logits")?;
+            }
         }
         Ok((0..m)
             .map(|i| flat[i * v_p..i * v_p + v_u].to_vec())
@@ -5046,7 +5337,36 @@ impl Inkling2Engine {
             match &layer.proj {
                 Inkling2LayerProj::Fv51(fl) => {
                     let mut sparse_pinned = false;
-                    if let (Some(ec), Some(es)) =
+                    if eng.guard_active {
+                        if let (Some(guard_fn), Some(ec)) = (
+                            eng.backend.lib().tk_expert_residency_guard,
+                            eng.expert_cache.as_ref(),
+                        ) {
+                            if let Some(gp) = ec.guard_pair_ptrs(2 * ip, 2 * ip + 1) {
+                                let rc = unsafe {
+                                    guard_fn(
+                                        eng.backend.raw_ctx(),
+                                        eng.sc.route_ids.as_mut_ptr() as *mut i32,
+                                        n_ids as i32,
+                                        gp.resident_a,
+                                        gp.resident_b,
+                                        gp.n_experts,
+                                        gp.fallback_ptr,
+                                        gp.layer_id,
+                                        gp.miss_count,
+                                        gp.miss_pairs,
+                                        gp.max_misses,
+                                        s as tk_stream,
+                                    )
+                                };
+                                if rc != TK_OK {
+                                    return Err(invalid(format!(
+                                        "tk_expert_residency_guard fv51 failed: {rc}"
+                                    )));
+                                }
+                            }
+                        }
+                    } else if let (Some(ec), Some(es)) =
                         (eng.expert_cache.as_mut(), eng.expert_source.as_mut())
                     {
                         if !ec.layer_all_resident(2 * ip) || !ec.layer_all_resident(2 * ip + 1) {
@@ -5499,7 +5819,36 @@ impl Inkling2Engine {
                 }
                 Inkling2LayerProj::Gguf(gp) => {
                     let mut sparse_pinned_g = false;
-                    if let (Some(ec), Some(es)) =
+                    if eng.guard_active {
+                        if let (Some(guard_fn), Some(ec)) = (
+                            eng.backend.lib().tk_expert_residency_guard,
+                            eng.expert_cache.as_ref(),
+                        ) {
+                            if let Some(gp) = ec.guard_pair_ptrs(2 * ip, 2 * ip + 1) {
+                                let rc = unsafe {
+                                    guard_fn(
+                                        eng.backend.raw_ctx(),
+                                        eng.sc.route_ids.as_mut_ptr() as *mut i32,
+                                        n_ids as i32,
+                                        gp.resident_a,
+                                        gp.resident_b,
+                                        gp.n_experts,
+                                        gp.fallback_ptr,
+                                        gp.layer_id,
+                                        gp.miss_count,
+                                        gp.miss_pairs,
+                                        gp.max_misses,
+                                        s as tk_stream,
+                                    )
+                                };
+                                if rc != TK_OK {
+                                    return Err(invalid(format!(
+                                        "tk_expert_residency_guard gguf failed: {rc}"
+                                    )));
+                                }
+                            }
+                        }
+                    } else if let (Some(ec), Some(es)) =
                         (eng.expert_cache.as_mut(), eng.expert_source.as_mut())
                     {
                         if !ec.layer_all_resident(2 * ip) || !ec.layer_all_resident(2 * ip + 1) {

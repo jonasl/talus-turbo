@@ -10,9 +10,37 @@
 use std::ffi::c_void;
 
 use hip_sys::{hipDeviceSynchronize, hipMemcpy, hipMemcpyHostToDevice, hipSuccess};
+use talus_core_api::DeviceId;
 use talus_hip::vmm::{free_chunk, granularity, VmmRange};
+use talus_hip::HostMapped;
 
 use crate::expert_cache::EvictReport;
+
+/// Capacity of the GPU-side speculative miss log in `(layer_id, expert_id)` pairs.
+pub const GUARD_MAX_MISSES: usize = 2048;
+
+/// Device pointers passed to `tk_expert_residency_guard` / `tkn_expert_residency_guard` for a
+/// paired `(gate_up, down)` MoE layer during HIP-graphed speculative execution.
+#[derive(Debug, Clone, Copy)]
+pub struct GuardLayerPtrs {
+    pub resident_a: *const u8,
+    pub resident_b: *const u8,
+    pub n_experts: i32,
+    pub fallback_ptr: *const i32,
+    pub layer_id: i32,
+    pub miss_count: *mut u32,
+    pub miss_pairs: *mut i32,
+    pub max_misses: i32,
+}
+
+struct GpuResidencyGuard {
+    resident: HostMapped<u8>,
+    fallback: HostMapped<i32>,
+    miss_count: HostMapped<u32>,
+    miss_pairs: HostMapped<i32>,
+    max_n_experts: usize,
+    pairs: Vec<(usize, usize)>,
+}
 
 /// Default physical headroom floor (MiB) preserved while mapping new expert VMM chunks.
 pub const DEFAULT_EXPERT_MIN_FREE_MIB: u64 = 4096;
@@ -399,6 +427,7 @@ pub struct SparseVmmExpertCache {
     misses: u64,
     evictions: u64,
     staging: Vec<u8>,
+    guard: Option<GpuResidencyGuard>,
 }
 
 unsafe impl Send for SparseVmmExpertCache {}
@@ -467,7 +496,188 @@ impl SparseVmmExpertCache {
             misses: 0,
             evictions: 0,
             staging: vec![0u8; max_blob],
+            guard: None,
         })
+    }
+
+    /// Initializes host-mapped GPU residency guard buffers for speculative zero-sync MoE dispatch
+    /// and HIP graph capture under partial expert residency.
+    ///
+    /// `pairs` lists every `(layer_a, layer_b)` sparse layer pair (e.g. `(gate_up, down)` or
+    /// `(up, down)`) that shares one router `route_ids` tensor.
+    pub fn init_gpu_guard(&mut self, device: DeviceId, pairs: Vec<(usize, usize)>) -> bool {
+        let n_layers = self.layers.len();
+        let max_n_experts = self.layers.iter().map(|l| l.n_experts).max().unwrap_or(0);
+        if n_layers == 0 || max_n_experts == 0 || pairs.is_empty() {
+            return false;
+        }
+        let Ok(resident) = HostMapped::<u8>::new(device, n_layers * max_n_experts) else {
+            return false;
+        };
+        let Ok(mut fallback) = HostMapped::<i32>::new(device, n_layers) else {
+            return false;
+        };
+        fallback.fill(-1);
+        let Ok(miss_count) = HostMapped::<u32>::new(device, 1) else {
+            return false;
+        };
+        let Ok(miss_pairs) = HostMapped::<i32>::new(device, GUARD_MAX_MISSES * 2) else {
+            return false;
+        };
+        self.guard = Some(GpuResidencyGuard {
+            resident,
+            fallback,
+            miss_count,
+            miss_pairs,
+            max_n_experts,
+            pairs,
+        });
+        self.sync_guard_state();
+        true
+    }
+
+    /// Synchronizes host-mapped GPU residency bitmaps and per-pair fallback expert IDs from
+    /// `self.layers`. Only called when experts are mapped or evicted (never on hit).
+    fn sync_guard_state(&mut self) {
+        let Some(ref mut g) = self.guard else {
+            return;
+        };
+        let stride = g.max_n_experts;
+        for (li, l) in self.layers.iter().enumerate() {
+            let base = li * stride;
+            for (ei, &res) in l.resident.iter().enumerate() {
+                g.resident[base + ei] = u8::from(res);
+            }
+        }
+        for &(a, b) in &g.pairs {
+            let fb = self
+                .layers
+                .get(a)
+                .zip(self.layers.get(b))
+                .and_then(|(la, lb)| {
+                    la.resident
+                        .iter()
+                        .zip(lb.resident.iter())
+                        .position(|(&ra, &rb)| ra && rb)
+                })
+                .map_or(-1i32, |e| e as i32);
+            if a < g.fallback.len() {
+                g.fallback[a] = fb;
+            }
+        }
+    }
+
+    /// True when the GPU residency guard is initialized and every registered `(a, b)` pair has at
+    /// least one resident fallback expert (so full-model HIP graphs can safely execute even under
+    /// partial residency).
+    #[inline]
+    pub fn guard_ready(&self) -> bool {
+        self.guard.as_ref().is_some_and(|g| {
+            !g.pairs.is_empty()
+                && g.pairs
+                    .iter()
+                    .all(|&(a, _)| a < g.fallback.len() && g.fallback[a] >= 0)
+        })
+    }
+
+    /// Resets the GPU-side speculative miss counter before launching a guarded step/graph.
+    #[inline]
+    pub fn reset_guard_misses(&mut self) {
+        if let Some(ref mut g) = self.guard {
+            g.miss_count[0] = 0;
+        }
+    }
+
+    /// Returns GPU device pointers for launching `tk_expert_residency_guard` /
+    /// `tkn_expert_residency_guard` on the registered pair `(layer_a, layer_b)`.
+    pub fn guard_pair_ptrs(&self, layer_a: usize, layer_b: usize) -> Option<GuardLayerPtrs> {
+        let g = self.guard.as_ref()?;
+        let la = self.layers.get(layer_a)?;
+        if layer_b >= self.layers.len() || layer_a >= g.fallback.len() {
+            return None;
+        }
+        let res_base = g.resident.device_ptr() as *const u8;
+        let fb_base = g.fallback.device_ptr() as *const i32;
+        Some(GuardLayerPtrs {
+            resident_a: unsafe { res_base.add(layer_a * g.max_n_experts) },
+            resident_b: unsafe { res_base.add(layer_b * g.max_n_experts) },
+            n_experts: la.n_experts as i32,
+            fallback_ptr: unsafe { fb_base.add(layer_a) },
+            layer_id: layer_a as i32,
+            miss_count: g.miss_count.device_ptr() as *mut u32,
+            miss_pairs: g.miss_pairs.device_ptr() as *mut i32,
+            max_misses: GUARD_MAX_MISSES as i32,
+        })
+    }
+
+    /// Reads and resets any `(layer_a, expert_id)` misses recorded by the GPU guard during the
+    /// just-completed step. Returns an empty `Vec` with zero allocation on the common hit path.
+    pub fn take_guard_misses(&mut self) -> Vec<(usize, i32)> {
+        let Some(ref mut g) = self.guard else {
+            return Vec::new();
+        };
+        let raw_cnt = g.miss_count[0] as usize;
+        if raw_cnt == 0 {
+            return Vec::new();
+        }
+        let n = raw_cnt.min(GUARD_MAX_MISSES);
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            let lid = g.miss_pairs[i * 2];
+            let eid = g.miss_pairs[i * 2 + 1];
+            if lid >= 0 && eid >= 0 {
+                out.push((lid as usize, eid));
+            }
+        }
+        g.miss_count[0] = 0;
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// Faults in all `(layer_a, expert_id)` misses (along with each `layer_a`'s registered partner
+    /// `layer_b`) and updates the GPU residency guard bitmaps.
+    pub fn fault_guard_misses<S: ExpertSource + ?Sized>(
+        &mut self,
+        misses: &[(usize, i32)],
+        source: &mut S,
+    ) -> Result<usize, String> {
+        if misses.is_empty() {
+            return Ok(0);
+        }
+        let pairs_map: Vec<(usize, usize)> = self
+            .guard
+            .as_ref()
+            .map(|g| g.pairs.clone())
+            .unwrap_or_default();
+        let mut by_layer: std::collections::BTreeMap<usize, Vec<i32>> =
+            std::collections::BTreeMap::new();
+        for &(la, eid) in misses {
+            by_layer.entry(la).or_default().push(eid);
+        }
+        let mut total_loaded = 0usize;
+        for (la, mut ids) in by_layer {
+            ids.sort_unstable();
+            ids.dedup();
+            let lb = pairs_map.iter().find_map(|&(a, b)| (a == la).then_some(b));
+            self.pin_layer(la);
+            if let Some(b) = lb {
+                self.pin_layer(b);
+            }
+            let r = self.ensure_experts(la, &ids, source).and_then(|n1| {
+                if let Some(b) = lb {
+                    self.ensure_experts(b, &ids, source).map(|n2| n1 + n2)
+                } else {
+                    Ok(n1)
+                }
+            });
+            self.unpin_layer(la);
+            if let Some(b) = lb {
+                self.unpin_layer(b);
+            }
+            total_loaded += r?;
+        }
+        Ok(total_loaded)
     }
 
     /// Replaces the host memory probe used for `config.min_free_mib` enforcement.
@@ -612,6 +822,9 @@ impl SparseVmmExpertCache {
             l.stamps[e] = st;
             loaded += 1;
         }
+        if loaded > 0 {
+            self.sync_guard_state();
+        }
         Ok(loaded)
     }
 
@@ -659,6 +872,9 @@ impl SparseVmmExpertCache {
             report.slots += 1;
             report.chunks_unmapped += unmapped;
             report.bytes = report.bytes.saturating_add(bytes);
+        }
+        if report.slots > 0 {
+            self.sync_guard_state();
         }
         report
     }
@@ -718,6 +934,9 @@ impl SparseVmmExpertCache {
             report.slots += 1;
             report.chunks_unmapped += unmapped;
             report.bytes = report.bytes.saturating_add(bytes);
+        }
+        if report.slots > 0 {
+            self.sync_guard_state();
         }
         report
     }
@@ -1312,6 +1531,7 @@ mod tests {
             misses: 0,
             evictions: 0,
             staging: Vec::new(),
+            guard: None,
         };
 
         // Headroom 105 MiB vs floor 100 MiB + 2 MiB need = 102 MiB -> no eviction.
@@ -1357,6 +1577,7 @@ mod tests {
             misses: 0,
             evictions: 0,
             staging: Vec::new(),
+            guard: None,
         };
         assert!(cache.all_resident());
         assert!(cache.layer_all_resident(0));
@@ -1369,6 +1590,55 @@ mod tests {
         assert!(cache.layer_all_resident(1));
         assert!(!cache.layers[0].resident[0] && cache.layers[0].resident[1]);
         assert!(cache.layers[1].resident[0] && cache.layers[1].resident[1]);
+    }
+
+    #[test]
+    fn gpu_residency_guard_tracks_fallback_and_misses() {
+        let gran = 2usize << 20;
+        let mk_layer = |res: [bool; 2]| SparseLayer {
+            n_experts: 2,
+            spans: vec![(0, gran as u64), (gran as u64, gran as u64)],
+            stride: gran,
+            vmm: VmmRange::default(),
+            gran,
+            chunk_refs: vec![i32::from(res[0]), i32::from(res[1])],
+            resident: res.to_vec(),
+            resident_count: usize::from(res[0]) + usize::from(res[1]),
+            stamps: vec![1, 2],
+            pins: 0,
+        };
+        let mut cache = SparseVmmExpertCache {
+            layers: vec![mk_layer([false, true]), mk_layer([false, true])],
+            config: ExpertCacheConfig::default(),
+            mem_probe: Box::new(crate::probe::MockMemProbe::new(1 << 30)),
+            stamp_clock: 10,
+            hits: 0,
+            misses: 0,
+            evictions: 0,
+            staging: Vec::new(),
+            guard: None,
+        };
+        assert!(!cache.guard_ready());
+        assert!(cache.init_gpu_guard(DeviceId(0), vec![(0, 1)]));
+        // Expert 1 is resident in both layer 0 and layer 1 -> fallback = 1 -> guard ready!
+        assert!(cache.guard_ready());
+        let ptrs = cache.guard_pair_ptrs(0, 1).expect("guard ptrs");
+        assert_eq!(ptrs.layer_id, 0);
+        assert_eq!(ptrs.n_experts, 2);
+        // Simulate GPU guard recording a miss on (layer 0, expert 0).
+        if let Some(ref mut g) = cache.guard {
+            g.miss_pairs[0] = 0;
+            g.miss_pairs[1] = 0;
+            g.miss_pairs[2] = 0;
+            g.miss_pairs[3] = 0; // duplicate
+            g.miss_count[0] = 2;
+        }
+        let misses = cache.take_guard_misses();
+        assert_eq!(misses, vec![(0, 0)]);
+        assert!(cache.take_guard_misses().is_empty());
+        // Evicting expert 1 leaves no resident fallback -> guard_ready flips to false.
+        let _ = cache.evict_coldest(0);
+        assert!(!cache.guard_ready());
     }
 
     #[test]

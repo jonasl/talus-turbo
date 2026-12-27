@@ -57,6 +57,21 @@ pub const TKN_QTYPE_Q6_0: u32 = 106;
 pub const TKN_QTYPE_Q8_0_PACKED: u32 = 108;
 pub const KERNELS_LIB_NEMOCHONK: &str = "libtalus_kernels_nemochonk.so";
 
+/// Function pointer type for `tkn_expert_residency_guard`.
+pub type TknExpertResidencyGuardFn = unsafe extern "C" fn(
+    *mut i32,
+    c_int,
+    *const u8,
+    *const u8,
+    c_int,
+    *const i32,
+    c_int,
+    *mut u32,
+    *mut i32,
+    c_int,
+    S,
+) -> c_int;
+
 /// Returns true for quantized weight formats supported directly by `tkn_linear_q8`.
 #[inline]
 pub fn is_q8_1_weight_qtype(qtype: u32) -> bool {
@@ -207,6 +222,7 @@ pub struct Tkn {
         S,
     ) -> c_int,
     pub check_finite_f32: unsafe extern "C" fn(*const f32, c_int, *mut i32, c_int, S) -> c_int,
+    pub expert_residency_guard: Option<TknExpertResidencyGuardFn>,
     pub quantize_q8_1: unsafe extern "C" fn(*const f32, *mut c_void, c_int, c_int, S) -> c_int,
     pub hc_read:
         unsafe extern "C" fn(*const f32, *const f32, *mut f32, c_int, c_int, c_int, S) -> c_int,
@@ -1174,6 +1190,7 @@ impl Tkn {
                 argmax_prob_rows: load_sym(h, "tkn_argmax_prob_rows")?,
                 topk_logits_rows: load_sym(h, "tkn_topk_logits_rows")?,
                 check_finite_f32: load_sym(h, "tkn_check_finite_f32")?,
+                expert_residency_guard: load_sym(h, "tkn_expert_residency_guard").ok(),
                 quantize_q8_1: load_sym(h, "tkn_quantize_q8_1")?,
                 hc_read: load_sym(h, "tkn_hc_read")?,
                 hc_read_norm_q8: load_sym(h, "tkn_hc_read_norm_q8")?,

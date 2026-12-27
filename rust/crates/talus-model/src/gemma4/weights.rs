@@ -524,8 +524,14 @@ impl Gemma4Model {
         // like `mlock`, but the copy pinned them twice over: GTT pages plus
         // the page cache holding the file's. `TALUS_GEMMA4_COPY_WEIGHTS`
         // forces the copy path for A/B checks.
+        let want_sparse = expert_cfg.mode != talus_mem::ExpertCacheMode::Off
+            && talus_hip::vmm::available()
+            && file.path().is_some();
+        // Skip whole-file `hipHostRegister` when sparse VMM expert caching is active:
+        // `hipHostRegister` pins the entire GGUF mapping (including cold experts) in RAM,
+        // defeating physical VMM eviction on unified-memory APUs.
         let zero_copy = match (
-            std::env::var_os("TALUS_GEMMA4_COPY_WEIGHTS").is_none(),
+            !want_sparse && std::env::var_os("TALUS_GEMMA4_COPY_WEIGHTS").is_none(),
             file.mapped_base(),
         ) {
             (true, Some(base)) => {
@@ -622,9 +628,6 @@ impl Gemma4Model {
         let mut sparse_specs: Vec<(usize, usize)> = Vec::new();
         let mut sparse_layout: Vec<(u64, usize, usize)> = Vec::new();
         let mut sparse_kpad: Vec<Option<(usize, usize, usize)>> = Vec::new();
-        let want_sparse = expert_cfg.mode != talus_mem::ExpertCacheMode::Off
-            && talus_hip::vmm::available()
-            && file.path().is_some();
         let mut sparse_layer_ids: Vec<(usize, usize, usize, Option<usize>)> = Vec::new();
         let describe_sparse_exp = |name: &str,
                                    scale_name: Option<&str>|

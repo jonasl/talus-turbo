@@ -524,4 +524,37 @@ void router_prep(const float* x, float* y, int64_t rows, int64_t cols, float eps
     sync_if_needed(stream, "router_prep");
 }
 
+__global__ void expert_residency_guard_kernel(
+    int32_t* __restrict__ route_ids, int32_t n_ids, const uint8_t* __restrict__ resident_a,
+    const uint8_t* __restrict__ resident_b, int32_t n_experts, const int32_t* __restrict__ fallback_ptr,
+    int32_t layer_id, uint32_t* __restrict__ miss_count, int32_t* __restrict__ miss_pairs,
+    int32_t max_misses) {
+    const int32_t i = static_cast<int32_t>(blockIdx.x) * static_cast<int32_t>(blockDim.x)
+                    + static_cast<int32_t>(threadIdx.x);
+    if (i >= n_ids) return;
+    const int32_t eid = route_ids[i];
+    if (eid < 0 || eid >= n_experts) return;
+    const bool ok = (resident_a[eid] != 0) && (resident_b == nullptr || resident_b[eid] != 0);
+    if (!ok) {
+        const uint32_t slot = atomicAdd(miss_count, 1u);
+        if (static_cast<int32_t>(slot) < max_misses) {
+            miss_pairs[slot * 2] = layer_id;
+            miss_pairs[slot * 2 + 1] = eid;
+        }
+        route_ids[i] = *fallback_ptr;
+    }
+}
+
+void expert_residency_guard(int32_t* route_ids, int32_t n_ids, const uint8_t* resident_a,
+                            const uint8_t* resident_b, int32_t n_experts, const int32_t* fallback_ptr,
+                            int32_t layer_id, uint32_t* miss_count, int32_t* miss_pairs,
+                            int32_t max_misses, void* stream) {
+    if (n_ids <= 0 || n_experts <= 0) return;
+    const unsigned grid = (unsigned)((n_ids + 63) / 64);
+    expert_residency_guard_kernel<<<grid, 64, 0, (cudaStream_t)stream>>>(
+        route_ids, n_ids, resident_a, resident_b, n_experts, fallback_ptr, layer_id,
+        miss_count, miss_pairs, max_misses);
+    check_launch("expert_residency_guard");
+}
+
 }  // namespace strata::kernels

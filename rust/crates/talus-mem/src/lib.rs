@@ -46,8 +46,8 @@ pub use probe::{
 };
 pub use sparse_expert_cache::{
     fadvise_dontneed, parse_expert_cache_arg, AnyExpertSource, ExpertCacheConfig, ExpertCacheMode,
-    ExpertCacheStats, ExpertIoMode, ExpertSource, FileExpertSource, ShardedExpertSource,
-    SparseVmmExpertCache, DEFAULT_EXPERT_MIN_FREE_MIB,
+    ExpertCacheStats, ExpertIoMode, ExpertSource, FileExpertSource, GuardLayerPtrs,
+    ShardedExpertSource, SparseVmmExpertCache, DEFAULT_EXPERT_MIN_FREE_MIB,
 };
 
 /// Crate identifier.

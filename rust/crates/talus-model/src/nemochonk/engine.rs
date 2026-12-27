@@ -1018,6 +1018,10 @@ pub struct NemochonkEngine {
     pub expert_source: std::sync::Mutex<Option<talus_mem::ShardedExpertSource>>,
     moe_sparse_pair: Vec<Option<usize>>,
     pub expert_cache_cfg: talus_mem::ExpertCacheConfig,
+    /// True while capturing/running a GPU-guarded speculative HIP graph step.
+    guard_active: bool,
+    /// Lazily-allocated GPU shadow buffer for GDP state rollback on rare speculative decode misses.
+    gdp_shadow: DevBuf,
     active_session: usize,
     /// Sessions that must not be released by shared-pool pressure eviction.  The serve loop
     /// refreshes this set from its active decode/prefill/vision state before every quantum.
@@ -1477,7 +1481,7 @@ impl NemochonkEngine {
             .expert_cache_config
             .clone()
             .unwrap_or_else(talus_mem::ExpertCacheConfig::from_env);
-        let (weights, expert_cache, expert_source) = NemochonkWeights::load_with_expert_cache(
+        let (weights, mut expert_cache, expert_source) = NemochonkWeights::load_with_expert_cache(
             model_path,
             runtime_est,
             opt.trunk_quant,
@@ -1492,6 +1496,11 @@ impl NemochonkEngine {
                 moe_sparse_pair[li] = Some(next_moe_pair);
                 next_moe_pair += 1;
             }
+        }
+        if let Some(ref mut ec) = expert_cache {
+            let pairs: Vec<(usize, usize)> =
+                (0..next_moe_pair).map(|p| (2 * p, 2 * p + 1)).collect();
+            let _ = ec.init_gpu_guard(talus_core_api::DeviceId(0), pairs);
         }
         unsafe {
             (tkn.set_prefill_i8)(i32::from(opt.prefill_i8));
@@ -2007,6 +2016,8 @@ impl NemochonkEngine {
             expert_source: std::sync::Mutex::new(expert_source),
             moe_sparse_pair,
             expert_cache_cfg,
+            guard_active: false,
+            gdp_shadow: DevBuf::empty(),
             active_session: 0,
             pressure_protected: Vec::new(),
             pressure_eviction_enabled: false,
@@ -2697,17 +2708,123 @@ impl NemochonkEngine {
             .unwrap_or_default()
     }
 
-    /// True when HIP graphs may safely capture and replay: either expert caching is off, or
-    /// every expert across all MoE layers is currently mapped in VMM (zero host sync needed).
+    /// True when the GPU residency guard kernel is available and every MoE layer pair has at
+    /// least one resident fallback expert.
+    #[inline]
+    fn can_speculate_guard(&self) -> bool {
+        self.tkn.expert_residency_guard.is_some()
+            && self.expert_cache.lock().ok().is_some_and(|g| {
+                g.as_ref()
+                    .is_some_and(talus_mem::SparseVmmExpertCache::guard_ready)
+            })
+    }
+
+    #[inline]
+    fn experts_all_resident(&self) -> bool {
+        self.expert_cache.lock().ok().is_some_and(|g| {
+            g.as_ref()
+                .is_none_or(talus_mem::SparseVmmExpertCache::all_resident)
+        })
+    }
+
+    /// True when HIP graphs may safely capture and replay: either expert caching is off, all
+    /// experts are resident, or the GPU residency guard is ready for partial residency.
     #[inline]
     fn graphs_allowed(&self) -> bool {
         if !self.use_graphs {
             return false;
         }
-        self.expert_cache.lock().ok().is_some_and(|g| {
-            g.as_ref()
-                .is_none_or(talus_mem::SparseVmmExpertCache::all_resident)
-        })
+        self.experts_all_resident() || self.can_speculate_guard()
+    }
+
+    /// Async GPU-side snapshot of `slots`' GDP recurrent states (`conv_state` + `ssm_state`) into
+    /// `self.gdp_shadow` for exact rollback on a rare speculative decode miss.
+    fn snapshot_gdp_dev(&mut self, slots: &[usize]) -> Result<()> {
+        let total_b: usize = slots
+            .iter()
+            .flat_map(|&si| self.sessions[si].gdp.iter())
+            .map(|g| g.conv_state.bytes() + g.ssm_state.bytes())
+            .sum();
+        if total_b == 0 {
+            return Ok(());
+        }
+        if self.gdp_shadow.bytes() < total_b {
+            self.gdp_shadow = DevBuf::alloc(total_b)?;
+        }
+        let mut off = 0usize;
+        let base = self.gdp_shadow.as_mut_ptr() as *mut u8;
+        for &si in slots {
+            for g in &self.sessions[si].gdp {
+                let cb = g.conv_state.bytes();
+                ckh(
+                    unsafe {
+                        hip_sys::hipMemcpyAsync(
+                            base.add(off) as *mut c_void,
+                            g.conv_state.as_ptr(),
+                            cb,
+                            hip_sys::hipMemcpyKind::hipMemcpyDeviceToDevice,
+                            self.stream,
+                        )
+                    },
+                    "gdp shadow save conv D2D",
+                )?;
+                off += cb;
+                let sb = g.ssm_state.bytes();
+                ckh(
+                    unsafe {
+                        hip_sys::hipMemcpyAsync(
+                            base.add(off) as *mut c_void,
+                            g.ssm_state.as_ptr(),
+                            sb,
+                            hip_sys::hipMemcpyKind::hipMemcpyDeviceToDevice,
+                            self.stream,
+                        )
+                    },
+                    "gdp shadow save ssm D2D",
+                )?;
+                off += sb;
+            }
+        }
+        Ok(())
+    }
+
+    /// Restores `slots`' GDP recurrent states from `self.gdp_shadow` after a speculative miss.
+    fn restore_gdp_dev(&mut self, slots: &[usize]) -> Result<()> {
+        let mut off = 0usize;
+        let base = self.gdp_shadow.as_ptr() as *const u8;
+        for &si in slots {
+            for g in &mut self.sessions[si].gdp {
+                let cb = g.conv_state.bytes();
+                ckh(
+                    unsafe {
+                        hip_sys::hipMemcpyAsync(
+                            g.conv_state.as_mut_ptr(),
+                            base.add(off) as *const c_void,
+                            cb,
+                            hip_sys::hipMemcpyKind::hipMemcpyDeviceToDevice,
+                            self.stream,
+                        )
+                    },
+                    "gdp shadow restore conv D2D",
+                )?;
+                off += cb;
+                let sb = g.ssm_state.bytes();
+                ckh(
+                    unsafe {
+                        hip_sys::hipMemcpyAsync(
+                            g.ssm_state.as_mut_ptr(),
+                            base.add(off) as *const c_void,
+                            sb,
+                            hip_sys::hipMemcpyKind::hipMemcpyDeviceToDevice,
+                            self.stream,
+                        )
+                    },
+                    "gdp shadow restore ssm D2D",
+                )?;
+                off += sb;
+            }
+        }
+        Ok(())
     }
 
     /// Destroys all captured HIP graphs (re-captured lazily on next use).
@@ -2729,16 +2846,18 @@ impl NemochonkEngine {
 
     /// Reclaims up to `target_bytes` of cold unpinned VMM expert chunks (`ShedClass::ExpertCache`).
     pub fn shrink_expert_cache(&mut self, target_bytes: u64) -> u64 {
-        let rep = {
+        let (rep, drop_g) = {
             let Ok(mut guard) = self.expert_cache.lock() else {
                 return 0;
             };
             let Some(ref mut ec) = *guard else {
                 return 0;
             };
-            ec.evict_coldest(target_bytes)
+            let rep = ec.evict_coldest(target_bytes);
+            let drop_g = rep.slots > 0 && !ec.all_resident() && !ec.guard_ready();
+            (rep, drop_g)
         };
-        if rep.slots > 0 {
+        if drop_g {
             self.drop_graphs();
         }
         if rep.bytes > 0 {
@@ -4729,38 +4848,69 @@ impl NemochonkEngine {
             pair: None,
         };
         if let Some(pair_idx) = sparse_pair_idx {
-            let mut ec_g = self.expert_cache.lock().unwrap();
-            let mut es_g = self.expert_source.lock().unwrap();
-            if let (Some(ec), Some(es)) = (ec_g.as_mut(), es_g.as_mut()) {
-                if !ec.layer_all_resident(2 * pair_idx) || !ec.layer_all_resident(2 * pair_idx + 1)
-                {
-                    let n_ids = t * k;
-                    let mut h_ids = vec![0i32; n_ids];
-                    ckh(
-                        unsafe {
-                            hip_sys::hipMemcpyAsync(
-                                h_ids.as_mut_ptr() as *mut c_void,
-                                self.router_ids.as_ptr(),
-                                n_ids * 4,
-                                hip_sys::hipMemcpyDeviceToHost,
-                                self.stream,
-                            )
-                        },
-                        "nemochonk sparse router_ids D2H",
-                    )?;
-                    ckh(
-                        unsafe { hip_sys::hipStreamSynchronize(self.stream) },
-                        "nemochonk sparse router_ids sync",
-                    )?;
-                    h_ids.sort_unstable();
-                    h_ids.dedup();
-                    ec.pin_layer(2 * pair_idx);
-                    ec.pin_layer(2 * pair_idx + 1);
-                    _sparse_pin.pair = Some(pair_idx);
-                    let r_up = ec.ensure_experts(2 * pair_idx, &h_ids, es);
-                    let r_dn = r_up.and_then(|_| ec.ensure_experts(2 * pair_idx + 1, &h_ids, es));
-                    if let Err(err) = r_dn {
-                        return Err(CoreError::InvalidArgument { reason: err });
+            if self.guard_active {
+                if let Some(guard_fn) = self.tkn.expert_residency_guard {
+                    let gp_opt = self.expert_cache.lock().ok().and_then(|g| {
+                        g.as_ref()
+                            .and_then(|ec| ec.guard_pair_ptrs(2 * pair_idx, 2 * pair_idx + 1))
+                    });
+                    if let Some(gp) = gp_opt {
+                        ck(
+                            unsafe {
+                                guard_fn(
+                                    self.router_ids.as_mut_ptr() as *mut i32,
+                                    (t * k) as c_int,
+                                    gp.resident_a,
+                                    gp.resident_b,
+                                    gp.n_experts as c_int,
+                                    gp.fallback_ptr,
+                                    gp.layer_id as c_int,
+                                    gp.miss_count,
+                                    gp.miss_pairs,
+                                    gp.max_misses as c_int,
+                                    s,
+                                )
+                            },
+                            "tkn_expert_residency_guard",
+                        )?;
+                    }
+                }
+            } else {
+                let mut ec_g = self.expert_cache.lock().unwrap();
+                let mut es_g = self.expert_source.lock().unwrap();
+                if let (Some(ec), Some(es)) = (ec_g.as_mut(), es_g.as_mut()) {
+                    if !ec.layer_all_resident(2 * pair_idx)
+                        || !ec.layer_all_resident(2 * pair_idx + 1)
+                    {
+                        let n_ids = t * k;
+                        let mut h_ids = vec![0i32; n_ids];
+                        ckh(
+                            unsafe {
+                                hip_sys::hipMemcpyAsync(
+                                    h_ids.as_mut_ptr() as *mut c_void,
+                                    self.router_ids.as_ptr(),
+                                    n_ids * 4,
+                                    hip_sys::hipMemcpyDeviceToHost,
+                                    self.stream,
+                                )
+                            },
+                            "nemochonk sparse router_ids D2H",
+                        )?;
+                        ckh(
+                            unsafe { hip_sys::hipStreamSynchronize(self.stream) },
+                            "nemochonk sparse router_ids sync",
+                        )?;
+                        h_ids.sort_unstable();
+                        h_ids.dedup();
+                        ec.pin_layer(2 * pair_idx);
+                        ec.pin_layer(2 * pair_idx + 1);
+                        _sparse_pin.pair = Some(pair_idx);
+                        let r_up = ec.ensure_experts(2 * pair_idx, &h_ids, es);
+                        let r_dn =
+                            r_up.and_then(|_| ec.ensure_experts(2 * pair_idx + 1, &h_ids, es));
+                        if let Err(err) = r_dn {
+                            return Err(CoreError::InvalidArgument { reason: err });
+                        }
                     }
                 }
             }
@@ -6829,56 +6979,117 @@ impl NemochonkEngine {
             "hipMemcpyAsync graph pos",
         )?;
 
-        if let Some(&exec) = self.graph_cache.get(&key) {
-            return ckh(
-                unsafe { hip_sys::hipGraphLaunch(exec, self.stream) },
-                "hipGraphLaunch batch",
-            );
-        }
-
-        // Pre-allocate internal kernel scratch before capture so capture never calls hipMalloc!
-        let hp = &self.weights.hp;
-        ck(
-            unsafe {
-                (self.tkn.graph_prepare)(
-                    (self.max_chunk.max(MAX_VERIFY_ROWS) * hp.n_expert_used) as c_int,
-                    (MAX_VERIFY_ROWS * hp.n_head) as c_int,
-                )
-            },
-            "tkn_graph_prepare",
-        )?;
-        ckh(
-            unsafe { hip_sys::hipStreamSynchronize(self.stream) },
-            "hipStreamSynchronize pre-capture",
-        )?;
-        ckh(
-            unsafe {
-                hip_sys::hipStreamBeginCapture(
-                    self.stream,
-                    hip_sys::hipStreamCaptureMode::hipStreamCaptureModeThreadLocal,
-                )
-            },
-            "hipStreamBeginCapture",
-        )?;
-        let body_res = self.run_trunk_batch_posd(slots, &wlens[..b], kind, sparse_mask);
-        let mut graph: hip_sys::hipGraph_t = ptr::null_mut();
-        let end_rc = unsafe { hip_sys::hipStreamEndCapture(self.stream, &mut graph) };
-        body_res?;
-        ckh(end_rc, "hipStreamEndCapture")?;
-
-        let mut exec: hip_sys::hipGraphExec_t = ptr::null_mut();
-        let inst_rc = unsafe {
-            hip_sys::hipGraphInstantiate(&mut exec, graph, ptr::null_mut(), ptr::null_mut(), 0)
+        let spec_guard = self.can_speculate_guard();
+        let max_attempts = if spec_guard && !self.experts_all_resident() {
+            4
+        } else {
+            1
         };
-        unsafe {
-            let _ = hip_sys::hipGraphDestroy(graph);
+        for _attempt in 0..max_attempts {
+            let need_miss_check = spec_guard && !self.experts_all_resident();
+            if need_miss_check && kind != 1 {
+                self.snapshot_gdp_dev(slots)?;
+            }
+            if spec_guard {
+                if let Ok(mut ec_g) = self.expert_cache.lock() {
+                    if let Some(ec) = ec_g.as_mut() {
+                        ec.reset_guard_misses();
+                    }
+                }
+                self.guard_active = true;
+            }
+            let launch_res: Result<()> = (|| {
+                if let Some(&exec) = self.graph_cache.get(&key) {
+                    return ckh(
+                        unsafe { hip_sys::hipGraphLaunch(exec, self.stream) },
+                        "hipGraphLaunch batch",
+                    );
+                }
+
+                // Pre-allocate internal kernel scratch before capture so capture never calls hipMalloc!
+                let hp = &self.weights.hp;
+                ck(
+                    unsafe {
+                        (self.tkn.graph_prepare)(
+                            (self.max_chunk.max(MAX_VERIFY_ROWS) * hp.n_expert_used) as c_int,
+                            (MAX_VERIFY_ROWS * hp.n_head) as c_int,
+                        )
+                    },
+                    "tkn_graph_prepare",
+                )?;
+                ckh(
+                    unsafe { hip_sys::hipStreamSynchronize(self.stream) },
+                    "hipStreamSynchronize pre-capture",
+                )?;
+                ckh(
+                    unsafe {
+                        hip_sys::hipStreamBeginCapture(
+                            self.stream,
+                            hip_sys::hipStreamCaptureMode::hipStreamCaptureModeThreadLocal,
+                        )
+                    },
+                    "hipStreamBeginCapture",
+                )?;
+                let body_res = self.run_trunk_batch_posd(slots, &wlens[..b], kind, sparse_mask);
+                let mut graph: hip_sys::hipGraph_t = ptr::null_mut();
+                let end_rc = unsafe { hip_sys::hipStreamEndCapture(self.stream, &mut graph) };
+                body_res?;
+                ckh(end_rc, "hipStreamEndCapture")?;
+
+                let mut exec: hip_sys::hipGraphExec_t = ptr::null_mut();
+                let inst_rc = unsafe {
+                    hip_sys::hipGraphInstantiate(
+                        &mut exec,
+                        graph,
+                        ptr::null_mut(),
+                        ptr::null_mut(),
+                        0,
+                    )
+                };
+                unsafe {
+                    let _ = hip_sys::hipGraphDestroy(graph);
+                }
+                ckh(inst_rc, "hipGraphInstantiate")?;
+                self.graph_cache.insert(key, exec);
+                ckh(
+                    unsafe { hip_sys::hipGraphLaunch(exec, self.stream) },
+                    "hipGraphLaunch first",
+                )
+            })();
+            self.guard_active = false;
+            launch_res?;
+
+            if !need_miss_check {
+                return Ok(());
+            }
+            ckh(
+                unsafe { hip_sys::hipStreamSynchronize(self.stream) },
+                "hipStreamSynchronize guard miss check",
+            )?;
+            let misses = self
+                .expert_cache
+                .lock()
+                .ok()
+                .and_then(|mut g| {
+                    g.as_mut()
+                        .map(talus_mem::SparseVmmExpertCache::take_guard_misses)
+                })
+                .unwrap_or_default();
+            if misses.is_empty() {
+                return Ok(());
+            }
+            if kind != 1 {
+                self.restore_gdp_dev(slots)?;
+            }
+            let mut ec_g = self.expert_cache.lock().unwrap();
+            let mut es_g = self.expert_source.lock().unwrap();
+            if let (Some(ec), Some(es)) = (ec_g.as_mut(), es_g.as_mut()) {
+                ec.fault_guard_misses(&misses, es)
+                    .map_err(|reason| CoreError::InvalidArgument { reason })?;
+            }
         }
-        ckh(inst_rc, "hipGraphInstantiate")?;
-        self.graph_cache.insert(key, exec);
-        ckh(
-            unsafe { hip_sys::hipGraphLaunch(exec, self.stream) },
-            "hipGraphLaunch first",
-        )
+        // Pathological tiny slot cap: fall back to host-synced ungraphed trunk step.
+        self.run_trunk_batch_posd(slots, &wlens[..b], kind, sparse_mask)
     }
 
     /// Runs a chunk of `1..=max_chunk` contiguous tokens into the active session.
@@ -9321,52 +9532,106 @@ impl NemochonkEngine {
                 },
                 "hipMemcpyAsync tree pos",
             )?;
-            if let Some(&exec) = self.graph_cache.get(&key) {
-                return ckh(
-                    unsafe { hip_sys::hipGraphLaunch(exec, self.stream) },
-                    "hipGraphLaunch tree",
-                );
-            }
-            ck(
-                unsafe {
-                    (self.tkn.graph_prepare)(
-                        (self.max_chunk.max(MAX_VERIFY_ROWS) * hp.n_expert_used) as c_int,
-                        (MAX_VERIFY_ROWS * hp.n_head) as c_int,
-                    )
-                },
-                "tkn_graph_prepare tree",
-            )?;
-            ckh(
-                unsafe { hip_sys::hipStreamSynchronize(self.stream) },
-                "hipStreamSynchronize pre-tree-capture",
-            )?;
-            ckh(
-                unsafe {
-                    hip_sys::hipStreamBeginCapture(
-                        self.stream,
-                        hip_sys::hipStreamCaptureMode::hipStreamCaptureModeThreadLocal,
-                    )
-                },
-                "hipStreamBeginCapture tree",
-            )?;
-            let body_res = self.run_trunk_tree_view(total, is_sparse);
-            let mut graph: hip_sys::hipGraph_t = ptr::null_mut();
-            let end_rc = unsafe { hip_sys::hipStreamEndCapture(self.stream, &mut graph) };
-            body_res?;
-            ckh(end_rc, "hipStreamEndCapture tree")?;
-            let mut exec: hip_sys::hipGraphExec_t = ptr::null_mut();
-            let inst_rc = unsafe {
-                hip_sys::hipGraphInstantiate(&mut exec, graph, ptr::null_mut(), ptr::null_mut(), 0)
+            let spec_guard = self.can_speculate_guard();
+            let max_attempts = if spec_guard && !self.experts_all_resident() {
+                4
+            } else {
+                1
             };
-            unsafe {
-                let _ = hip_sys::hipGraphDestroy(graph);
+            for _attempt in 0..max_attempts {
+                let need_miss_check = spec_guard && !self.experts_all_resident();
+                if spec_guard {
+                    if let Ok(mut ec_g) = self.expert_cache.lock() {
+                        if let Some(ec) = ec_g.as_mut() {
+                            ec.reset_guard_misses();
+                        }
+                    }
+                    self.guard_active = true;
+                }
+                let launch_res: Result<()> = (|| {
+                    if let Some(&exec) = self.graph_cache.get(&key) {
+                        return ckh(
+                            unsafe { hip_sys::hipGraphLaunch(exec, self.stream) },
+                            "hipGraphLaunch tree",
+                        );
+                    }
+                    let hp = &self.weights.hp;
+                    ck(
+                        unsafe {
+                            (self.tkn.graph_prepare)(
+                                (self.max_chunk.max(MAX_VERIFY_ROWS) * hp.n_expert_used) as c_int,
+                                (MAX_VERIFY_ROWS * hp.n_head) as c_int,
+                            )
+                        },
+                        "tkn_graph_prepare tree",
+                    )?;
+                    ckh(
+                        unsafe { hip_sys::hipStreamSynchronize(self.stream) },
+                        "hipStreamSynchronize pre-tree-capture",
+                    )?;
+                    ckh(
+                        unsafe {
+                            hip_sys::hipStreamBeginCapture(
+                                self.stream,
+                                hip_sys::hipStreamCaptureMode::hipStreamCaptureModeThreadLocal,
+                            )
+                        },
+                        "hipStreamBeginCapture tree",
+                    )?;
+                    let body_res = self.run_trunk_tree_view(total, is_sparse);
+                    let mut graph: hip_sys::hipGraph_t = ptr::null_mut();
+                    let end_rc = unsafe { hip_sys::hipStreamEndCapture(self.stream, &mut graph) };
+                    body_res?;
+                    ckh(end_rc, "hipStreamEndCapture tree")?;
+                    let mut exec: hip_sys::hipGraphExec_t = ptr::null_mut();
+                    let inst_rc = unsafe {
+                        hip_sys::hipGraphInstantiate(
+                            &mut exec,
+                            graph,
+                            ptr::null_mut(),
+                            ptr::null_mut(),
+                            0,
+                        )
+                    };
+                    unsafe {
+                        let _ = hip_sys::hipGraphDestroy(graph);
+                    }
+                    ckh(inst_rc, "hipGraphInstantiate tree")?;
+                    self.graph_cache.insert(key, exec);
+                    ckh(
+                        unsafe { hip_sys::hipGraphLaunch(exec, self.stream) },
+                        "hipGraphLaunch tree first",
+                    )
+                })();
+                self.guard_active = false;
+                launch_res?;
+                if !need_miss_check {
+                    return Ok(());
+                }
+                ckh(
+                    unsafe { hip_sys::hipStreamSynchronize(self.stream) },
+                    "hipStreamSynchronize tree guard miss check",
+                )?;
+                let misses = self
+                    .expert_cache
+                    .lock()
+                    .ok()
+                    .and_then(|mut g| {
+                        g.as_mut()
+                            .map(talus_mem::SparseVmmExpertCache::take_guard_misses)
+                    })
+                    .unwrap_or_default();
+                if misses.is_empty() {
+                    return Ok(());
+                }
+                let mut ec_g = self.expert_cache.lock().unwrap();
+                let mut es_g = self.expert_source.lock().unwrap();
+                if let (Some(ec), Some(es)) = (ec_g.as_mut(), es_g.as_mut()) {
+                    ec.fault_guard_misses(&misses, es)
+                        .map_err(|reason| CoreError::InvalidArgument { reason })?;
+                }
             }
-            ckh(inst_rc, "hipGraphInstantiate tree")?;
-            self.graph_cache.insert(key, exec);
-            return ckh(
-                unsafe { hip_sys::hipGraphLaunch(exec, self.stream) },
-                "hipGraphLaunch tree first",
-            );
+            return self.verify_tree_solo_eager(slot, pos0, total);
         }
 
         self.verify_tree_solo_eager(slot, pos0, total)

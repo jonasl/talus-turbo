@@ -2423,6 +2423,36 @@ tk_status tk_gemma4_route_topk(tk_ctx*      ctx,
     TK_TRY_END(ctx)
 }
 
+tk_status tk_expert_residency_guard(tk_ctx*        ctx,
+                                    int32_t*       route_ids,
+                                    int32_t        n_ids,
+                                    const uint8_t* resident_a,
+                                    const uint8_t* resident_b,
+                                    int32_t        n_experts,
+                                    const int32_t* fallback_ptr,
+                                    int32_t        layer_id,
+                                    uint32_t*      miss_count,
+                                    int32_t*       miss_pairs,
+                                    int32_t        max_misses,
+                                    tk_stream      stream) TK_NOEXCEPT {
+    if (route_ids == nullptr || resident_a == nullptr || fallback_ptr == nullptr ||
+        miss_count == nullptr || miss_pairs == nullptr) {
+        return tk_null_err(ctx, "tk_expert_residency_guard: null pointer argument");
+    }
+    if (n_ids < 0 || n_experts <= 0 || max_misses < 0) {
+        return tk_arg_err(ctx, "tk_expert_residency_guard: invalid dimensions");
+    }
+    if (!ctx->has_gpu) {
+        return tk_hip_err(ctx, "tk_expert_residency_guard: no HIP device available");
+    }
+    TK_TRY_BEGIN
+    strata::kernels::expert_residency_guard(route_ids, n_ids, resident_a, resident_b, n_experts,
+                                            fallback_ptr, layer_id, miss_count, miss_pairs, max_misses,
+                                            tk_effective_stream(stream));
+    return TK_OK;
+    TK_TRY_END(ctx)
+}
+
 tk_status tk_gemma4_head_norm_rope(
     tk_ctx*        ctx,
     float*         x,

@@ -3965,10 +3965,46 @@ int tkn_moe_combine_norm_q8(const float* expert_out, const float* weights, const
     return last();
 }
 
+__global__ void k_expert_residency_guard(
+    int32_t* __restrict__ route_ids, int n_ids, const uint8_t* __restrict__ resident_a,
+    const uint8_t* __restrict__ resident_b, int n_experts, const int32_t* __restrict__ fallback_ptr,
+    int layer_id, uint32_t* __restrict__ miss_count, int32_t* __restrict__ miss_pairs,
+    int max_misses) {
+    const int i = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x)
+                + static_cast<int>(threadIdx.x);
+    if (i >= n_ids) return;
+    const int32_t eid = route_ids[i];
+    if (eid < 0 || eid >= n_experts) return;
+    const bool ok = (resident_a[eid] != 0) && (resident_b == nullptr || resident_b[eid] != 0);
+    if (!ok) {
+        const uint32_t slot = atomicAdd(miss_count, 1u);
+        if (static_cast<int>(slot) < max_misses) {
+            miss_pairs[slot * 2] = layer_id;
+            miss_pairs[slot * 2 + 1] = eid;
+        }
+        route_ids[i] = *fallback_ptr;
+    }
+}
+
 int tkn_check_finite_f32(const float* x, int n, int32_t* out_tag_elem, int tag, void* stream) {
     if (n <= 0 || !x || !out_tag_elem) return 0;
     const int blocks = min((n + 255) / 256, 64);
     k_check_finite_f32<<<blocks, 256, 0, S(stream)>>>(x, n, out_tag_elem, tag);
+    return last();
+}
+
+int tkn_expert_residency_guard(int32_t* route_ids, int n_ids, const uint8_t* resident_a,
+                               const uint8_t* resident_b, int n_experts,
+                               const int32_t* fallback_ptr, int layer_id, uint32_t* miss_count,
+                               int32_t* miss_pairs, int max_misses, void* stream) {
+    if (n_ids <= 0 || n_experts <= 0) return 0;
+    if (!route_ids || !resident_a || !fallback_ptr || !miss_count || !miss_pairs) {
+        return static_cast<int>(hipErrorInvalidValue);
+    }
+    const int blocks = (n_ids + 63) / 64;
+    k_expert_residency_guard<<<blocks, 64, 0, S(stream)>>>(
+        route_ids, n_ids, resident_a, resident_b, n_experts, fallback_ptr, layer_id,
+        miss_count, miss_pairs, max_misses);
     return last();
 }
 

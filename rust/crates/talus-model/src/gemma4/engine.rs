@@ -874,6 +874,9 @@ pub struct Gemma4Engine {
     pub expert_cache: std::sync::Mutex<Option<talus_mem::SparseVmmExpertCache>>,
     pub expert_source: std::sync::Mutex<Option<super::weights::Gemma4ExpertSource>>,
     pub expert_cache_cfg: talus_mem::ExpertCacheConfig,
+    /// True while running a speculative GPU-guarded decode step (emits `tk_expert_residency_guard`
+    /// instead of per-layer `ids` D2H + `hipStreamSynchronize`).
+    guard_active: bool,
     cur: usize,
     sc: Scratch,
     /// ω (inverse-frequency) vectors per layer type (index = is_full):
@@ -1081,8 +1084,16 @@ impl Gemma4Engine {
             .expert_cache_config
             .clone()
             .unwrap_or_else(talus_mem::ExpertCacheConfig::from_env);
-        let (model, expert_cache, expert_source) =
+        let (model, mut expert_cache, expert_source) =
             Gemma4Model::load_with_expert_cache(&opts.model_path, opts.device, &expert_cache_cfg)?;
+        if let Some(ref mut ec) = expert_cache {
+            let pairs: Vec<(usize, usize)> = model
+                .layers
+                .iter()
+                .filter_map(|l| l.sparse_expert_pair)
+                .collect();
+            let _ = ec.init_gpu_guard(talus_core_api::DeviceId(opts.device.max(0) as u32), pairs);
+        }
         // Grouped MoE prefill (P2) has two bodies: the MMQ pair (needs a tile
         // fit on both routed products; the library's own fit test) and the
         // vendored f16 WMMA routed GEMM (P6).  QAT smart-Q4_0 experts miss
@@ -1350,6 +1361,7 @@ impl Gemma4Engine {
             expert_cache: std::sync::Mutex::new(expert_cache),
             expert_source: std::sync::Mutex::new(expert_source),
             expert_cache_cfg,
+            guard_active: false,
             cur: 0,
             sc,
             rope_dev: [None, None],
@@ -4791,8 +4803,79 @@ impl Gemma4Engine {
 
     /// Runs one chunk (prefill when `tokens.len() > 1`). When `emit`, the
     /// final token's logits are staged to the host mirror.
+    #[inline]
+    fn can_speculate_guard(&self) -> bool {
+        self.tk.tk_expert_residency_guard.is_some()
+            && self.expert_cache.lock().ok().is_some_and(|g| {
+                g.as_ref()
+                    .is_some_and(talus_mem::SparseVmmExpertCache::guard_ready)
+            })
+    }
+
     fn forward(&mut self, tokens: &[i32], emit: bool) -> Result<()> {
         let mut disabled = talus_sched::LayerYieldPlanner::new(0.0);
+        // For decode / small non-grouped steps, run speculative GPU-guarded dispatch so all 30
+        // MoE layers execute with zero per-layer `hipStreamSynchronize` stalls even under partial
+        // expert residency. On rare cold miss, rewind KV cursors, fault missed experts, and replay.
+        if tokens.len() < group_min_tok() && self.can_speculate_guard() {
+            let sess_idx = self.cur;
+            let saved_seen = self.sessions[sess_idx].n_seen;
+            let saved_pools: Vec<(usize, usize)> = self.sessions[sess_idx]
+                .pools
+                .iter()
+                .map(|p| (p.next, p.stored))
+                .collect();
+            for _attempt in 0..4 {
+                if let Ok(mut ec_g) = self.expert_cache.lock() {
+                    if let Some(ec) = ec_g.as_mut() {
+                        ec.reset_guard_misses();
+                    }
+                }
+                self.guard_active = true;
+                let res =
+                    self.forward_yield(tokens, emit, &mut disabled, false, 0.0, &mut |_, _| {
+                        Ok((0.0, false))
+                    });
+                self.guard_active = false;
+                res?;
+                if !emit {
+                    let sy_rc = unsafe { hip_sys::hipStreamSynchronize(self.stream as _) };
+                    if sy_rc != hip_sys::hipSuccess {
+                        return Err(CoreError::HipError {
+                            code: sy_rc.0,
+                            message: "gemma4 guard miss sync".into(),
+                        });
+                    }
+                }
+                let misses = self
+                    .expert_cache
+                    .lock()
+                    .ok()
+                    .and_then(|mut g| {
+                        g.as_mut()
+                            .map(talus_mem::SparseVmmExpertCache::take_guard_misses)
+                    })
+                    .unwrap_or_default();
+                if misses.is_empty() {
+                    return Ok(());
+                }
+                // Rewind KV cursors (KV writes at the same logical positions are idempotent on replay).
+                self.sessions[sess_idx].n_seen = saved_seen;
+                for (p, &(nxt, st)) in self.sessions[sess_idx]
+                    .pools
+                    .iter_mut()
+                    .zip(saved_pools.iter())
+                {
+                    p.next = nxt;
+                    p.stored = st;
+                }
+                let mut ec_g = self.expert_cache.lock().unwrap();
+                let mut es_g = self.expert_source.lock().unwrap();
+                if let (Some(ec), Some(es)) = (ec_g.as_mut(), es_g.as_mut()) {
+                    ec.fault_guard_misses(&misses, es).map_err(invalid)?;
+                }
+            }
+        }
         let _ = self.forward_yield(tokens, emit, &mut disabled, false, 0.0, &mut |_, _| {
             Ok((0.0, false))
         })?;
@@ -6650,62 +6733,95 @@ impl Gemma4Engine {
             .flatten();
         let mut sparse_pinned = false;
         if let Some((gu_s, dn_s)) = sparse_pair {
-            let mut ec_g = self.expert_cache.lock().unwrap();
-            let mut es_g = self.expert_source.lock().unwrap();
-            if let (Some(ec), Some(es)) = (ec_g.as_mut(), es_g.as_mut()) {
-                let need_fault = !ec.layer_all_resident(gu_s)
-                    || !ec.layer_all_resident(dn_s)
-                    || sparse_pad.is_some_and(|ps| !ec.layer_all_resident(ps));
-                if need_fault {
-                    let n_ids = t * K_TOP_K;
-                    let mut h_ids = vec![0i32; n_ids];
-                    let cp_rc = unsafe {
-                        hip_sys::hipMemcpyAsync(
-                            h_ids.as_mut_ptr() as *mut c_void,
-                            self.sc.ids.as_ptr(),
-                            n_ids * 4,
-                            hip_sys::hipMemcpyDeviceToHost,
-                            self.stream as _,
-                        )
-                    };
-                    if cp_rc != hip_sys::hipSuccess {
-                        return Err(CoreError::HipError {
-                            code: cp_rc.0,
-                            message: "gemma4 sparse route ids hipMemcpyAsync D2H".into(),
-                        });
-                    }
-                    let sy_rc = unsafe { hip_sys::hipStreamSynchronize(self.stream as _) };
-                    if sy_rc != hip_sys::hipSuccess {
-                        return Err(CoreError::HipError {
-                            code: sy_rc.0,
-                            message: "gemma4 sparse route ids hipStreamSynchronize".into(),
-                        });
-                    }
-                    h_ids.sort_unstable();
-                    h_ids.dedup();
-                    ec.pin_layer(gu_s);
-                    ec.pin_layer(dn_s);
-                    if let Some(ps) = sparse_pad {
-                        ec.pin_layer(ps);
-                    }
-                    sparse_pinned = true;
-                    let r = ec
-                        .ensure_experts(gu_s, &h_ids, es)
-                        .and_then(|_| ec.ensure_experts(dn_s, &h_ids, es))
-                        .and_then(|_| {
-                            if let Some(ps) = sparse_pad {
-                                ec.ensure_experts(ps, &h_ids, es).map(|_| ())
-                            } else {
-                                Ok(())
-                            }
-                        });
-                    if let Err(err) = r {
-                        ec.unpin_layer(gu_s);
-                        ec.unpin_layer(dn_s);
-                        if let Some(ps) = sparse_pad {
-                            ec.unpin_layer(ps);
+            if self.guard_active && sparse_pad.is_none() {
+                if let Some(guard_fn) = self.tk.tk_expert_residency_guard {
+                    let gp_opt = self
+                        .expert_cache
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.as_ref().and_then(|ec| ec.guard_pair_ptrs(gu_s, dn_s)));
+                    if let Some(gp) = gp_opt {
+                        let rc = unsafe {
+                            guard_fn(
+                                self.ctx,
+                                self.sc.ids.as_mut_ptr() as *mut i32,
+                                (t * K_TOP_K) as i32,
+                                gp.resident_a,
+                                gp.resident_b,
+                                gp.n_experts,
+                                gp.fallback_ptr,
+                                gp.layer_id,
+                                gp.miss_count,
+                                gp.miss_pairs,
+                                gp.max_misses,
+                                self.stream,
+                            )
+                        };
+                        if rc != talus_kernels_sys::TK_OK {
+                            return Err(invalid(format!(
+                                "gemma4 tk_expert_residency_guard failed: {rc}"
+                            )));
                         }
-                        return Err(invalid(err));
+                    }
+                }
+            } else {
+                let mut ec_g = self.expert_cache.lock().unwrap();
+                let mut es_g = self.expert_source.lock().unwrap();
+                if let (Some(ec), Some(es)) = (ec_g.as_mut(), es_g.as_mut()) {
+                    let need_fault = !ec.layer_all_resident(gu_s)
+                        || !ec.layer_all_resident(dn_s)
+                        || sparse_pad.is_some_and(|ps| !ec.layer_all_resident(ps));
+                    if need_fault {
+                        let n_ids = t * K_TOP_K;
+                        let mut h_ids = vec![0i32; n_ids];
+                        let cp_rc = unsafe {
+                            hip_sys::hipMemcpyAsync(
+                                h_ids.as_mut_ptr() as *mut c_void,
+                                self.sc.ids.as_ptr(),
+                                n_ids * 4,
+                                hip_sys::hipMemcpyDeviceToHost,
+                                self.stream as _,
+                            )
+                        };
+                        if cp_rc != hip_sys::hipSuccess {
+                            return Err(CoreError::HipError {
+                                code: cp_rc.0,
+                                message: "gemma4 sparse route ids hipMemcpyAsync D2H".into(),
+                            });
+                        }
+                        let sy_rc = unsafe { hip_sys::hipStreamSynchronize(self.stream as _) };
+                        if sy_rc != hip_sys::hipSuccess {
+                            return Err(CoreError::HipError {
+                                code: sy_rc.0,
+                                message: "gemma4 sparse route ids hipStreamSynchronize".into(),
+                            });
+                        }
+                        h_ids.sort_unstable();
+                        h_ids.dedup();
+                        ec.pin_layer(gu_s);
+                        ec.pin_layer(dn_s);
+                        if let Some(ps) = sparse_pad {
+                            ec.pin_layer(ps);
+                        }
+                        sparse_pinned = true;
+                        let r = ec
+                            .ensure_experts(gu_s, &h_ids, es)
+                            .and_then(|_| ec.ensure_experts(dn_s, &h_ids, es))
+                            .and_then(|_| {
+                                if let Some(ps) = sparse_pad {
+                                    ec.ensure_experts(ps, &h_ids, es).map(|_| ())
+                                } else {
+                                    Ok(())
+                                }
+                            });
+                        if let Err(err) = r {
+                            ec.unpin_layer(gu_s);
+                            ec.unpin_layer(dn_s);
+                            if let Some(ps) = sparse_pad {
+                                ec.unpin_layer(ps);
+                            }
+                            return Err(invalid(err));
+                        }
                     }
                 }
             }

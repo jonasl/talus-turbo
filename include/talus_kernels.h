@@ -3579,6 +3579,19 @@ tk_status tk_gemma4_route_topk(tk_ctx* ctx, const float* logits, const float* do
                                float* weights, uint32_t* counts, int32_t rows, int32_t experts, int32_t used,
                                tk_stream stream) TK_NOEXCEPT;
 
+/**
+ * Speculative GPU-side MoE expert residency guard (`strata::kernels::expert_residency_guard`).
+ * Checks `route_ids[0..n_ids)` against `resident_a` (and optional `resident_b`); on any miss,
+ * atomically records `(layer_id, eid)` in `miss_pairs` (incrementing `miss_count`) and rewrites
+ * `route_ids[i] = *fallback_ptr` so the subsequent MoE kernel never dereferences an unmapped VMM page.
+ * Zero writes on hit; fully HIP-graph capturable.  [CAPTURABLE]
+ */
+tk_status tk_expert_residency_guard(tk_ctx* ctx, int32_t* route_ids, int32_t n_ids,
+                                    const uint8_t* resident_a, const uint8_t* resident_b,
+                                    int32_t n_experts, const int32_t* fallback_ptr,
+                                    int32_t layer_id, uint32_t* miss_count, int32_t* miss_pairs,
+                                    int32_t max_misses, tk_stream stream) TK_NOEXCEPT;
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif

@@ -618,6 +618,14 @@ int tkn_npu_end_chunk_check(void* ctx);
  * On first nonfinite element, atomically sets out_tag_elem[0] = tag (if 0) and out_tag_elem[1] = i. */
 int tkn_check_finite_f32(const float* x, int n, int32_t* out_tag_elem, int tag, void* stream);
 
+/* Speculative GPU-side MoE expert residency guard (HIP-graph capturable).
+ * Checks route_ids[0..n_ids) against resident_a (and optional resident_b); on miss, records
+ * (layer_id, eid) in miss_pairs and rewrites route_ids[i] = *fallback_ptr. */
+int tkn_expert_residency_guard(int32_t* route_ids, int n_ids, const uint8_t* resident_a,
+                               const uint8_t* resident_b, int n_experts,
+                               const int32_t* fallback_ptr, int layer_id, uint32_t* miss_count,
+                               int32_t* miss_pairs, int max_misses, void* stream);
+
 #ifdef __cplusplus
 }
 #endif
