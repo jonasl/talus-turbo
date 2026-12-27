@@ -490,6 +490,8 @@ pub fn synthesize_from_gguf(
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     let mut expert_rows = Vec::with_capacity(trunk_layers);
+    let n_expert = cfg.n_expert.max(0) as u64;
+    let mut expert_offset = 0u64;
     for l in 0..trunk_layers {
         let g = exp_gate[l]
             .as_ref()
@@ -526,13 +528,14 @@ pub fn synthesize_from_gguf(
             layer: l,
             gu_type: g.qtype.ggml_type_id() as i32,
             d_type: d.qtype.ggml_type_id() as i32,
-            offset: 0,
+            offset: expert_offset,
             blob_bytes,
             gate_off: g.abs_off,
             up_off: u.abs_off,
             down_off: d.abs_off,
             shard: shard_col,
         });
+        expert_offset += blob_bytes * n_expert;
     }
 
     let pool = dense_bytes.len() as u64;
