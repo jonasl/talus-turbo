@@ -6570,12 +6570,18 @@ impl OwnedBatchState {
         }
     }
 
-    /// Select the next active decoding batch slot round-robin.
+    /// Select the next active decoding lane (`None` = `main_slot`, `Some(idx)` = `slots[idx]`)
+    /// round-robin.
     pub fn pick_next_active_decoder(&mut self) -> Option<Option<usize>> {
         let total = 1 + self.slots.len();
         for off in 0..total {
             let idx = (self.next_cursor + off) % total;
             if idx == 0 {
+                let s = &self.main_slot;
+                if s.active && !s.is_prefilling() && s.first_emitted {
+                    self.next_cursor = (idx + 1) % total;
+                    return Some(None);
+                }
                 continue;
             }
             let s = &self.slots[idx - 1];
@@ -9732,5 +9738,26 @@ mod tests {
         let bias = parse_logit_bias_text(Some("42:1.5, 99:-2.25, bad, 7:nan, 10:0.5"));
         assert_eq!(bias, vec![(42, 1.5), (99, -2.25), (10, 0.5)]);
         assert!(parse_logit_bias_text(None).is_empty());
+    }
+
+    #[test]
+    fn pick_next_active_decoder_includes_solo_main_slot() {
+        let mut batch = OwnedBatchState::new(4);
+        assert_eq!(batch.pick_next_active_decoder(), None);
+        batch.main_slot.active = true;
+        batch.main_slot.first_emitted = true;
+        batch.main_slot.prompt = vec![1, 2, 3];
+        batch.main_slot.prompt_pos = 3;
+        // Must pick `Some(None)` (`main_slot`) instead of spinning forever on `None`!
+        assert_eq!(batch.pick_next_active_decoder(), Some(None));
+        // Still picks `main_slot` on subsequent rounds when no batch slots are active.
+        assert_eq!(batch.pick_next_active_decoder(), Some(None));
+        // Also round-robins cleanly with an active batch slot.
+        batch.slots[1].active = true;
+        batch.slots[1].first_emitted = true;
+        batch.slots[1].prompt = vec![4, 5];
+        batch.slots[1].prompt_pos = 2;
+        assert_eq!(batch.pick_next_active_decoder(), Some(Some(1)));
+        assert_eq!(batch.pick_next_active_decoder(), Some(None));
     }
 }
