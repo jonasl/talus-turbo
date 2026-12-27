@@ -2563,6 +2563,242 @@ static void test_v11_aux_and_sparse() {
     }
 }
 
+static void test_fv51_moe_dp4a() {
+    constexpr int n_experts = 16;
+    constexpr int top_k = 8;
+    constexpr int d = 2304;
+    constexpr int inter = 1152;
+
+    // Build exact exp_lut_i8[1024, 4] and matching exp_cb128k[1024, 4] = lut_i8 / 32.0f
+    std::vector<int8_t> lut_i8(1024 * 4);
+    std::vector<__half> cb128k(1024 * 4);
+    uint32_t rng = 0x12345678u;
+    for (int i = 0; i < 1024 * 4; ++i) {
+        rng = rng * 1664525u + 1013904223u;
+        int v = static_cast<int>((rng >> 24) % 251u) - 125; // [-125..125]
+        lut_i8[i] = static_cast<int8_t>(v);
+        cb128k[i] = __float2half(static_cast<float>(v) * (1.0f / 32.0f));
+    }
+
+    // Build payloads across all bitrates r = 4, 5, 6, 7, 8
+    std::vector<uint4> meta(n_experts);
+    size_t gu_off = 0, dn_off = 0;
+    for (int e = 0; e < n_experts; ++e) {
+        uint32_t r_gu = 4u + static_cast<uint32_t>(e % 5);
+        uint32_t r_dn = 4u + static_cast<uint32_t>((e + 2) % 5);
+        meta[e] = make_uint4(r_gu, r_dn, static_cast<uint32_t>(gu_off), static_cast<uint32_t>(dn_off));
+        gu_off += size_t(72) * 4u * r_gu * 576u;
+        dn_off += size_t(72) * 2u * r_dn * 576u;
+    }
+    std::vector<uint8_t> gu_pay(gu_off), dn_pay(dn_off);
+    for (size_t i = 0; i < gu_pay.size(); ++i) { rng = rng * 1664525u + 1013904223u; gu_pay[i] = uint8_t(rng >> 24); }
+    for (size_t i = 0; i < dn_pay.size(); ++i) { rng = rng * 1664525u + 1013904223u; dn_pay[i] = uint8_t(rng >> 24); }
+    auto to_half_vec = [](const std::vector<float>& f) {
+        std::vector<__half> h(f.size());
+        for (size_t i = 0; i < f.size(); ++i) h[i] = __float2half(f[i]);
+        return h;
+    };
+    auto gu_al = to_half_vec(make_vec(n_experts * d, 1301, 0.25f));
+    auto dn_al = to_half_vec(make_vec(n_experts * d, 1302, 0.25f));
+
+    auto alloc_cp = [](const auto& v) -> void* {
+        void* p = nullptr;
+        CHECK_HIP(hipMalloc(&p, v.size() * sizeof(v[0])));
+        CHECK_HIP(hipMemcpy(p, v.data(), v.size() * sizeof(v[0]), hipMemcpyHostToDevice));
+        return p;
+    };
+    void *d_gu_pay = alloc_cp(gu_pay), *d_dn_pay = alloc_cp(dn_pay);
+    void *d_gu_al = alloc_cp(gu_al), *d_dn_al = alloc_cp(dn_al);
+    void *d_meta = alloc_cp(meta), *d_cb = alloc_cp(cb128k), *d_lut = alloc_cp(lut_i8);
+
+    auto cos_rel = [](const std::vector<float>& ref, const std::vector<float>& got) {
+        double dot = 0.0, nr = 0.0, ng = 0.0, diff2 = 0.0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            double r = ref[i], g = got[i];
+            dot += r * g; nr += r * r; ng += g * g; diff2 += (r - g) * (r - g);
+        }
+        return std::pair<double, double>(dot / (std::sqrt(nr * ng) + 1e-30), std::sqrt(diff2 / (nr + 1e-30)));
+    };
+
+    // 1. Exact integer-quantizable x WITH deliberate zeros -> verifies zero carry bug!
+    {
+        std::vector<__half> x_gu(d), x_dn(top_k * inter);
+        for (int i = 0; i < d; ++i) {
+            int iv = (i % 5 == 0) ? 0 : (((i * 37 + 13) % 255) - 127);
+            x_gu[i] = __float2half(static_cast<float>(iv) / 127.0f);
+        }
+        for (int i = 0; i < top_k * inter; ++i) {
+            int iv = (i % 4 == 0) ? 0 : (((i * 29 + 7) % 255) - 127);
+            x_dn[i] = __float2half(static_cast<float>(iv) / 127.0f);
+        }
+        // Guarantee max abs == 1.0 in every 64-element group so x * 127 is exact integers!
+        for (int g = 0; g < d / 64; ++g) x_gu[g * 64 + 1] = __float2half(1.0f);
+        for (int g = 0; g < (top_k * inter) / 64; ++g) x_dn[g * 64 + 1] = __float2half(1.0f);
+
+        std::vector<int32_t> rids = {0, 1, 2, 3, 4, 5, 6, 7};
+        void *dx_gu = alloc_cp(x_gu), *dx_dn = alloc_cp(x_dn), *drids = alloc_cp(rids);
+        uint32_t *dxi8;
+        float *dsc, *dref, *dgot;
+        CHECK_HIP(hipMalloc(&dxi8, top_k * 576 * 4));
+        CHECK_HIP(hipMalloc(&dsc, top_k * 36 * 4));
+        CHECK_HIP(hipMalloc(&dref, top_k * d * 4));
+        CHECK_HIP(hipMalloc(&dgot, top_k * d * 4));
+
+        for (int per_g64 : {0, 1}) {
+            CHECK_HIP(hipError_t(tki_fv51_moe_gu(d_gu_pay, d_gu_al, d_meta, static_cast<int32_t*>(drids), dx_gu, d_cb, dref, 1, top_k, nullptr)));
+            CHECK_HIP(hipError_t(tki_fv51_quant_x_i8(dx_gu, dxi8, dsc, 1, 4, per_g64, nullptr)));
+            CHECK_HIP(hipError_t(tki_fv51_moe_gu_dp4a(d_gu_pay, d_gu_al, d_meta, static_cast<int32_t*>(drids), dxi8, dsc, d_lut, dgot, 1, top_k, per_g64, nullptr)));
+            CHECK_HIP(hipDeviceSynchronize());
+            std::vector<float> href(top_k * d), hgot(top_k * d);
+            CHECK_HIP(hipMemcpy(href.data(), dref, top_k * d * 4, hipMemcpyDeviceToHost));
+            CHECK_HIP(hipMemcpy(hgot.data(), dgot, top_k * d * 4, hipMemcpyDeviceToHost));
+            float max_d = 0.0f;
+            for (size_t i = 0; i < href.size(); ++i) max_d = std::max(max_d, std::fabs(href[i] - hgot[i]));
+
+            CHECK_HIP(hipError_t(tki_fv51_moe_dn(d_dn_pay, d_dn_al, d_meta, static_cast<int32_t*>(drids), dx_dn, d_cb, dref, top_k, nullptr)));
+            CHECK_HIP(hipError_t(tki_fv51_quant_x_i8(dx_dn, dxi8, dsc, top_k, 2, per_g64, nullptr)));
+            CHECK_HIP(hipError_t(tki_fv51_moe_dn_dp4a(d_dn_pay, d_dn_al, d_meta, static_cast<int32_t*>(drids), dxi8, dsc, d_lut, dgot, top_k, per_g64, nullptr)));
+            CHECK_HIP(hipDeviceSynchronize());
+            CHECK_HIP(hipMemcpy(href.data(), dref, top_k * d * 4, hipMemcpyDeviceToHost));
+            CHECK_HIP(hipMemcpy(hgot.data(), dgot, top_k * d * 4, hipMemcpyDeviceToHost));
+            float max_dn = 0.0f;
+            for (size_t i = 0; i < href.size(); ++i) max_dn = std::max(max_dn, std::fabs(href[i] - hgot[i]));
+
+            std::printf("fv51_moe_dp4a exact-grid (per_g64=%d): gu_max=%.3e dn_max=%.3e\n", per_g64, max_d, max_dn);
+            if (max_d > 5e-2f || max_dn > 5e-2f) std::exit(42);
+        }
+        CHECK_HIP(hipFree(dx_gu)); CHECK_HIP(hipFree(dx_dn)); CHECK_HIP(hipFree(drids));
+        CHECK_HIP(hipFree(dxi8)); CHECK_HIP(hipFree(dsc));
+        CHECK_HIP(hipFree(dref)); CHECK_HIP(hipFree(dgot));
+    }
+
+    // 2. Realistic continuous activations on m=1 and grouped m=12 (r=4..8)
+    {
+        constexpr int M = 12;
+        auto x_gu = to_half_vec(make_vec(M * d, 1310, 0.5f));
+        auto x_dn = to_half_vec(make_vec(M * top_k * inter, 1311, 0.5f));
+        std::vector<int32_t> offsets(n_experts + 1, 0), tok_idx(M * top_k);
+        std::vector<float> wts(M * top_k);
+        std::vector<int> per_e[n_experts];
+        for (int t = 0; t < M; ++t)
+            for (int k = 0; k < top_k; ++k)
+                per_e[(t * 3 + k) % n_experts].push_back(t);
+        int cur = 0;
+        for (int e = 0; e < n_experts; ++e) {
+            offsets[e] = cur;
+            for (int t : per_e[e]) { tok_idx[cur] = t; wts[cur] = 0.125f; ++cur; }
+        }
+        offsets[n_experts] = cur;
+
+        void *dx_gu = alloc_cp(x_gu), *dx_dn = alloc_cp(x_dn);
+        void *doff = alloc_cp(offsets), *didx = alloc_cp(tok_idx), *dwts = alloc_cp(wts);
+        uint32_t *dxi8;
+        float *dsc, *dref, *dgot;
+        CHECK_HIP(hipMalloc(&dxi8, M * top_k * 576 * 4));
+        CHECK_HIP(hipMalloc(&dsc, M * top_k * 36 * 4));
+        CHECK_HIP(hipMalloc(&dref, M * top_k * d * 4));
+        CHECK_HIP(hipMalloc(&dgot, M * top_k * d * 4));
+
+        for (int per_g64 : {0, 1}) {
+            CHECK_HIP(hipError_t(tki_fv51_moe_gu_grouped(d_gu_pay, d_gu_al, d_meta, static_cast<int32_t*>(doff), static_cast<int32_t*>(didx), dx_gu, d_cb, dref, n_experts, nullptr)));
+            CHECK_HIP(hipError_t(tki_fv51_quant_x_i8(dx_gu, dxi8, dsc, M, 4, per_g64, nullptr)));
+            CHECK_HIP(hipError_t(tki_fv51_moe_gu_grouped_dp4a(d_gu_pay, d_gu_al, d_meta, static_cast<int32_t*>(doff), static_cast<int32_t*>(didx), dxi8, dsc, d_lut, dgot, n_experts, per_g64, nullptr)));
+            CHECK_HIP(hipDeviceSynchronize());
+            std::vector<float> href(M * top_k * d), hgot(M * top_k * d);
+            CHECK_HIP(hipMemcpy(href.data(), dref, M * top_k * d * 4, hipMemcpyDeviceToHost));
+            CHECK_HIP(hipMemcpy(hgot.data(), dgot, M * top_k * d * 4, hipMemcpyDeviceToHost));
+            auto [c_gu, r_gu] = cos_rel(href, hgot);
+
+            CHECK_HIP(hipMemset(dref, 0, M * d * 4));
+            CHECK_HIP(hipMemset(dgot, 0, M * d * 4));
+            CHECK_HIP(hipError_t(tki_fv51_moe_dn_grouped(d_dn_pay, d_dn_al, d_meta, static_cast<int32_t*>(doff), static_cast<int32_t*>(didx), static_cast<float*>(dwts), dx_dn, d_cb, dref, n_experts, nullptr)));
+            CHECK_HIP(hipError_t(tki_fv51_quant_x_i8(dx_dn, dxi8, dsc, M * top_k, 2, per_g64, nullptr)));
+            CHECK_HIP(hipError_t(tki_fv51_moe_dn_grouped_dp4a(d_dn_pay, d_dn_al, d_meta, static_cast<int32_t*>(doff), static_cast<int32_t*>(didx), static_cast<float*>(dwts), dxi8, dsc, d_lut, dgot, n_experts, per_g64, nullptr)));
+            CHECK_HIP(hipDeviceSynchronize());
+            std::vector<float> href2(M * d), hgot2(M * d);
+            CHECK_HIP(hipMemcpy(href2.data(), dref, M * d * 4, hipMemcpyDeviceToHost));
+            CHECK_HIP(hipMemcpy(hgot2.data(), dgot, M * d * 4, hipMemcpyDeviceToHost));
+            auto [c_dn, r_dn] = cos_rel(href2, hgot2);
+
+            std::printf("fv51_moe_grouped_dp4a(M=%d, g64=%d): gu cos=%.6f rel=%.4f | dn cos=%.6f rel=%.4f\n",
+                        M, per_g64, c_gu, r_gu, c_dn, r_dn);
+            if (c_gu < 0.9999 || c_dn < 0.9999) std::exit(43);
+        }
+
+        // Microbenchmark when TALUS_BENCH_FV51 is set
+        if (std::getenv("TALUS_BENCH_FV51")) {
+            std::vector<int32_t> rids = {0, 1, 2, 3, 4, 5, 6, 7};
+            void* drids = alloc_cp(rids);
+            hipEvent_t e0, e1;
+            CHECK_HIP(hipEventCreate(&e0)); CHECK_HIP(hipEventCreate(&e1));
+            auto bench = [&](auto fn, int iters = 100) {
+                for (int i = 0; i < 10; ++i) fn();
+                CHECK_HIP(hipDeviceSynchronize());
+                CHECK_HIP(hipEventRecord(e0, nullptr));
+                for (int i = 0; i < iters; ++i) fn();
+                CHECK_HIP(hipEventRecord(e1, nullptr));
+                CHECK_HIP(hipEventSynchronize(e1));
+                float ms = 0.0f;
+                CHECK_HIP(hipEventElapsedTime(&ms, e0, e1));
+                return (ms * 1000.0f) / iters;
+            };
+            float us_gu_fp16 = bench([&]{ tki_fv51_moe_gu(d_gu_pay, d_gu_al, d_meta, static_cast<int32_t*>(drids), dx_gu, d_cb, dref, 1, top_k, nullptr); });
+            float us_dn_fp16 = bench([&]{ tki_fv51_moe_dn(d_dn_pay, d_dn_al, d_meta, static_cast<int32_t*>(drids), dx_dn, d_cb, dref, top_k, nullptr); });
+            float us_gu_g576 = bench([&]{
+                tki_fv51_quant_x_i8(dx_gu, dxi8, dsc, 1, 4, 0, nullptr);
+                tki_fv51_moe_gu_dp4a(d_gu_pay, d_gu_al, d_meta, static_cast<int32_t*>(drids), dxi8, dsc, d_lut, dgot, 1, top_k, 0, nullptr);
+            });
+            float us_dn_g576 = bench([&]{
+                tki_fv51_quant_x_i8(dx_dn, dxi8, dsc, top_k, 2, 0, nullptr);
+                tki_fv51_moe_dn_dp4a(d_dn_pay, d_dn_al, d_meta, static_cast<int32_t*>(drids), dxi8, dsc, d_lut, dgot, top_k, 0, nullptr);
+            });
+            float us_gu_g64 = bench([&]{
+                tki_fv51_quant_x_i8(dx_gu, dxi8, dsc, 1, 4, 1, nullptr);
+                tki_fv51_moe_gu_dp4a(d_gu_pay, d_gu_al, d_meta, static_cast<int32_t*>(drids), dxi8, dsc, d_lut, dgot, 1, top_k, 1, nullptr);
+            });
+            float us_dn_g64 = bench([&]{
+                tki_fv51_quant_x_i8(dx_dn, dxi8, dsc, top_k, 2, 1, nullptr);
+                tki_fv51_moe_dn_dp4a(d_dn_pay, d_dn_al, d_meta, static_cast<int32_t*>(drids), dxi8, dsc, d_lut, dgot, top_k, 1, nullptr);
+            });
+            float us_g12_fp16 = bench([&]{
+                tki_fv51_moe_gu_grouped(d_gu_pay, d_gu_al, d_meta, static_cast<int32_t*>(doff), static_cast<int32_t*>(didx), dx_gu, d_cb, dref, n_experts, nullptr);
+                tki_fv51_moe_dn_grouped(d_dn_pay, d_dn_al, d_meta, static_cast<int32_t*>(doff), static_cast<int32_t*>(didx), static_cast<float*>(dwts), dx_dn, d_cb, dref, n_experts, nullptr);
+            }, 50);
+            float us_g12_g576 = bench([&]{
+                tki_fv51_quant_x_i8(dx_gu, dxi8, dsc, M, 4, 0, nullptr);
+                tki_fv51_moe_gu_grouped_dp4a(d_gu_pay, d_gu_al, d_meta, static_cast<int32_t*>(doff), static_cast<int32_t*>(didx), dxi8, dsc, d_lut, dgot, n_experts, 0, nullptr);
+                tki_fv51_quant_x_i8(dx_dn, dxi8, dsc, M * top_k, 2, 0, nullptr);
+                tki_fv51_moe_dn_grouped_dp4a(d_dn_pay, d_dn_al, d_meta, static_cast<int32_t*>(doff), static_cast<int32_t*>(didx), static_cast<float*>(dwts), dxi8, dsc, d_lut, dgot, n_experts, 0, nullptr);
+            }, 50);
+            float us_g12_g64 = bench([&]{
+                tki_fv51_quant_x_i8(dx_gu, dxi8, dsc, M, 4, 1, nullptr);
+                tki_fv51_moe_gu_grouped_dp4a(d_gu_pay, d_gu_al, d_meta, static_cast<int32_t*>(doff), static_cast<int32_t*>(didx), dxi8, dsc, d_lut, dgot, n_experts, 1, nullptr);
+                tki_fv51_quant_x_i8(dx_dn, dxi8, dsc, M * top_k, 2, 1, nullptr);
+                tki_fv51_moe_dn_grouped_dp4a(d_dn_pay, d_dn_al, d_meta, static_cast<int32_t*>(doff), static_cast<int32_t*>(didx), static_cast<float*>(dwts), dxi8, dsc, d_lut, dgot, n_experts, 1, nullptr);
+            }, 50);
+            std::printf("BENCH m=1  gu+dn: fp16=%.1f+%.1f=%.1fus (x48=%.2fms) | dp4a_g576=%.1f+%.1f=%.1fus (x48=%.2fms) | dp4a_g64=%.1f+%.1f=%.1fus (x48=%.2fms)\n",
+                        us_gu_fp16, us_dn_fp16, us_gu_fp16 + us_dn_fp16, (us_gu_fp16 + us_dn_fp16) * 0.048f,
+                        us_gu_g576, us_dn_g576, us_gu_g576 + us_dn_g576, (us_gu_g576 + us_dn_g576) * 0.048f,
+                        us_gu_g64, us_dn_g64, us_gu_g64 + us_dn_g64, (us_gu_g64 + us_dn_g64) * 0.048f);
+            std::printf("BENCH m=12 gu+dn: fp16=%.1fus (x48=%.2fms) | dp4a_g576=%.1fus (x48=%.2fms) | dp4a_g64=%.1fus (x48=%.2fms)\n",
+                        us_g12_fp16, us_g12_fp16 * 0.048f,
+                        us_g12_g576, us_g12_g576 * 0.048f,
+                        us_g12_g64, us_g12_g64 * 0.048f);
+            CHECK_HIP(hipEventDestroy(e0)); CHECK_HIP(hipEventDestroy(e1));
+            CHECK_HIP(hipFree(drids));
+        }
+
+        CHECK_HIP(hipFree(dx_gu)); CHECK_HIP(hipFree(dx_dn));
+        CHECK_HIP(hipFree(doff)); CHECK_HIP(hipFree(didx)); CHECK_HIP(hipFree(dwts));
+        CHECK_HIP(hipFree(dxi8)); CHECK_HIP(hipFree(dsc));
+        CHECK_HIP(hipFree(dref)); CHECK_HIP(hipFree(dgot));
+    }
+
+    CHECK_HIP(hipFree(d_gu_pay)); CHECK_HIP(hipFree(d_dn_pay));
+    CHECK_HIP(hipFree(d_gu_al)); CHECK_HIP(hipFree(d_dn_al));
+    CHECK_HIP(hipFree(d_meta)); CHECK_HIP(hipFree(d_cb)); CHECK_HIP(hipFree(d_lut));
+}
+
 int main() {
     if (tki_abi_version() != TKI_ABI_VERSION) {
         std::fprintf(stderr, "ABI mismatch\n");
@@ -2575,6 +2811,7 @@ int main() {
     test_tree_spec_kernels();
     test_fv51_verify_and_bench();
     test_v11_aux_and_sparse();
+    test_fv51_moe_dp4a();
     std::printf("inkling2_kernels_test: ALL PASS\n");
     return 0;
 }

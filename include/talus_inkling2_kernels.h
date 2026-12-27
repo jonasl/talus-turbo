@@ -849,6 +849,46 @@ int tki_fv51_npu_moe_stream_launch(void* ctx, int is_gu,
 
 int tki_fv51_npu_moe_stream_join(void* ctx, void* main_stream);
 
+/* ---- 14. Experimental gated INT8 dp4a Trellis MoE (TALUS_FV51_MOE_DP4A=1|2) ---- */
+
+/* Quantize rotated FP16 activations [n_rows, n_chunks*576] into packed int8x4 u32 words
+ * with dynamic symmetric scales (per_g64=0 -> 1 scale per 576-element chunk, per_g64=1 ->
+ * 1 scale per 64-element group, pre-divided by 32*127). */
+int tki_fv51_quant_x_i8(const void* x_rot_f16,
+                        uint32_t* x_i8_u32,
+                        float* x_sc_f32,
+                        int n_rows, int n_chunks, int per_g64,
+                        void* stream);
+
+int tki_fv51_moe_gu_dp4a(const void* gu_pay, const void* gu_al_f16, const void* meta_u4,
+                         const int32_t* route_ids,
+                         const uint32_t* x_i8_u32, const float* x_sc_f32,
+                         const void* exp_lut_i8,
+                         float* gu_out,
+                         int n_tok, int top_k, int per_g64, void* stream);
+
+int tki_fv51_moe_dn_dp4a(const void* dn_pay, const void* dn_al_f16, const void* meta_u4,
+                         const int32_t* route_ids,
+                         const uint32_t* x_i8_u32, const float* x_sc_f32,
+                         const void* exp_lut_i8,
+                         float* dn_out,
+                         int n_routes, int per_g64, void* stream);
+
+int tki_fv51_moe_gu_grouped_dp4a(const void* gu_pay, const void* gu_al_f16, const void* meta_u4,
+                                 const int32_t* exp_offsets, const int32_t* exp_tok_idx,
+                                 const uint32_t* x_i8_u32, const float* x_sc_f32,
+                                 const void* exp_lut_i8,
+                                 float* gu_out,
+                                 int n_experts, int per_g64, void* stream);
+
+int tki_fv51_moe_dn_grouped_dp4a(const void* dn_pay, const void* dn_al_f16, const void* meta_u4,
+                                 const int32_t* exp_offsets, const int32_t* exp_tok_idx,
+                                 const float* exp_weights,
+                                 const uint32_t* x_i8_u32, const float* x_sc_f32,
+                                 const void* exp_lut_i8,
+                                 float* moe_out,
+                                 int n_experts, int per_g64, void* stream);
+
 #ifdef __cplusplus
 }
 #endif

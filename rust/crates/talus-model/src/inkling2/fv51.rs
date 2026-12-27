@@ -431,6 +431,7 @@ pub struct Fv51GlobalWeights {
     pub slab_base_off: u64,
     pub vocab_lut_i8: DevBuf,
     pub vocab_cb128k: DevBuf,
+    pub exp_lut_i8: DevBuf,
     pub exp_cb128k: DevBuf,
     pub head_perm: DevBuf, // [vocab_unpadded] u32: sorted_row -> vocab_tok
 
@@ -885,8 +886,10 @@ pub fn load_fv51_weights_with_expert_cache(
     };
     let vocab_lut_i8 = upload_raw_entry(&mut f, "vocab_lut_i8")?;
     let vocab_cb128k = upload_raw_entry(&mut f, "vocab_cb128k")?;
+    let exp_lut_i8 = upload_raw_entry(&mut f, "exp_lut_i8")?;
     let exp_cb128k = upload_raw_entry(&mut f, "exp_cb128k")?;
-    total_bytes += vocab_lut_i8.bytes() + vocab_cb128k.bytes() + exp_cb128k.bytes();
+    total_bytes +=
+        vocab_lut_i8.bytes() + vocab_cb128k.bytes() + exp_lut_i8.bytes() + exp_cb128k.bytes();
 
     let head_perm = {
         let e = hdr.require("head.inv_perm")?;
@@ -916,6 +919,7 @@ pub fn load_fv51_weights_with_expert_cache(
         slab_base_off: slab_start,
         vocab_lut_i8,
         vocab_cb128k,
+        exp_lut_i8,
         exp_cb128k,
         head_perm,
         embed_tier_of_tok: slab_off("embed.tier_of_tok")?,

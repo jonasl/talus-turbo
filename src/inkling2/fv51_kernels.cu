@@ -4917,6 +4917,549 @@ __global__ void __launch_bounds__(192, 4) k_feag_nf4_add(
     }
 }
 
+// ============================================================================
+// 14. Experimental Gated INT8 dp4a Trellis MoE (TALUS_FV51_MOE_DP4A=1|2)
+// ============================================================================
+
+__device__ __forceinline__ int32_t dot4_i32_i8(uint32_t a, uint32_t b, int32_t acc) {
+#if defined(__GFX11__) || defined(__GFX12__) || defined(__gfx1151__)
+    return __builtin_amdgcn_sudot4(true, static_cast<int32_t>(a), true, static_cast<int32_t>(b), acc, false);
+#else
+    int32_t s = acc;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        int8_t av = static_cast<int8_t>((a >> (i * 8)) & 0xFFu);
+        int8_t bv = static_cast<int8_t>((b >> (i * 8)) & 0xFFu);
+        s += static_cast<int32_t>(av) * static_cast<int32_t>(bv);
+    }
+    return s;
+#endif
+}
+
+__device__ __forceinline__ uint32_t bfi_u32(uint32_t mask, uint32_t a, uint32_t b) {
+    return (a & mask) | (b & ~mask);
+}
+
+__device__ __forceinline__ const uint4* uniform_ptr_u4_raw(const uint32_t* p) {
+#if defined(__GFX11__) || defined(__GFX12__) || defined(__gfx1151__)
+    const uint64_t addr = reinterpret_cast<uintptr_t>(p);
+    const uint32_t lo = __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(addr));
+    const uint32_t hi = __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(addr >> 32));
+    return reinterpret_cast<const uint4*>((static_cast<uint64_t>(hi) << 32) | lo);
+#else
+    return reinterpret_cast<const uint4*>(p);
+#endif
+}
+
+__device__ __forceinline__ uint32_t trellis_hash16(uint16_t s) {
+    const uint32_t s32 = static_cast<uint32_t>(s);
+#if defined(__GFX11__) || defined(__GFX12__) || defined(__gfx1151__)
+    uint32_t h = __umul24(s32 ^ (s32 >> 8), 34997u) & 0xFFFFu;
+    h = __umul24(h ^ (h >> 7), 56109u) & 0xFFFFu;
+#else
+    uint32_t h = ((s32 ^ (s32 >> 8)) * 34997u) & 0xFFFFu;
+    h = ((h ^ (h >> 7)) * 56109u) & 0xFFFFu;
+#endif
+    return h;
+}
+
+__device__ __forceinline__ uint32_t trellis_sign_mask(uint32_t h) {
+    const uint32_t mm = (((h >> 10) & 0xFu) * 0x00204081u) & 0x01010101u;
+    return (mm << 8u) - mm;
+}
+
+__device__ __forceinline__ uint32_t neg_i8x4(uint32_t v) {
+    const int b0 = -static_cast<int>(static_cast<int8_t>(v & 0xFFu));
+    const int b1 = -static_cast<int>(static_cast<int8_t>((v >> 8u) & 0xFFu));
+    const int b2 = -static_cast<int>(static_cast<int8_t>((v >> 16u) & 0xFFu));
+    const int b3 = -static_cast<int>(static_cast<int8_t>((v >> 24u) & 0xFFu));
+    return (static_cast<uint32_t>(b0) & 0xFFu) |
+           ((static_cast<uint32_t>(b1) & 0xFFu) << 8u) |
+           ((static_cast<uint32_t>(b2) & 0xFFu) << 16u) |
+           ((static_cast<uint32_t>(b3) & 0xFFu) << 24u);
+}
+
+// 8 KB LDS paired {pos, neg} int8x4 LUT from exact native exp_lut_i8[1024].
+template <int NTHREADS>
+__device__ __forceinline__ void load_lut1024_i8_pn_lds(
+    const uint32_t* __restrict__ lut_i8_u32,
+    uint64_t* __restrict__ sh_lut_pn,
+    uint32_t tid) {
+#pragma unroll
+    for (uint32_t i = tid; i < 1024u; i += static_cast<uint32_t>(NTHREADS)) {
+        const uint32_t p = lut_i8_u32[i];
+        const uint32_t np = neg_i8x4(p);
+        sh_lut_pn[i] = static_cast<uint64_t>(p) | (static_cast<uint64_t>(np) << 32u);
+    }
+    __syncthreads();
+}
+
+__device__ __forceinline__ uint32_t trellis_load_i8_lds(
+    uint16_t s, const uint64_t* __restrict__ sh_lut_pn) {
+    const uint32_t h = trellis_hash16(s);
+    const uint32_t idx = ((h >> 9) ^ h) & 0x3FFu;
+    const uint64_t pn = sh_lut_pn[idx];
+    const uint32_t p  = static_cast<uint32_t>(pn);
+    const uint32_t np = static_cast<uint32_t>(pn >> 32u);
+    const uint32_t sh8 = (h >> 11) & 24u; // rot * 8 in {0, 8, 16, 24}
+#if defined(__GFX11__) || defined(__GFX12__) || defined(__gfx1151__)
+    const uint32_t pr  = __builtin_amdgcn_alignbit(p, p, sh8);
+    const uint32_t npr = __builtin_amdgcn_alignbit(np, np, sh8);
+#else
+    const uint32_t pr  = (sh8 == 0u) ? p  : ((p  >> sh8) | (p  << (32u - sh8)));
+    const uint32_t npr = (sh8 == 0u) ? np : ((np >> sh8) | (np << (32u - sh8)));
+#endif
+    return bfi_u32(trellis_sign_mask(h), npr, pr);
+}
+
+// Quantize rotated FP16 activations [n_rows, n_chunks * 576] into packed int8x4 u32 words
+// with dynamic symmetric scales pre-divided by 32*127.
+// Grid: (n_chunks, n_rows), Block: 288 (9 waves x 32 lanes = 1 wave per 64-element group).
+template <bool PER_G64>
+__global__ void __launch_bounds__(288) k_fv51_quant_x_i8(
+    const __half2* __restrict__ x_rot_h2,
+    uint32_t* __restrict__ x_i8_u32,
+    float* __restrict__ x_sc_f32,
+    int n_rows, int n_chunks) {
+    const uint32_t chunk = blockIdx.x;
+    const uint32_t row = blockIdx.y;
+    if (static_cast<int>(chunk) >= n_chunks || static_cast<int>(row) >= n_rows) return;
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t g = tid >> 5;       // 0..8 (64-element group)
+    const uint32_t lane = tid & 31u;   // 0..31 (2 elements per lane)
+
+    const size_t chunk_id = static_cast<size_t>(row) * static_cast<size_t>(n_chunks) + chunk;
+    const float2 fv = __half22float2(x_rot_h2[chunk_id * 288u + g * 32u + lane]);
+    float amax = fmaxf(fabsf(fv.x), fabsf(fv.y));
+    amax = fmaxf(amax, __shfl_xor(amax, 16, 32));
+    amax = fmaxf(amax, __shfl_xor(amax, 8, 32));
+    amax = fmaxf(amax, __shfl_xor(amax, 4, 32));
+    amax = fmaxf(amax, __shfl_xor(amax, 2, 32));
+    amax = fmaxf(amax, __shfl_xor(amax, 1, 32));
+
+    float use_amax = amax;
+    if constexpr (!PER_G64) {
+        __shared__ float sh_max[9];
+        if (lane == 0u) sh_max[g] = amax;
+        __syncthreads();
+        float cmax = sh_max[0];
+#pragma unroll
+        for (int i = 1; i < 9; ++i) cmax = fmaxf(cmax, sh_max[i]);
+        use_amax = cmax;
+    }
+
+    const float inv_s = (use_amax > 1e-12f) ? (127.0f / use_amax) : 0.0f;
+    if constexpr (PER_G64) {
+        if (lane == 0u) {
+            x_sc_f32[chunk_id * 9u + g] = use_amax * (1.0f / (127.0f * 32.0f));
+        }
+    } else {
+        if (tid == 0u) {
+            x_sc_f32[chunk_id] = use_amax * (1.0f / (127.0f * 32.0f));
+        }
+    }
+
+    int q0 = max(-127, min(127, __float2int_rn(fv.x * inv_s)));
+    int q1 = max(-127, min(127, __float2int_rn(fv.y * inv_s)));
+    const uint32_t pos_lo = (static_cast<uint32_t>(q0) & 0xFFu) |
+                            ((static_cast<uint32_t>(q1) & 0xFFu) << 8u);
+    const uint32_t pos_hi = __shfl_xor(pos_lo, 1, 32);
+
+    if ((lane & 1u) == 0u) {
+        const size_t out_idx = chunk_id * 144u + g * 16u + (lane >> 1);
+        x_i8_u32[out_idx] = pos_lo | (pos_hi << 16u);
+    }
+}
+
+template <bool PER_G64>
+__device__ __forceinline__ float trellis_chunk_576_dp4a_1r(
+    const uint8_t* __restrict__ chunk,
+    uint32_t r, uint32_t lane,
+    const uint4* __restrict__ sh_x_wave,
+    const float* __restrict__ x_sc_wave,
+    const uint64_t* __restrict__ sh_lut_pn) {
+    int32_t i_acc = 0;
+    float f_acc = 0.0f;
+    trellis_walk_chunk_576<false>(chunk, r, lane,
+        [&](uint16_t s0, uint16_t s1, uint16_t s2, uint16_t s3, uint32_t xb) {
+            const uint32_t w0 = trellis_load_i8_lds(s0, sh_lut_pn);
+            const uint32_t w1 = trellis_load_i8_lds(s1, sh_lut_pn);
+            const uint32_t w2 = trellis_load_i8_lds(s2, sh_lut_pn);
+            const uint32_t w3 = trellis_load_i8_lds(s3, sh_lut_pn);
+            const uint4 x4 = sh_x_wave[xb >> 2];
+            i_acc = dot4_i32_i8(w0, x4.x, i_acc);
+            i_acc = dot4_i32_i8(w1, x4.y, i_acc);
+            i_acc = dot4_i32_i8(w2, x4.z, i_acc);
+            i_acc = dot4_i32_i8(w3, x4.w, i_acc);
+            if constexpr (PER_G64) {
+                if ((xb & 15u) == 12u) {
+                    f_acc = fmaf(static_cast<float>(i_acc), x_sc_wave[xb >> 4], f_acc);
+                    i_acc = 0;
+                }
+            }
+        });
+    if constexpr (!PER_G64) {
+        f_acc = static_cast<float>(i_acc) * x_sc_wave[0];
+    }
+    return f_acc;
+}
+
+template <int MAX_M, bool PER_G64>
+__device__ __forceinline__ void trellis_chunk_576_dp4a_dyn(
+    const uint8_t* __restrict__ chunk,
+    uint32_t r, uint32_t lane,
+    const uint4* const xp[MAX_M],
+    const float* const scp[MAX_M],
+    int cnt,
+    const uint64_t* __restrict__ sh_lut_pn,
+    float out[MAX_M]) {
+    int32_t i_acc[MAX_M];
+#pragma unroll
+    for (int m = 0; m < MAX_M; ++m) {
+        i_acc[m] = 0;
+        out[m] = 0.0f;
+    }
+    trellis_walk_chunk_576<false>(chunk, r, lane,
+        [&](uint16_t s0, uint16_t s1, uint16_t s2, uint16_t s3, uint32_t xb) {
+            const uint32_t w0 = trellis_load_i8_lds(s0, sh_lut_pn);
+            const uint32_t w1 = trellis_load_i8_lds(s1, sh_lut_pn);
+            const uint32_t w2 = trellis_load_i8_lds(s2, sh_lut_pn);
+            const uint32_t w3 = trellis_load_i8_lds(s3, sh_lut_pn);
+            const uint32_t u4b = xb >> 2;
+            const bool flush_g = PER_G64 && ((xb & 15u) == 12u);
+            const uint32_t g_idx = xb >> 4;
+            auto dot_row = [&](int m) __attribute__((always_inline)) {
+                const uint4 x4 = xp[m][u4b];
+                int32_t a = i_acc[m];
+                a = dot4_i32_i8(w0, x4.x, a);
+                a = dot4_i32_i8(w1, x4.y, a);
+                a = dot4_i32_i8(w2, x4.z, a);
+                a = dot4_i32_i8(w3, x4.w, a);
+                if constexpr (PER_G64) {
+                    if (flush_g) {
+                        out[m] = fmaf(static_cast<float>(a), scp[m][g_idx], out[m]);
+                        a = 0;
+                    }
+                }
+                i_acc[m] = a;
+            };
+            dot_row(0);
+            if constexpr (MAX_M >= 2) {
+                if (cnt > 1) {
+                    dot_row(1);
+                    if constexpr (MAX_M >= 3) {
+                        if (cnt > 2) {
+                            dot_row(2);
+                            if constexpr (MAX_M >= 4) {
+                                if (cnt > 3) {
+                                    dot_row(3);
+                                    if constexpr (MAX_M >= 8) {
+                                        if (cnt > 4) {
+                                            dot_row(4);
+                                            if (cnt > 5) {
+                                                dot_row(5);
+                                                if (cnt > 6) {
+                                                    dot_row(6);
+                                                    if (cnt > 7) dot_row(7);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    if constexpr (!PER_G64) {
+#pragma unroll
+        for (int m = 0; m < MAX_M; ++m) {
+            if (m < cnt) out[m] = static_cast<float>(i_acc[m]) * scp[m][0];
+        }
+    }
+}
+
+// Persistent 3-row_blk Trellis MoE Gate+Up decode (n_tok==1) using exact exp_lut_i8 + dp4a.
+// Grid: (24, n_routes), Block: 128 (4 waves x 32 lanes). Total LDS ~11.0 KB -> 5 WGs/CU!
+template <bool PER_G64>
+__global__ void __launch_bounds__(128, 4) k_fv51_moe_gu_dp4a(
+    const uint8_t* __restrict__ gu_pay,
+    const __half* __restrict__ gu_al,
+    const uint4* __restrict__ meta,
+    const int32_t* __restrict__ route_ids,
+    const uint32_t* __restrict__ x_i8_u32,
+    const float* __restrict__ x_sc_f32,
+    const uint32_t* __restrict__ exp_lut_i8_u32,
+    float* __restrict__ gu_out,
+    int n_tok, int top_k) {
+    const uint32_t rb_base = blockIdx.x * 3u;
+    const uint32_t route = blockIdx.y;
+    const uint32_t n_routes = static_cast<uint32_t>(n_tok * top_k);
+    if (route >= n_routes) return;
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+
+    __shared__ uint64_t sh_lut_pn[1024];
+    __shared__ uint4 sh_x[4][36];
+    __shared__ float sh_sc[4][9];
+    __shared__ float red[4][32];
+
+    const uint32_t row = route / static_cast<uint32_t>(top_k);
+    const uint4* gx = reinterpret_cast<const uint4*>(x_i8_u32 + static_cast<size_t>(row) * 576u);
+    for (uint32_t i = tid; i < 144u; i += 128u) {
+        sh_x[i / 36u][i % 36u] = gx[i];
+    }
+    if constexpr (PER_G64) {
+        if (tid < 36u) {
+            sh_sc[tid / 9u][tid % 9u] = x_sc_f32[static_cast<size_t>(row) * 36u + tid];
+        }
+    } else {
+        if (tid < 4u) {
+            sh_sc[tid][0] = x_sc_f32[static_cast<size_t>(row) * 4u + tid];
+        }
+    }
+    load_lut1024_i8_pn_lds<128>(exp_lut_i8_u32, sh_lut_pn, tid);
+
+    const uint32_t expert = static_cast<uint32_t>(route_ids[route]);
+    const uint4 m = meta[expert];
+    const uint32_t r = m.x;
+    const size_t off = static_cast<size_t>(m.z);
+    const size_t chunk_stride = static_cast<size_t>(r * 576u);
+
+#pragma nounroll
+    for (uint32_t k = 0u; k < 3u; ++k) {
+        const uint32_t row_blk = rb_base + k;
+        const size_t chunk_idx = static_cast<size_t>(row_blk) * 4u + wave;
+        const uint8_t* chunk = gu_pay + off + chunk_idx * chunk_stride;
+        red[wave][lane] = trellis_chunk_576_dp4a_1r<PER_G64>(
+            chunk, r, lane, &sh_x[wave][0], &sh_sc[wave][0], sh_lut_pn);
+        __syncthreads();
+        if (tid < 32u) {
+            const float sum = red[0][lane] + red[1][lane] + red[2][lane] + red[3][lane];
+            const uint32_t col = row_blk * 32u + lane;
+            const float scale = __half2float(gu_al[static_cast<size_t>(expert) * 2304u + col]) * kTrellisScale;
+            gu_out[static_cast<size_t>(route) * 2304u + col] = sum * scale;
+        }
+        __syncthreads();
+    }
+}
+
+// Persistent 2x2-row_blk Trellis MoE Down decode (n_tok==1) using exact exp_lut_i8 + dp4a.
+// Grid: (18, n_routes), Block: 128 (2 parallel row_blks x 2 K-waves). Total LDS ~9.9 KB -> 6 WGs/CU!
+template <bool PER_G64>
+__global__ void __launch_bounds__(128, 4) k_fv51_moe_dn_dp4a(
+    const uint8_t* __restrict__ dn_pay,
+    const __half* __restrict__ dn_al,
+    const uint4* __restrict__ meta,
+    const int32_t* __restrict__ route_ids,
+    const uint32_t* __restrict__ x_i8_u32,
+    const float* __restrict__ x_sc_f32,
+    const uint32_t* __restrict__ exp_lut_i8_u32,
+    float* __restrict__ dn_out,
+    int n_routes) {
+    const uint32_t pair_base = blockIdx.x * 2u;
+    const uint32_t route = blockIdx.y;
+    if (static_cast<int>(route) >= n_routes) return;
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t sub_rb = wave >> 1;
+    const uint32_t sub_w = wave & 1u;
+
+    __shared__ uint64_t sh_lut_pn[1024];
+    __shared__ uint4 sh_x[2][36];
+    __shared__ float sh_sc[2][9];
+    __shared__ float red[2][2][32];
+
+    const uint4* gx = reinterpret_cast<const uint4*>(x_i8_u32 + static_cast<size_t>(route) * 288u);
+    if (tid < 72u) {
+        sh_x[tid / 36u][tid % 36u] = gx[tid];
+    }
+    if constexpr (PER_G64) {
+        if (tid < 18u) {
+            sh_sc[tid / 9u][tid % 9u] = x_sc_f32[static_cast<size_t>(route) * 18u + tid];
+        }
+    } else {
+        if (tid < 2u) {
+            sh_sc[tid][0] = x_sc_f32[static_cast<size_t>(route) * 2u + tid];
+        }
+    }
+    load_lut1024_i8_pn_lds<128>(exp_lut_i8_u32, sh_lut_pn, tid);
+
+    const uint32_t expert = static_cast<uint32_t>(route_ids[route]);
+    const uint4 m = meta[expert];
+    const uint32_t r = m.y;
+    const size_t off = static_cast<size_t>(m.w);
+    const size_t chunk_stride = static_cast<size_t>(r * 576u);
+
+#pragma nounroll
+    for (uint32_t pk = 0u; pk < 2u; ++pk) {
+        const uint32_t row_blk = (pair_base + pk) * 2u + sub_rb;
+        const size_t chunk_idx = static_cast<size_t>(row_blk) * 2u + sub_w;
+        const uint8_t* chunk = dn_pay + off + chunk_idx * chunk_stride;
+        red[sub_rb][sub_w][lane] = trellis_chunk_576_dp4a_1r<PER_G64>(
+            chunk, r, lane, &sh_x[sub_w][0], &sh_sc[sub_w][0], sh_lut_pn);
+        __syncthreads();
+        if (sub_w == 0u) {
+            const float sum = red[sub_rb][0][lane] + red[sub_rb][1][lane];
+            const uint32_t col = row_blk * 32u + lane;
+            const float scale = __half2float(dn_al[static_cast<size_t>(expert) * 2304u + col]) * kTrellisScale;
+            dn_out[static_cast<size_t>(route) * 2304u + col] = sum * scale;
+        }
+        if (pk == 0u) __syncthreads();
+    }
+}
+
+// Persistent 3-row_blk x up-to-8-token expert-grouped Trellis MoE Gate+Up (dp4a).
+// Grid: (24, n_experts), Block: 128. Total LDS 12.0 KB -> 5 WGs/CU!
+template <bool PER_G64>
+__global__ void __launch_bounds__(128, 4) k_fv51_moe_gu_grouped_dp4a(
+    const uint8_t* __restrict__ gu_pay,
+    const __half* __restrict__ gu_al,
+    const uint4* __restrict__ meta,
+    const int32_t* __restrict__ exp_offsets,
+    const int32_t* __restrict__ exp_tok_idx,
+    const uint32_t* __restrict__ x_i8_u32,
+    const float* __restrict__ x_sc_f32,
+    const uint32_t* __restrict__ exp_lut_i8_u32,
+    float* __restrict__ gu_out,
+    int n_experts) {
+    const uint32_t rb_base = blockIdx.x * 3u;
+    const uint32_t expert = blockIdx.y;
+    if (static_cast<int>(expert) >= n_experts) return;
+
+    const int start = exp_offsets[expert];
+    const int end = exp_offsets[expert + 1u];
+    if (start >= end) return;
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    __shared__ uint64_t sh_lut_pn[1024];
+    load_lut1024_i8_pn_lds<128>(exp_lut_i8_u32, sh_lut_pn, tid);
+
+    const uint4 m = meta[expert];
+    const uint32_t r = m.x;
+    const size_t off = static_cast<size_t>(m.z);
+    const size_t wg_off = static_cast<size_t>(wave) * 144u;
+    const size_t sc_stride = PER_G64 ? 36u : 4u;
+    const size_t sc_wave_off = PER_G64 ? (static_cast<size_t>(wave) * 9u) : static_cast<size_t>(wave);
+    const size_t chunk_stride = static_cast<size_t>(r * 576u);
+
+    __shared__ float red[4][8][32];
+
+    for (int base = start; base < end; base += 8) {
+        const int cnt = min(8, end - base);
+        const uint4* xp[8];
+        const float* scp[8];
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int idx = (k < cnt) ? exp_tok_idx[base + k] : exp_tok_idx[base];
+            xp[k]  = uniform_ptr_u4_raw(x_i8_u32 + static_cast<size_t>(idx) * 576u + wg_off);
+            scp[k] = x_sc_f32 + static_cast<size_t>(idx) * sc_stride + sc_wave_off;
+        }
+#pragma nounroll
+        for (uint32_t rk = 0u; rk < 3u; ++rk) {
+            const uint32_t row_blk = rb_base + rk;
+            const size_t chunk_idx = static_cast<size_t>(row_blk) * 4u + wave;
+            const uint8_t* chunk = gu_pay + off + chunk_idx * chunk_stride;
+            float p[8];
+            trellis_chunk_576_dp4a_dyn<8, PER_G64>(chunk, r, lane, xp, scp, cnt, sh_lut_pn, p);
+            for (int k = 0; k < cnt; ++k) red[wave][k][lane] = p[k];
+            __syncthreads();
+            if (tid < 32u) {
+                const uint32_t col = row_blk * 32u + lane;
+                const float scale =
+                    __half2float(gu_al[static_cast<size_t>(expert) * 2304u + col]) * kTrellisScale;
+                for (int k = 0; k < cnt; ++k) {
+                    const float sum = red[0][k][lane] + red[1][k][lane] +
+                                      red[2][k][lane] + red[3][k][lane];
+                    gu_out[static_cast<size_t>(base + k) * 2304u + col] = sum * scale;
+                }
+            }
+            __syncthreads();
+        }
+    }
+}
+
+// 128-thread (2 parallel row_blks/WG) x up-to-8-token Trellis MoE Down (dp4a).
+// Grid: (36, n_experts), Block: 128. Total LDS 12.0 KB -> 5 WGs/CU!
+template <bool PER_G64>
+__global__ void __launch_bounds__(128, 4) k_fv51_moe_dn_grouped_dp4a(
+    const uint8_t* __restrict__ dn_pay,
+    const __half* __restrict__ dn_al,
+    const uint4* __restrict__ meta,
+    const int32_t* __restrict__ exp_offsets,
+    const int32_t* __restrict__ exp_tok_idx,
+    const float* __restrict__ exp_weights,
+    const uint32_t* __restrict__ x_i8_u32,
+    const float* __restrict__ x_sc_f32,
+    const uint32_t* __restrict__ exp_lut_i8_u32,
+    float* __restrict__ moe_out,
+    int n_experts) {
+    const uint32_t row_blk = blockIdx.x * 2u + (threadIdx.x >> 6);
+    const uint32_t expert = blockIdx.y;
+    if (static_cast<int>(expert) >= n_experts) return;
+
+    const int start = exp_offsets[expert];
+    const int end = exp_offsets[expert + 1u];
+    if (start >= end) return;
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t sub_rb = wave >> 1;
+    const uint32_t sub_w = wave & 1u;
+    __shared__ uint64_t sh_lut_pn[1024];
+    load_lut1024_i8_pn_lds<128>(exp_lut_i8_u32, sh_lut_pn, tid);
+
+    const uint4 m = meta[expert];
+    const uint32_t r = m.y;
+    const size_t off = static_cast<size_t>(m.w);
+    const size_t wg_off = static_cast<size_t>(sub_w) * 144u;
+    const size_t sc_stride = PER_G64 ? 18u : 2u;
+    const size_t sc_wave_off = PER_G64 ? (static_cast<size_t>(sub_w) * 9u) : static_cast<size_t>(sub_w);
+    const size_t chunk_stride = static_cast<size_t>(r * 576u);
+    const size_t chunk_idx = static_cast<size_t>(row_blk) * 2u + sub_w;
+    const uint8_t* chunk = dn_pay + off + chunk_idx * chunk_stride;
+    const uint32_t col = row_blk * 32u + lane;
+    const float scale =
+        (sub_w == 0u) ? (__half2float(dn_al[static_cast<size_t>(expert) * 2304u + col]) * kTrellisScale) : 0.0f;
+
+    __shared__ float red[2][2][8][32];
+
+    for (int base = start; base < end; base += 8) {
+        const int cnt = min(8, end - base);
+        const uint4* xp[8];
+        const float* scp[8];
+        const uint32_t* bp_x = x_i8_u32 + static_cast<size_t>(base) * 288u + wg_off;
+        const float* bp_sc = x_sc_f32 + static_cast<size_t>(base) * sc_stride + sc_wave_off;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int kk = (k < cnt) ? k : 0;
+            xp[k]  = uniform_ptr_u4_raw(bp_x + static_cast<size_t>(kk) * 288u);
+            scp[k] = bp_sc + static_cast<size_t>(kk) * sc_stride;
+        }
+        float p[8];
+        trellis_chunk_576_dp4a_dyn<8, PER_G64>(chunk, r, lane, xp, scp, cnt, sh_lut_pn, p);
+        for (int k = 0; k < cnt; ++k) red[sub_rb][sub_w][k][lane] = p[k];
+        __syncthreads();
+        if (sub_w == 0u) {
+            for (int k = 0; k < cnt; ++k) {
+                const float val = (red[sub_rb][0][k][lane] + red[sub_rb][1][k][lane]) * scale * exp_weights[base + k];
+                const int tok = exp_tok_idx[base + k];
+                atomicAdd(&moe_out[static_cast<size_t>(tok) * 2304u + col], val);
+            }
+        }
+        if (base + 8 < end) __syncthreads();
+    }
+}
+
 } // namespace
 
 extern "C" {
@@ -5783,6 +6326,136 @@ int tki_feag_nf4_add(const void* pay, const void* sc_f16,
                        static_cast<hipStream_t>(stream),
                        static_cast<const uint4*>(pay), static_cast<const __half*>(sc_f16),
                        static_cast<const half4_t*>(x_f16), accum_f32, n_in, n_out);
+    return static_cast<int>(hipGetLastError());
+}
+
+int tki_fv51_quant_x_i8(const void* x_rot_f16,
+                        uint32_t* x_i8_u32,
+                        float* x_sc_f32,
+                        int n_rows, int n_chunks, int per_g64,
+                        void* stream) {
+    if (n_rows <= 0 || n_chunks <= 0) return 0;
+    if (per_g64) {
+        hipLaunchKernelGGL((k_fv51_quant_x_i8<true>), dim3(n_chunks, n_rows), dim3(288), 0,
+                           static_cast<hipStream_t>(stream),
+                           static_cast<const __half2*>(x_rot_f16),
+                           x_i8_u32, x_sc_f32, n_rows, n_chunks);
+    } else {
+        hipLaunchKernelGGL((k_fv51_quant_x_i8<false>), dim3(n_chunks, n_rows), dim3(288), 0,
+                           static_cast<hipStream_t>(stream),
+                           static_cast<const __half2*>(x_rot_f16),
+                           x_i8_u32, x_sc_f32, n_rows, n_chunks);
+    }
+    return static_cast<int>(hipGetLastError());
+}
+
+int tki_fv51_moe_gu_dp4a(const void* gu_pay, const void* gu_al_f16, const void* meta_u4,
+                         const int32_t* route_ids,
+                         const uint32_t* x_i8_u32, const float* x_sc_f32,
+                         const void* exp_lut_i8,
+                         float* gu_out,
+                         int n_tok, int top_k, int per_g64, void* stream) {
+    const int n_routes = n_tok * top_k;
+    if (n_routes <= 0) return 0;
+    if (per_g64) {
+        hipLaunchKernelGGL((k_fv51_moe_gu_dp4a<true>), dim3(24, n_routes), dim3(128), 0,
+                           static_cast<hipStream_t>(stream),
+                           static_cast<const uint8_t*>(gu_pay), static_cast<const __half*>(gu_al_f16),
+                           static_cast<const uint4*>(meta_u4), route_ids,
+                           x_i8_u32, x_sc_f32,
+                           static_cast<const uint32_t*>(exp_lut_i8),
+                           gu_out, n_tok, top_k);
+    } else {
+        hipLaunchKernelGGL((k_fv51_moe_gu_dp4a<false>), dim3(24, n_routes), dim3(128), 0,
+                           static_cast<hipStream_t>(stream),
+                           static_cast<const uint8_t*>(gu_pay), static_cast<const __half*>(gu_al_f16),
+                           static_cast<const uint4*>(meta_u4), route_ids,
+                           x_i8_u32, x_sc_f32,
+                           static_cast<const uint32_t*>(exp_lut_i8),
+                           gu_out, n_tok, top_k);
+    }
+    return static_cast<int>(hipGetLastError());
+}
+
+int tki_fv51_moe_dn_dp4a(const void* dn_pay, const void* dn_al_f16, const void* meta_u4,
+                         const int32_t* route_ids,
+                         const uint32_t* x_i8_u32, const float* x_sc_f32,
+                         const void* exp_lut_i8,
+                         float* dn_out,
+                         int n_routes, int per_g64, void* stream) {
+    if (n_routes <= 0) return 0;
+    if (per_g64) {
+        hipLaunchKernelGGL((k_fv51_moe_dn_dp4a<true>), dim3(18, n_routes), dim3(128), 0,
+                           static_cast<hipStream_t>(stream),
+                           static_cast<const uint8_t*>(dn_pay), static_cast<const __half*>(dn_al_f16),
+                           static_cast<const uint4*>(meta_u4), route_ids,
+                           x_i8_u32, x_sc_f32,
+                           static_cast<const uint32_t*>(exp_lut_i8),
+                           dn_out, n_routes);
+    } else {
+        hipLaunchKernelGGL((k_fv51_moe_dn_dp4a<false>), dim3(18, n_routes), dim3(128), 0,
+                           static_cast<hipStream_t>(stream),
+                           static_cast<const uint8_t*>(dn_pay), static_cast<const __half*>(dn_al_f16),
+                           static_cast<const uint4*>(meta_u4), route_ids,
+                           x_i8_u32, x_sc_f32,
+                           static_cast<const uint32_t*>(exp_lut_i8),
+                           dn_out, n_routes);
+    }
+    return static_cast<int>(hipGetLastError());
+}
+
+int tki_fv51_moe_gu_grouped_dp4a(const void* gu_pay, const void* gu_al_f16, const void* meta_u4,
+                                 const int32_t* exp_offsets, const int32_t* exp_tok_idx,
+                                 const uint32_t* x_i8_u32, const float* x_sc_f32,
+                                 const void* exp_lut_i8,
+                                 float* gu_out,
+                                 int n_experts, int per_g64, void* stream) {
+    if (n_experts <= 0) return 0;
+    if (per_g64) {
+        hipLaunchKernelGGL((k_fv51_moe_gu_grouped_dp4a<true>), dim3(24, n_experts), dim3(128), 0,
+                           static_cast<hipStream_t>(stream),
+                           static_cast<const uint8_t*>(gu_pay), static_cast<const __half*>(gu_al_f16),
+                           static_cast<const uint4*>(meta_u4), exp_offsets, exp_tok_idx,
+                           x_i8_u32, x_sc_f32,
+                           static_cast<const uint32_t*>(exp_lut_i8),
+                           gu_out, n_experts);
+    } else {
+        hipLaunchKernelGGL((k_fv51_moe_gu_grouped_dp4a<false>), dim3(24, n_experts), dim3(128), 0,
+                           static_cast<hipStream_t>(stream),
+                           static_cast<const uint8_t*>(gu_pay), static_cast<const __half*>(gu_al_f16),
+                           static_cast<const uint4*>(meta_u4), exp_offsets, exp_tok_idx,
+                           x_i8_u32, x_sc_f32,
+                           static_cast<const uint32_t*>(exp_lut_i8),
+                           gu_out, n_experts);
+    }
+    return static_cast<int>(hipGetLastError());
+}
+
+int tki_fv51_moe_dn_grouped_dp4a(const void* dn_pay, const void* dn_al_f16, const void* meta_u4,
+                                 const int32_t* exp_offsets, const int32_t* exp_tok_idx,
+                                 const float* exp_weights,
+                                 const uint32_t* x_i8_u32, const float* x_sc_f32,
+                                 const void* exp_lut_i8,
+                                 float* moe_out,
+                                 int n_experts, int per_g64, void* stream) {
+    if (n_experts <= 0) return 0;
+    if (per_g64) {
+        hipLaunchKernelGGL((k_fv51_moe_dn_grouped_dp4a<true>), dim3(36, n_experts), dim3(128), 0,
+                           static_cast<hipStream_t>(stream),
+                           static_cast<const uint8_t*>(dn_pay), static_cast<const __half*>(dn_al_f16),
+                           static_cast<const uint4*>(meta_u4), exp_offsets, exp_tok_idx, exp_weights,
+                           x_i8_u32, x_sc_f32,
+                           static_cast<const uint32_t*>(exp_lut_i8),
+                           moe_out, n_experts);
+    } else {
+        hipLaunchKernelGGL((k_fv51_moe_dn_grouped_dp4a<false>), dim3(36, n_experts), dim3(128), 0,
+                           static_cast<hipStream_t>(stream),
+                           static_cast<const uint8_t*>(dn_pay), static_cast<const __half*>(dn_al_f16),
+                           static_cast<const uint4*>(meta_u4), exp_offsets, exp_tok_idx, exp_weights,
+                           x_i8_u32, x_sc_f32,
+                           static_cast<const uint32_t*>(exp_lut_i8),
+                           moe_out, n_experts);
+    }
     return static_cast<int>(hipGetLastError());
 }
 

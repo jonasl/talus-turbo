@@ -2278,7 +2278,18 @@ pub fn run(argv: &[String], parse_ids: fn(&str) -> std::result::Result<Vec<i32>,
     }
 
     // One-shot --tokens generation mode
+    let tok_owned;
     let tok_str = match cli.tokens.as_deref() {
+        Some(s) if let Some(path) = s.strip_prefix('@') => {
+            tok_owned = match std::fs::read_to_string(path) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("talus-inkling2: read {path}: {e}");
+                    return 2;
+                }
+            };
+            tok_owned.as_str()
+        }
         Some(s) => s,
         None => {
             eprintln!("talus-inkling2: pass --serve or --tokens <id1,id2,...>");
@@ -2297,6 +2308,92 @@ pub fn run(argv: &[String], parse_ids: fn(&str) -> std::result::Result<Vec<i32>,
         }
     };
     let mut eng = eng;
+    if let Ok(dump_path) = std::env::var("TALUS_INKLING2_TEACHER_LOGITS") {
+        let n_score: usize = std::env::var("TALUS_INKLING2_TEACHER_N")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(64)
+            .min(prompt.len().saturating_sub(1));
+        let v_chunk: usize = std::env::var("TALUS_INKLING2_TEACHER_VERIFY")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(1);
+        let prefix_len = prompt.len() - n_score;
+        let chunk = eng.opts.max_chunk;
+        let mut pos = 0usize;
+        let mut first_logits = Vec::new();
+        while pos < prefix_len {
+            let end = (pos + chunk).min(prefix_len);
+            let last = end == prefix_len;
+            match eng.prefill_chunk(0, &prompt[pos..end], last, None) {
+                Ok(Some(l)) => first_logits = l,
+                Ok(None) => {}
+                Err(e) => {
+                    eprintln!("talus-inkling2: teacher prefill failed: {e}");
+                    return 1;
+                }
+            }
+            pos = end;
+        }
+        let mut all_rows: Vec<Vec<f32>> = Vec::with_capacity(n_score);
+        if v_chunk <= 1 {
+            all_rows.push(first_logits);
+            for &tok in &prompt[prefix_len..prompt.len() - 1] {
+                match eng.decode_slots(&[0], &[tok]) {
+                    Ok(mut rows) => all_rows.push(rows.remove(0)),
+                    Err(e) => {
+                        eprintln!("talus-inkling2: teacher decode failed: {e}");
+                        return 1;
+                    }
+                }
+            }
+        } else {
+            all_rows.push(first_logits);
+            let tail = &prompt[prefix_len..prompt.len() - 1];
+            let mut off = 0usize;
+            while off < tail.len() {
+                let take = v_chunk.min(tail.len() - off);
+                let slice = &tail[off..off + take];
+                let pos0 = eng.sessions[0].n_seen;
+                match eng.verify_window(0, slice) {
+                    Ok(rows) => {
+                        all_rows.extend(rows);
+                        if let Err(e) = eng.commit_verify(0, pos0, slice.len(), slice.len()) {
+                            eprintln!("talus-inkling2: teacher commit failed: {e}");
+                            return 1;
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("talus-inkling2: teacher verify failed: {e}");
+                        return 1;
+                    }
+                }
+                off += take;
+            }
+        }
+        let mut out_f = match std::fs::File::create(&dump_path) {
+            Ok(f) => std::io::BufWriter::new(f),
+            Err(e) => {
+                eprintln!("talus-inkling2: create {dump_path}: {e}");
+                return 1;
+            }
+        };
+        let v_u = all_rows.first().map_or(0, Vec::len) as u32;
+        let n_u = all_rows.len() as u32;
+        use std::io::Write as _;
+        let _ = out_f.write_all(&n_u.to_le_bytes());
+        let _ = out_f.write_all(&v_u.to_le_bytes());
+        for row in &all_rows {
+            let bytes =
+                unsafe { std::slice::from_raw_parts(row.as_ptr() as *const u8, row.len() * 4) };
+            let _ = out_f.write_all(bytes);
+        }
+        let _ = out_f.flush();
+        eprintln!(
+            "talus-inkling2: dumped {n_u}x{v_u} teacher logits (prefix={prefix_len}, v_chunk={v_chunk}) to {dump_path}"
+        );
+        return 0;
+    }
     let t0 = Instant::now();
     let mut logits = Vec::new();
     let chunk = eng.opts.max_chunk;
