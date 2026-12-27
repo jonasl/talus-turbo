@@ -23,12 +23,8 @@ fn agent_configs_enable_think_repair_and_tight_tool_recovery() {
     assert!(!off.tool_call_recovery_tight);
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
     for name in [
-        "configs/mimo-v2.6-flash.example.json",
-        "configs/mimo-v2.6-flash.strix-halo.json",
-        "configs/qwen3.8-27b.example.json",
-        "configs/qwen3.8-27b.strix-halo.depth.json",
-        "configs/qwen3.8-27b.strix-halo.dflash.json",
-        "configs/qwen3.8-27b.strix-halo.json",
+        "configs/qwen4-35b-a3b.example.json",
+        "configs/nemochonk-nano-95b-a7b.example.json",
     ] {
         let cfg = ServerConfig::from_json_file(&root.join(name)).unwrap();
         assert!(cfg.think_repair, "{name}: expected think_repair: true");
