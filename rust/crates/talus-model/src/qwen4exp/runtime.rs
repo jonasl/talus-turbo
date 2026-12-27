@@ -368,9 +368,12 @@ pub struct StandaloneRuntime {
     pub d_spec_qbuf: Option<talus_hip::DeviceBuf<i32>>,
     pub d_sample_out: Option<talus_hip::DeviceBuf<i32>>,
     /// Lazily opened `<pack>/experts.bin` handle for on-demand hybrid / post-eviction expert reloads.
-    pub experts_bin_file: Option<std::fs::File>,
-    /// Reusable host staging buffer for `pread` reads from `experts.bin`.
-    pub experts_bin_buf: Vec<u8>,
+    /// Optional GPU residency guard kernel (`tk_qwen4exp_expert_residency_guard`) for HIP-graphed
+    /// partial expert residency.
+    pub expert_guard_fn: Option<super::decode::Q4ExpertGuardFn>,
+    /// Lazily-allocated GPU shadow buffer for async D2D GDN state rollback on rare speculative
+    /// partial-residency decode misses.
+    pub gdn_shadow: talus_hip::DevBuf,
 }
 
 impl StandaloneRuntime {
@@ -421,8 +424,8 @@ impl StandaloneRuntime {
             sizes.argmax_scratch,
             sizes.top_scratch,
         )?;
-        if sizes.expert_cache_slots > 0 {
-            objects.allocate_expert_cache(&plan, sizes.expert_cache_slots)?;
+        if plan.native_experts.is_some() {
+            objects.allocate_expert_cache(&plan)?;
         }
         // Initialize identity page tables `[0, 1, ..., n_pages - 1]` on non-pooled QSA states
         // (matching `src/core/layer.cpp:856-859`). Shared-VRAM pooled states are owned by `kv_pool`.
@@ -467,19 +470,20 @@ impl StandaloneRuntime {
             objects.zero_sessions_async(std::ptr::null(), raw_stream);
         }
         let (d_res, slot_off_d) = if let Some(cache) = objects.expert_cache.as_ref() {
-            let dr = if cache.residency.is_empty() {
+            let (id_res, id_off) = cache.build_identity_slot_offsets();
+            let dr = if id_res.is_empty() {
                 None
             } else {
                 Some(
-                    DeviceBuf::from_slice(device, &cache.residency)
+                    DeviceBuf::from_slice(device, &id_res)
                         .map_err(|e| format!("standalone d_res upload: {e}"))?,
                 )
             };
-            let so = if cache.off.is_empty() {
+            let so = if id_off.is_empty() {
                 None
             } else {
                 Some(
-                    DeviceBuf::from_slice(device, &cache.off)
+                    DeviceBuf::from_slice(device, &id_off)
                         .map_err(|e| format!("standalone slot_off_d upload: {e}"))?,
                 )
             };
@@ -637,8 +641,8 @@ impl StandaloneRuntime {
             d_spec_dtok: None,
             d_spec_qbuf: None,
             d_sample_out: None,
-            experts_bin_file: None,
-            experts_bin_buf: Vec::new(),
+            expert_guard_fn: super::decode::load_expert_guard_fn(),
+            gdn_shadow: talus_hip::DevBuf::empty(),
         })
     }
 
@@ -686,127 +690,118 @@ impl StandaloneRuntime {
         Self::boot(device, plan, sizes)
     }
 
-    /// Synchronize the host [`ExpertCacheArena::residency`] and `off` tables to GPU device buffers.
-    pub fn sync_expert_residency(&mut self) -> Result<(), String> {
-        let Some(cache) = self.objects.expert_cache.as_ref() else {
-            return Ok(());
+    /// Populate every `(layer, expert)` slot of the unified [`talus_mem::SparseVmmExpertCache`]
+    /// from [`Q4ExpertSource`]. Returns the number of expert blobs filled.
+    pub fn populate_expert_cache_all(&mut self) -> Result<usize, String> {
+        let (Some(cache), Some(src)) = (
+            self.objects.expert_cache.as_mut(),
+            self.objects.expert_source.as_mut(),
+        ) else {
+            return Err("standalone: expert_cache and expert_source are both required".into());
         };
-        if !cache.residency.is_empty() {
-            match self.d_res.as_ref() {
-                Some(dr) if dr.len() == cache.residency.len() => dr
-                    .copy_from_host(&cache.residency)
-                    .map_err(|e| format!("standalone d_res sync: {e}"))?,
-                _ => {
-                    self.d_res = Some(
-                        DeviceBuf::from_slice(self.device, &cache.residency)
-                            .map_err(|e| format!("standalone d_res alloc: {e}"))?,
-                    );
-                }
-            }
+        cache.warm_all(src)
+    }
+
+    /// Seed hot experts from a `STRP` v1 profile file into [`talus_mem::SparseVmmExpertCache`].
+    pub fn populate_expert_cache_from_profile(&mut self, path: &str) -> Result<usize, String> {
+        let (Some(cache), Some(src)) = (
+            self.objects.expert_cache.as_mut(),
+            self.objects.expert_source.as_mut(),
+        ) else {
+            return Err("standalone: expert_cache and expert_source are both required".into());
+        };
+        cache.warm_from_profile(path, src)
+    }
+
+    /// True if every `(layer, expert)` in `self.plan.model_cfg` is mapped in `expert_cache`.
+    pub fn all_experts_resident(&self) -> bool {
+        self.objects
+            .expert_cache
+            .as_ref()
+            .is_some_and(talus_mem::SparseVmmExpertCache::all_resident)
+    }
+
+    /// True when the GPU residency guard kernel is loaded and every MoE layer has at least one
+    /// resident fallback expert (allowing full-model HIP graphs under partial residency).
+    pub fn can_speculate_guard(&self) -> bool {
+        self.expert_guard_fn.is_some()
+            && self
+                .objects
+                .expert_cache
+                .as_ref()
+                .is_some_and(talus_mem::SparseVmmExpertCache::guard_ready)
+    }
+
+    /// True when HIP-graphed MoE execution is safe (either 100% resident or GPU-guarded partial
+    /// residency).
+    #[inline]
+    pub fn can_graph_moe(&self) -> bool {
+        self.all_experts_resident() || self.can_speculate_guard()
+    }
+
+    /// Async GPU-side snapshot of `slot`'s GDN recurrent state into `self.gdn_shadow` for exact
+    /// rollback on a rare speculative partial-residency decode miss.
+    fn snapshot_gdn_dev(&mut self, slot: Option<usize>) -> Result<(), String> {
+        let ss = match slot {
+            None => &self.objects.main_session,
+            Some(idx) => self
+                .objects
+                .batch_sessions
+                .get(idx)
+                .ok_or_else(|| format!("snapshot_gdn_dev: batch slot {idx} out of range"))?,
+        };
+        let n =
+            ss.gdn_alloc.max(0) as usize * super::session::gdn_state_floats(&ss.cfg) as usize * 4;
+        if n == 0 || ss.gdn_state.is_null() {
+            return Ok(());
         }
-        if !cache.off.is_empty() {
-            match self.slot_off_d.as_ref() {
-                Some(so) if so.len() == cache.off.len() => so
-                    .copy_from_host(&cache.off)
-                    .map_err(|e| format!("standalone slot_off_d sync: {e}"))?,
-                _ => {
-                    self.slot_off_d = Some(
-                        DeviceBuf::from_slice(self.device, &cache.off)
-                            .map_err(|e| format!("standalone slot_off_d alloc: {e}"))?,
-                    );
-                }
-            }
+        if self.gdn_shadow.bytes() < n {
+            self.gdn_shadow = talus_hip::DevBuf::alloc(n)
+                .map_err(|e| format!("snapshot_gdn_dev: alloc({n}): {e}"))?;
+        }
+        let rc = unsafe {
+            hip_sys::hipMemcpyAsync(
+                self.gdn_shadow.as_mut_ptr(),
+                ss.gdn_state.cast(),
+                n,
+                hip_sys::hipMemcpyDeviceToDevice,
+                self.stream.raw(),
+            )
+        };
+        if rc != hip_sys::hipSuccess {
+            return Err(format!("snapshot_gdn_dev: hipMemcpyAsync failed ({rc:?})"));
         }
         Ok(())
     }
 
-    /// Populate every `(layer, expert)` slot of the Rust-owned [`ExpertCacheArena`] from
-    /// [`FileSource`] and upload the updated residency table to GPU.
-    /// Returns the number of expert blobs filled.
-    pub fn populate_expert_cache_all(&mut self) -> Result<usize, String> {
-        let n_layers = self.plan.model_cfg.n_layers;
-        let n_expert = self.plan.model_cfg.n_expert;
-        let (Some(src), Some(cache)) = (
-            self.objects.file_source.as_ref(),
-            self.objects.expert_cache.as_mut(),
-        ) else {
-            return Err("standalone: file_source and expert_cache are both required".into());
+    /// Restores `slot`'s GDN recurrent state from `self.gdn_shadow` after a speculative miss.
+    fn restore_gdn_dev(&mut self, slot: Option<usize>) -> Result<(), String> {
+        let ss = match slot {
+            None => &self.objects.main_session,
+            Some(idx) => self
+                .objects
+                .batch_sessions
+                .get(idx)
+                .ok_or_else(|| format!("restore_gdn_dev: batch slot {idx} out of range"))?,
         };
-        let experts_bin = std::path::Path::new(&self.plan.opts.pack).join("experts.bin");
-        let mut filled = 0usize;
-        if experts_bin.is_file() {
-            use std::io::{Read, Seek, SeekFrom};
-            let lay = self
-                .plan
-                .native_experts
-                .as_ref()
-                .ok_or("standalone: native_experts layout missing for experts.bin")?;
-            let mut f = std::fs::File::open(&experts_bin)
-                .map_err(|e| format!("standalone: open experts.bin: {e}"))?;
-            let mut buf = Vec::new();
-            for l in 0..n_layers {
-                let row = &lay.rows[l as usize];
-                let bb = row.blob_bytes as usize;
-                if buf.len() < bb {
-                    buf.resize(bb, 0u8);
-                }
-                f.seek(SeekFrom::Start(row.offset))
-                    .map_err(|e| format!("standalone: seek experts.bin layer {l}: {e}"))?;
-                for e in 0..n_expert {
-                    f.read_exact(&mut buf[..bb])
-                        .map_err(|err| format!("standalone: read experts.bin ({l}, {e}): {err}"))?;
-                    let slot = cache.admit(l, e);
-                    if slot < 0 {
-                        return Err(format!(
-                            "standalone: expert cache full at ({l}, {e}) after {filled} fills (slots={})",
-                            cache.slots
-                        ));
-                    }
-                    cache.fill_slot_blocking(slot, buf.as_ptr(), bb as i64)?;
-                    filled += 1;
-                }
-            }
-            self.sync_expert_residency()?;
-            return Ok(filled);
+        let n =
+            ss.gdn_alloc.max(0) as usize * super::session::gdn_state_floats(&ss.cfg) as usize * 4;
+        if n == 0 || ss.gdn_state.is_null() {
+            return Ok(());
         }
-        if !src.mapped() {
-            src.open(
-                &self.plan.opts.pack,
-                &self.plan.opts.native_preset,
-                n_layers,
-                n_expert,
-            )?;
-        }
-        for l in 0..n_layers {
-            let bb = cache.blob;
-            for e in 0..n_expert {
-                let ptr = src.blob(l, e);
-                if ptr.is_null() {
-                    return Err(format!("standalone: missing expert blob ({l}, {e})"));
-                }
-                let slot = cache.admit(l, e);
-                if slot < 0 {
-                    return Err(format!(
-                        "standalone: expert cache full at ({l}, {e}) after {filled} fills (slots={})",
-                        cache.slots
-                    ));
-                }
-                cache.fill_slot_blocking(slot, ptr, bb)?;
-                filled += 1;
-            }
-        }
-        self.sync_expert_residency()?;
-        Ok(filled)
-    }
-
-    /// True if every `(layer, expert)` in `self.plan.model_cfg` has a resident slot in `expert_cache`.
-    pub fn all_experts_resident(&self) -> bool {
-        let Some(cache) = self.objects.expert_cache.as_ref() else {
-            return false;
+        let rc = unsafe {
+            hip_sys::hipMemcpyAsync(
+                ss.gdn_state.cast(),
+                self.gdn_shadow.as_ptr(),
+                n,
+                hip_sys::hipMemcpyDeviceToDevice,
+                self.stream.raw(),
+            )
         };
-        let need =
-            (self.plan.model_cfg.n_layers.max(0) * self.plan.model_cfg.n_expert.max(0)) as usize;
-        cache.residency.len() >= need && cache.residency[..need].iter().all(|&s| s >= 0)
+        if rc != hip_sys::hipSuccess {
+            return Err(format!("restore_gdn_dev: hipMemcpyAsync failed ({rc:?})"));
+        }
+        Ok(())
     }
 
     /// Graph registry key for `(slot, run_post)` so each lane and MoE mode caches its own HIP graph.
@@ -1172,141 +1167,23 @@ impl StandaloneRuntime {
     }
 
     /// Hybrid/offloaded & post-eviction expert miss servicing: ensures every expert ID in `ids`
-    /// for `layer` is resident in `objects.expert_cache`, reading missing blobs from
-    /// `<pack>/experts.bin` (via `pread`) or `objects.file_source`, remapping VMM chunks as needed,
-    /// and updating `d_res` on device.
+    /// Ensures every routed expert in `ids` for `layer` is mapped in `objects.expert_cache` via
+    /// [`talus_mem::SparseVmmExpertCache`].
     pub fn ensure_experts_for_layer(&mut self, layer: i64, ids: &[i32]) -> Result<usize, String> {
-        use std::os::unix::fs::FileExt;
-
-        let n_layers = self.plan.model_cfg.n_layers;
-        let n_expert = self.plan.model_cfg.n_expert;
-        let Some(cache) = self.objects.expert_cache.as_mut() else {
-            return Err("standalone hybrid: expert_cache not allocated".into());
+        let (Some(cache), Some(src)) = (
+            self.objects.expert_cache.as_mut(),
+            self.objects.expert_source.as_mut(),
+        ) else {
+            return Err("standalone hybrid: expert_cache and expert_source required".into());
         };
-        let total_slots = cache.slots.max(0) as usize;
-        if total_slots == 0 {
-            return Err("standalone hybrid: expert_cache has 0 slots".into());
-        }
-        let layer_row = self
-            .plan
-            .native_experts
-            .as_ref()
-            .and_then(|l| l.rows.get(layer as usize))
-            .map(|r| (r.offset, r.blob_bytes));
-        let blob_bytes = layer_row
-            .map(|(_, bb)| bb)
-            .unwrap_or(cache.blob.max(0) as u64) as usize;
-
-        // Fast path: check if all routed experts for this layer are already resident before touching I/O.
-        let mut any_miss = false;
-        for &e in ids {
-            if e < 0 || i64::from(e) >= n_expert {
-                continue;
-            }
-            let flat = (layer * n_expert + i64::from(e)) as usize;
-            if flat < cache.residency.len() && cache.residency[flat] >= 0 {
-                cache.touch(layer, i64::from(e));
-            } else {
-                any_miss = true;
-            }
-        }
-        if !any_miss {
+        let l = layer as usize;
+        if cache.layer_all_resident(l) {
             return Ok(0);
         }
-
-        // Open backing source lazily: `<pack>/experts.bin` when present, else GGUF-direct FileSource.
-        let experts_bin_path = std::path::Path::new(&self.plan.opts.pack).join("experts.bin");
-        let use_experts_bin = self.experts_bin_file.is_some() || experts_bin_path.is_file();
-        if use_experts_bin && self.experts_bin_file.is_none() {
-            let f = std::fs::File::open(&experts_bin_path)
-                .map_err(|e| format!("standalone hybrid: open experts.bin: {e}"))?;
-            self.experts_bin_file = Some(f);
-        }
-        if !use_experts_bin {
-            let Some(src) = self.objects.file_source.as_ref() else {
-                return Err("standalone hybrid: file_source not open".into());
-            };
-            if !src.mapped() {
-                src.open(
-                    &self.plan.opts.pack,
-                    &self.plan.opts.native_preset,
-                    n_layers,
-                    n_expert,
-                )?;
-            }
-        }
-        if use_experts_bin && self.experts_bin_buf.len() < blob_bytes {
-            self.experts_bin_buf.resize(blob_bytes, 0u8);
-        }
-
-        let Some(cache) = self.objects.expert_cache.as_mut() else {
-            return Err("standalone hybrid: expert_cache not allocated".into());
-        };
-        cache.pin_layer(layer);
-        let fill_res: Result<usize, String> = (|| {
-            let mut misses = 0usize;
-            for &e in ids {
-                if e < 0 || i64::from(e) >= n_expert {
-                    continue;
-                }
-                let flat = (layer * n_expert + i64::from(e)) as usize;
-                if flat < cache.residency.len() && cache.residency[flat] >= 0 {
-                    cache.touch(layer, i64::from(e));
-                    continue;
-                }
-                let host_blob: *const u8 = if use_experts_bin {
-                    let (row_off, _) = layer_row.ok_or(
-                        "standalone hybrid: native_experts layout missing for experts.bin",
-                    )?;
-                    let off = row_off.saturating_add((e as u64) * (blob_bytes as u64));
-                    self.experts_bin_file
-                        .as_ref()
-                        .unwrap()
-                        .read_exact_at(&mut self.experts_bin_buf[..blob_bytes], off)
-                        .map_err(|err| {
-                            format!("standalone hybrid: pread experts.bin ({layer}, {e}): {err}")
-                        })?;
-                    self.experts_bin_buf.as_ptr()
-                } else {
-                    let ptr = self
-                        .objects
-                        .file_source
-                        .as_ref()
-                        .unwrap()
-                        .blob(layer, i64::from(e));
-                    if ptr.is_null() {
-                        return Err(format!(
-                            "standalone hybrid: missing blob for layer {layer} expert {e}"
-                        ));
-                    }
-                    ptr
-                };
-
-                let admitted = cache.admit(layer, i64::from(e));
-                let victim_slot = if admitted >= 0 {
-                    admitted
-                } else {
-                    cache.evict_one_for_miss(layer, ids).ok_or_else(|| {
-                        format!(
-                            "standalone hybrid: no evictable expert slot for layer {layer} expert {e}"
-                        )
-                    })?
-                };
-                cache.fill_slot_blocking(victim_slot, host_blob, blob_bytes as i64)?;
-                if flat < cache.residency.len() {
-                    cache.residency[flat] = victim_slot;
-                }
-                cache.touch(layer, i64::from(e));
-                misses += 1;
-            }
-            Ok(misses)
-        })();
-        cache.unpin_layer(layer);
-        let misses = fill_res?;
-        if misses > 0 {
-            self.sync_expert_residency()?;
-        }
-        Ok(misses)
+        cache.pin_layer(l);
+        let res = cache.ensure_experts(l, ids, src);
+        cache.unpin_layer(l);
+        res
     }
 
     /// Run a true batched multi-slot decode step (1 token per slot, `t = slots.len()`) across
@@ -2256,8 +2133,8 @@ impl StandaloneRuntime {
             }
             return Ok(out);
         }
-        if run_post && !self.all_experts_resident() {
-            // Hybrid/offloaded fallback: process token-by-token with on-demand expert miss loading.
+        if run_post && !self.can_graph_moe() {
+            // Cold-boot / emptied-layer fallback: process token-by-token with on-demand expert loading.
             let mut out = Vec::with_capacity(tokens.len());
             for (i, &tok) in tokens.iter().enumerate() {
                 out.push(self.forward_token_slot(slot, tok, pos0 + i as i32, max_t, true)?);
@@ -2268,28 +2145,67 @@ impl StandaloneRuntime {
         let nkv = self.plan.model_cfg.n_head_kv.max(1) as usize;
         let iq = self.plan.model_cfg.idx_q_heads.max(1) as usize;
         let moff = self.lane_mrope_offset(slot);
-        self.window_io.stage_window_tokens(
-            tokens,
-            pos0,
-            moff,
-            max_t.max(1) as usize,
-            nh,
-            nkv,
-            iq,
-            self.plan.model_cfg.idx_top_k,
-            self.plan.model_cfg.idx_block,
-        );
-        let kind = self.ensure_verify_graph_captured(slot, t, max_t, run_post)?;
-        // SAFETY: `kind`/`t` was just verified/captured in `verifier_arena.graphs`.
-        unsafe {
-            self.launch_verify_window(kind, t, 30_000)?;
+        let max_attempts = if run_post && !self.all_experts_resident() && self.can_speculate_guard()
+        {
+            4
+        } else {
+            1
+        };
+        for _attempt in 0..max_attempts {
+            let need_miss_check =
+                run_post && !self.all_experts_resident() && self.can_speculate_guard();
+            if need_miss_check {
+                if let Some(ec) = self.objects.expert_cache.as_mut() {
+                    ec.reset_guard_misses();
+                }
+            }
+            self.window_io.stage_window_tokens(
+                tokens,
+                pos0,
+                moff,
+                max_t.max(1) as usize,
+                nh,
+                nkv,
+                iq,
+                self.plan.model_cfg.idx_top_k,
+                self.plan.model_cfg.idx_block,
+            );
+            let kind = self.ensure_verify_graph_captured(slot, t, max_t, run_post)?;
+            // SAFETY: `kind`/`t` was just verified/captured in `verifier_arena.graphs`.
+            unsafe {
+                self.launch_verify_window(kind, t, 30_000)?;
+            }
+            if !need_miss_check {
+                return Ok(self.window_io.m_out.as_slice()[..t as usize].to_vec());
+            }
+            let misses = self
+                .objects
+                .expert_cache
+                .as_mut()
+                .map(talus_mem::SparseVmmExpertCache::take_guard_misses)
+                .unwrap_or_default();
+            if misses.is_empty() {
+                return Ok(self.window_io.m_out.as_slice()[..t as usize].to_vec());
+            }
+            if let (Some(ec), Some(es)) = (
+                self.objects.expert_cache.as_mut(),
+                self.objects.expert_source.as_mut(),
+            ) {
+                ec.fault_guard_misses(&misses, es)?;
+            }
         }
-        Ok(self.window_io.m_out.as_slice()[..t as usize].to_vec())
+        // Pathological tiny slot cap: fall back to host-synced token-by-token.
+        let mut out = Vec::with_capacity(tokens.len());
+        for (i, &tok) in tokens.iter().enumerate() {
+            out.push(self.forward_token_slot(slot, tok, pos0 + i as i32, max_t, true)?);
+        }
+        Ok(out)
     }
 
     /// Run a complete single-token forward pass on `slot` (`None` = main session,
-    /// `Some(i)` = batch slot `i`). Uses captured HIP graph replay when all experts are resident;
-    /// falls back to on-demand hybrid expert streaming when `expert_cache < total_experts`.
+    /// `Some(i)` = batch slot `i`). Uses captured HIP graph replay when all experts are resident
+    /// or when the GPU residency guard is ready under partial residency; falls back to on-demand
+    /// host-synced expert loading when a layer has 0 resident experts.
     pub fn forward_token_slot(
         &mut self,
         slot: Option<usize>,
@@ -2299,23 +2215,57 @@ impl StandaloneRuntime {
         run_post: bool,
     ) -> Result<i32, String> {
         let all_res = self.all_experts_resident();
+        let can_graph = !run_post || self.can_graph_moe();
         let trace = std::env::var("TALUS_FN_STANDALONE_TRACE").ok().as_deref() == Some("1");
         let no_graph = std::env::var("TALUS_FN_NO_GRAPH").ok().as_deref() == Some("1");
         let moff = self.lane_mrope_offset(slot);
-        if !trace && !no_graph && (!run_post || all_res) && self.objects.verifier_arena.is_some() {
-            self.window_io.stage_single_token(
-                token,
-                pos,
-                moff,
-                self.plan.model_cfg.idx_top_k,
-                self.plan.model_cfg.idx_block,
-            );
-            let kind = self.ensure_verify_graph_captured(slot, 1, max_t, run_post)?;
-            // SAFETY: `kind`/`1` was just verified/captured in `verifier_arena.graphs`.
-            unsafe {
-                self.launch_verify_window(kind, 1, 30_000)?;
+        if !trace && !no_graph && can_graph && self.objects.verifier_arena.is_some() {
+            let max_attempts = if run_post && !all_res && self.can_speculate_guard() {
+                4
+            } else {
+                1
+            };
+            for _attempt in 0..max_attempts {
+                let need_miss_check =
+                    run_post && !self.all_experts_resident() && self.can_speculate_guard();
+                if need_miss_check {
+                    self.snapshot_gdn_dev(slot)?;
+                    if let Some(ec) = self.objects.expert_cache.as_mut() {
+                        ec.reset_guard_misses();
+                    }
+                }
+                self.window_io.stage_single_token(
+                    token,
+                    pos,
+                    moff,
+                    self.plan.model_cfg.idx_top_k,
+                    self.plan.model_cfg.idx_block,
+                );
+                let kind = self.ensure_verify_graph_captured(slot, 1, max_t, run_post)?;
+                // SAFETY: `kind`/`1` was just verified/captured in `verifier_arena.graphs`.
+                unsafe {
+                    self.launch_verify_window(kind, 1, 30_000)?;
+                }
+                if !need_miss_check {
+                    return Ok(self.window_io.m_out.as_slice()[0]);
+                }
+                let misses = self
+                    .objects
+                    .expert_cache
+                    .as_mut()
+                    .map(talus_mem::SparseVmmExpertCache::take_guard_misses)
+                    .unwrap_or_default();
+                if misses.is_empty() {
+                    return Ok(self.window_io.m_out.as_slice()[0]);
+                }
+                self.restore_gdn_dev(slot)?;
+                if let (Some(ec), Some(es)) = (
+                    self.objects.expert_cache.as_mut(),
+                    self.objects.expert_source.as_mut(),
+                ) {
+                    ec.fault_guard_misses(&misses, es)?;
+                }
             }
-            return Ok(self.window_io.m_out.as_slice()[0]);
         }
         // Hybrid/offloaded path: run layer-by-layer and service any expert cache misses on demand.
         if run_post && !all_res {
@@ -4515,10 +4465,10 @@ impl StandaloneRuntime {
         self.main_lane.ple_token = -1;
     }
 
-    /// True if MoE post-layer execution can run (either all experts resident OR hybrid cache + file source).
+    /// True if MoE post-layer execution can run (sparse VMM expert cache + backing source ready).
     pub fn can_run_moe(&self) -> bool {
         self.all_experts_resident()
-            || (self.objects.expert_cache.is_some() && self.objects.file_source.is_some())
+            || (self.objects.expert_cache.is_some() && self.objects.expert_source.is_some())
     }
 
     /// Gather `tokens.len()` 16-head n-gram PLE rows into `window_io.m_ple[..t * n_embd]` in one
@@ -4696,7 +4646,7 @@ impl StandaloneRuntime {
             .objects
             .expert_cache
             .as_ref()
-            .map(|c| c.slots)
+            .map(|c| c.stats().slots_resident as i64)
             .unwrap_or(0);
         let cache_mib = self.expert_cache_device_bytes() >> 20;
         let vram_free_mib = super::weights::sys::available_memory_bytes()
@@ -5255,8 +5205,8 @@ impl StandaloneRuntime {
         v.m_w = self.window_io.m_w.as_device_ptr();
         v.m_ymiss = self.window_io.m_ymiss.as_device_ptr();
         if let Some(cache) = self.objects.expert_cache.as_ref() {
-            v.cache_base = cache.base.cast();
-            v.blob = cache.blob as i64;
+            v.cache_base = cache.min_base_ptr().cast();
+            v.blob = cache.layer_stride(0) as i64;
             v.device_plan = i32::from(self.d_res.is_some());
         }
         if let Some(dr) = self.d_res.as_ref() {
@@ -5573,7 +5523,7 @@ impl StandaloneRuntime {
         rt.native_rope = true;
         rt.gr_native_mmvf = true;
         let env = WindowEnv::from_env(&rt);
-        Ok(WindowRecorder::bind_standalone(
+        let mut rec = WindowRecorder::bind_standalone(
             p3,
             v,
             layers,
@@ -5587,7 +5537,19 @@ impl StandaloneRuntime {
             qsa_idx,
             rt,
             env,
-        ))
+        );
+        if let (Some(gfn), Some(ec)) = (self.expert_guard_fn, self.objects.expert_cache.as_ref()) {
+            if ec.guard_ready() && (!ec.all_resident() || ec.config().evict) {
+                let gl: Vec<talus_mem::GuardLayerPtrs> = (0..ec.n_layers())
+                    .filter_map(|l| ec.guard_layer_ptrs(l))
+                    .collect();
+                if gl.len() == ec.n_layers() {
+                    rec.expert_guard_fn = Some(gfn);
+                    rec.expert_guard_layers = gl;
+                }
+            }
+        }
+        Ok(rec)
     }
 
     /// Bind a pure-Rust [`WindowRecorder`] directly to the main session's owned buffers.
@@ -5850,22 +5812,21 @@ impl StandaloneRuntime {
         self.objects.total_owned_vram_bytes()
     }
 
-    /// The VRAM expert tier's device bytes: the arena's high-water mark, or the
-    /// uniform `slots * blob` sizing when no offset table was built.
+    /// The VRAM expert tier's resident VMM bytes.
     fn expert_cache_device_bytes(&self) -> u64 {
         self.objects
             .expert_cache
             .as_ref()
-            .map(|c| c.mapped_bytes())
+            .map(|c| c.stats().mapped_bytes)
             .unwrap_or(0)
     }
 
-    /// Physically reclaimable VMM bytes in the expert tier (`0` on monolithic non-VMM arenas).
+    /// Physically reclaimable VMM bytes in the expert tier.
     fn expert_cache_reclaimable_bytes(&self) -> u64 {
         self.objects
             .expert_cache
             .as_ref()
-            .map(|c| c.reclaimable_bytes(0))
+            .map(|c| c.stats().reclaimable_bytes)
             .unwrap_or(0)
     }
 
@@ -5937,7 +5898,7 @@ impl StandaloneRuntime {
             .objects
             .expert_cache
             .as_ref()
-            .map(|c| c.slots)
+            .map(|c| c.stats().slots_resident as i64)
             .unwrap_or(0);
         format!(
             "standalone rust runtime: sessions={} MiB, verifier={} MiB, mtp={} MiB, expert_cache_slots={}, kv_pool_active={}, total_owned={} MiB, batch_slots={}",
@@ -7502,7 +7463,7 @@ impl StandaloneServeAdapter {
         events: &mut Vec<talus_sched::DecodeStepEvent>,
     ) {
         let run_post = rt.can_run_moe();
-        let all_res = rt.all_experts_resident();
+        let can_graph = rt.can_graph_moe();
         let has_va = rt.objects.verifier_arena.is_some();
         let spec_k = rt.plan.opts.spec.clamp(0, (max_t - 1).max(0)) as usize;
         let active_decoders = batch.active_decoder_count();
@@ -7520,7 +7481,7 @@ impl StandaloneServeAdapter {
         let can_spec = spec_k > 0
             && room > 1
             && has_va
-            && (!run_post || all_res)
+            && (!run_post || can_graph)
             && bslot.grammar_matcher.is_none();
         let df_key = match slot_id {
             None => std::ptr::dangling_mut::<std::ffi::c_void>(),
@@ -9205,14 +9166,21 @@ impl talus_sched::EngineCore for Qwen4Core<'_> {
                         }
                     }
                     ShedClass::ExpertCache => {
-                        let rep = if let Some(cache) = self.core.rt.objects.expert_cache.as_mut() {
+                        let (rep, drop_g) = if let Some(cache) =
+                            self.core.rt.objects.expert_cache.as_mut()
+                        {
                             let want = if rem == 0 { u64::MAX } else { rem };
-                            cache.evict_coldest(want)
+                            let r = cache.evict_coldest(want);
+                            let dg = r.slots > 0 && !cache.all_resident() && !cache.guard_ready();
+                            (r, dg)
                         } else {
-                            Default::default()
+                            (Default::default(), false)
                         };
-                        if rep.slots > 0 {
-                            let _ = self.core.rt.sync_expert_residency();
+                        if drop_g {
+                            if let Some(va) = self.core.rt.objects.verifier_arena.as_mut() {
+                                va.graphs.clear();
+                            }
+                            self.core.rt.batch_graphs.clear();
                         }
                         if rep.bytes > 0 {
                             out.freed_bytes = out.freed_bytes.saturating_add(rep.bytes);

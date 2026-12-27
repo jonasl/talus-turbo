@@ -2469,37 +2469,73 @@ impl OwnedPrefill {
                     self.src_dev.as_mut_ptr(),
                     cs,
                 );
-                let cache = rt.objects.expert_cache.as_ref().unwrap();
-                let mut e0 = 0i32;
-                while e0 < ne as i32 {
-                    let e1 = (e0 + max_batch).min(ne as i32);
-                    for e in e0..e1 {
-                        let flat = l * (ne as usize) + (e as usize);
-                        let slot_i = cache.residency[flat] as usize;
-                        let off = cache
-                            .off
-                            .get(slot_i)
-                            .copied()
-                            .unwrap_or((slot_i as u64) * (cache.blob.max(0) as u64));
-                        blob_ptrs[(e - e0) as usize] = cache.base.add(off as usize);
+                let mut sparse_pinned = false;
+                if let (Some(ec), Some(es)) = (
+                    rt.objects.expert_cache.as_mut(),
+                    rt.objects.expert_source.as_mut(),
+                ) {
+                    if !ec.layer_all_resident(l) {
+                        let n_ids = (t64 * k) as usize;
+                        let mut h_ids = vec![0i32; n_ids];
+                        let rc_cp = hip_sys::hipMemcpyAsync(
+                            h_ids.as_mut_ptr().cast(),
+                            self.ids_dev.as_ptr().cast(),
+                            n_ids * 4,
+                            hip_sys::hipMemcpyDeviceToHost,
+                            cs as hip_sys::hipStream_t,
+                        );
+                        if rc_cp != hip_sys::hipSuccess {
+                            return Err(format!("owned prefill: route ids D2H failed ({rc_cp:?})"));
+                        }
+                        let rc_sy = hip_sys::hipStreamSynchronize(cs as hip_sys::hipStream_t);
+                        if rc_sy != hip_sys::hipSuccess {
+                            return Err(format!(
+                                "owned prefill: route ids sync failed ({rc_sy:?})"
+                            ));
+                        }
+                        h_ids.sort_unstable();
+                        h_ids.dedup();
+                        ec.pin_layer(l);
+                        sparse_pinned = true;
+                        if let Err(err) = ec.ensure_experts(l, &h_ids, es) {
+                            ec.unpin_layer(l);
+                            return Err(err);
+                        }
                     }
-                    (f.fused_experts)(
-                        1,
-                        &fmt,
-                        e0,
-                        e1,
-                        blob_ptrs.as_ptr(),
-                        ne as i32,
-                        t64 * k,
-                        self.f_scratch.as_ptr().cast(),
-                        self.xa_buf.as_ptr().cast(),
-                        self.src_dev.as_ptr(),
-                        self.ha_buf.as_mut_ptr().cast(),
-                        self.dm_buf.as_mut_ptr(),
-                        1,
-                        cs,
-                    );
-                    e0 = e1;
+                }
+                {
+                    let cache = rt.objects.expert_cache.as_ref().unwrap();
+                    let l_base = cache.layer_base(l);
+                    let l_stride = cache.layer_stride(l);
+                    let mut e0 = 0i32;
+                    while e0 < ne as i32 {
+                        let e1 = (e0 + max_batch).min(ne as i32);
+                        for e in e0..e1 {
+                            blob_ptrs[(e - e0) as usize] = l_base.add((e as usize) * l_stride);
+                        }
+                        (f.fused_experts)(
+                            1,
+                            &fmt,
+                            e0,
+                            e1,
+                            blob_ptrs.as_ptr(),
+                            ne as i32,
+                            t64 * k,
+                            self.f_scratch.as_ptr().cast(),
+                            self.xa_buf.as_ptr().cast(),
+                            self.src_dev.as_ptr(),
+                            self.ha_buf.as_mut_ptr().cast(),
+                            self.dm_buf.as_mut_ptr(),
+                            1,
+                            cs,
+                        );
+                        e0 = e1;
+                    }
+                }
+                if sparse_pinned {
+                    if let Some(ec) = rt.objects.expert_cache.as_mut() {
+                        ec.unpin_layer(l);
+                    }
                 }
                 let tcomb0 = sync_t_if_prof(rt, prof);
                 ev_t.mark(9, cs);

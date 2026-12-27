@@ -37,14 +37,12 @@
 
 use core::ffi::{c_char, c_int, c_void};
 use std::collections::{BTreeMap, HashSet};
-use std::ffi::CStr;
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::os::unix::io::AsRawFd;
 use std::path::Path;
 use std::sync::Mutex;
 
-pub mod cache;
 pub mod lend;
 pub mod native;
 pub mod pack;
@@ -54,9 +52,6 @@ pub mod ple_reader;
 pub mod source;
 pub mod sys;
 
-pub use cache::*;
-#[allow(unused_imports)]
-use cache::*;
 pub use lend::*;
 #[allow(unused_imports)]
 use lend::*;
@@ -252,98 +247,6 @@ t2 0 0 {q_off} 10 128 14 8 0 2 0 4 0 1 4 8 2 1 0\n"
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    fn plan_input(expert_cache: i64, profile: Vec<(i32, i32)>) -> CachePlanInput {
-        CachePlanInput {
-            n_layers: 4,
-            n_expert: 8,
-            expert_cache,
-            native_pack: true,
-            per_layer: false,
-            multi_gpu: false,
-            vram_reserve_mib: 700,
-            vram_reserve_given: false,
-            prefill_mib: 0,
-            mtp_bind: 0,
-            min_slots: 1,
-            session_mib: 0,
-            max_context: 4096,
-            pipe_first: 0,
-            max_blob: 1000,
-            blob_bytes: vec![1000, 600, 300, 1000],
-            profile,
-            profile_path: "p".into(),
-        }
-    }
-
-    #[test]
-    fn cache_plan_native_profile_list() {
-        let prof = vec![(0, 1), (1, 2), (2, 3), (3, 0), (1, 1)];
-        // budget 3 slots of round256(1000)=1024 -> 3072 B: 1024 + 768 + 512 = 2304, + 1024 > 3072 stops
-        let p = plan_cache(&plan_input(3, prof.clone()), || 1 << 40);
-        assert_eq!(p.sized_slots, vec![1000, 600, 300]);
-        assert_eq!(p.expert_cache, 3);
-        // the free room caps it: 700 MiB reserve + 1800 B left
-        let p = plan_cache(&plan_input(100, prof.clone()), || (700u64 << 20) + 1800);
-        assert_eq!(p.sized_slots, vec![1000, 600]);
-        // more than the profile: the profile is the ceiling
-        let p = plan_cache(&plan_input(100, prof), || 1 << 40);
-        assert_eq!(p.expert_cache, 5);
-    }
-
-    #[test]
-    fn cache_plan_auto_and_reserve_adapt() {
-        let mut inp = plan_input(-1, vec![]);
-        inp.native_pack = false;
-        // 700 MiB reserve, 10 000 B blobs: free = reserve + 25 000 -> 25 slots... with blob 1000 B
-        let p = plan_cache(&inp, || (700u64 << 20) + 25_000);
-        assert_eq!(p.expert_cache, 25);
-        assert!(!p.reserve_adapted);
-        // too few slots for min_slots: the reserve shrinks (to at most what leaves min_slots)
-        inp.min_slots = 1000;
-        let p = plan_cache(&inp, || 600u64 << 20);
-        assert!(p.reserve_adapted);
-        assert!(p.vram_reserve_mib >= 300 && p.vram_reserve_mib < 700);
-        assert!(p.expert_cache >= 1000);
-    }
-
-    #[test]
-    fn cache_admission_global_and_per_layer() {
-        let mut c = ExpertCacheArena::empty();
-        c.slots = 6;
-        c.n_layers = 3;
-        c.n_expert = 4;
-        c.blob = 10;
-        c.residency = vec![NOT_RESIDENT; 12];
-        c.reset_layer_next();
-        assert_eq!(c.admit(0, 1), 0);
-        assert_eq!(c.admit(2, 3), 1);
-        assert_eq!(c.admit(0, 1), 0);
-        assert_eq!(c.slot_of(2, 3), 1);
-        assert_eq!(c.admit(5, 0), NOT_RESIDENT);
-        let mut d = ExpertCacheArena::empty();
-        d.slots = 7;
-        d.n_layers = 3;
-        d.n_expert = 4;
-        d.blob = 10;
-        d.residency = vec![NOT_RESIDENT; 12];
-        d.per_layer = true;
-        d.reset_layer_next();
-        assert_eq!(d.layer_slot_range(2), (4, 7));
-        assert_eq!(d.admit(1, 0), 2);
-        assert_eq!(d.admit(1, 1), 3);
-        assert_eq!(d.admit(1, 2), NOT_RESIDENT);
-        assert_eq!(d.admit(2, 0), 4);
-        assert_eq!(d.admitted, 3);
-        // sized offsets
-        let mut e = ExpertCacheArena::empty();
-        e.slots = 2;
-        e.off = vec![0, 256, 768];
-        e.base = 0x1000 as *mut u8;
-        assert_eq!(e.device_slot(1) as usize, 0x1000 + 256);
-        assert_eq!(e.bytes(), 768);
-        e.base = std::ptr::null_mut();
-    }
-
     #[test]
     fn profile_reader_round_trip() {
         let path = std::env::temp_dir().join(format!("fnp1_prof_{}.bin", std::process::id()));
@@ -357,10 +260,13 @@ t2 0 0 {q_off} 10 128 14 8 0 2 0 4 0 1 4 8 2 1 0\n"
             b.extend_from_slice(&e.to_le_bytes());
         }
         std::fs::write(&path, &b).unwrap();
-        let (r, slots) = read_expert_profile(path.to_str().unwrap(), 4, 8).unwrap();
+        let (r, slots) =
+            talus_mem::expert_cache::read_expert_profile(path.to_str().unwrap(), 4, 8).unwrap();
         assert_eq!(r, vec![(0, 1), (3, 7), (2, 0)]);
         assert_eq!(slots, 3);
-        assert!(read_expert_profile(path.to_str().unwrap(), 4, 9).is_err());
+        assert!(
+            talus_mem::expert_cache::read_expert_profile(path.to_str().unwrap(), 4, 9).is_err()
+        );
         let _ = std::fs::remove_file(&path);
     }
 

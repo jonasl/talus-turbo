@@ -25,7 +25,6 @@ use super::skeleton::{Qwen4ExpKvGdnState, Qwen4ExpModelConfig};
 use super::verify_mtp::owned::{
     MtpArenaSpec, OwnedMtpArena, OwnedVerifierArena, VerifierArenaSpec,
 };
-use super::weights::cache::{plan_cache, CachePlan, CachePlanInput, ExpertCacheArena};
 use super::weights::native::{
     native_dense_load, native_embed_load, native_head_load, native_served_names, NativeDense,
     NativeEmbedBuf, NativeHeadBuf,
@@ -46,8 +45,65 @@ pub struct Q4LoadedWeights {
     pub native_head: Option<NativeHeadBuf>,
 }
 
+/// Backing byte source for `qwen4exp`'s [`talus_mem::SparseVmmExpertCache`]: reads expert blobs
+/// either from `<pack>/experts.bin` via [`talus_mem::FileExpertSource`] (`pread` + `FADV_DONTNEED`
+/// or `O_DIRECT`) or from a legacy `.strata` [`FileSource`].
+pub enum Q4ExpertSource {
+    ExpertsBin(talus_mem::FileExpertSource),
+    Strata {
+        src: Box<FileSource>,
+        n_layers: usize,
+        n_experts: usize,
+        blob_bytes: usize,
+    },
+}
+
+impl talus_mem::ExpertSource for Q4ExpertSource {
+    fn n_layers(&self) -> usize {
+        match self {
+            Self::ExpertsBin(s) => s.n_layers(),
+            Self::Strata { n_layers, .. } => *n_layers,
+        }
+    }
+
+    fn n_experts(&self) -> usize {
+        match self {
+            Self::ExpertsBin(s) => s.n_experts(),
+            Self::Strata { n_experts, .. } => *n_experts,
+        }
+    }
+
+    fn blob_bytes(&self, layer: usize, expert: usize) -> usize {
+        match self {
+            Self::ExpertsBin(s) => s.blob_bytes(layer, expert),
+            Self::Strata { blob_bytes, .. } => *blob_bytes,
+        }
+    }
+
+    fn read_into(&mut self, layer: usize, expert: usize, dst: &mut [u8]) -> Result<(), String> {
+        match self {
+            Self::ExpertsBin(s) => s.read_into(layer, expert, dst),
+            Self::Strata {
+                src, blob_bytes, ..
+            } => {
+                let bb = *blob_bytes;
+                if dst.len() < bb {
+                    return Err(format!("Q4ExpertSource: buffer {} < blob {bb}", dst.len()));
+                }
+                let ptr = src.blob(layer as i64, expert as i64);
+                if ptr.is_null() {
+                    return Err(format!("Q4ExpertSource: missing blob ({layer}, {expert})"));
+                }
+                // SAFETY: `FileSource::blob` points into the live mmap for at least `blob_bytes`.
+                dst[..bb].copy_from_slice(unsafe { std::slice::from_raw_parts(ptr, bb) });
+                Ok(())
+            }
+        }
+    }
+}
+
 /// Rust-owned top-level engine objects container uniting weights, main session, batch-slot sessions,
-/// elastic KV pool, PLE table, and expert file source (Cut 3B step 2 / Cut 3C step 2).
+/// elastic KV pool, PLE table, and unified sparse-VA VMM expert cache.
 pub struct Q4EngineObjects {
     pub weights: Q4LoadedWeights,
     pub main_session: OwnedSession,
@@ -55,7 +111,8 @@ pub struct Q4EngineObjects {
     pub kv_pool: KvVmmPool,
     pub ple_table: Option<PleTable>,
     pub file_source: Option<FileSource>,
-    pub expert_cache: Option<ExpertCacheArena>,
+    pub expert_cache: Option<talus_mem::SparseVmmExpertCache>,
+    pub expert_source: Option<Q4ExpertSource>,
     pub verifier_arena: Option<OwnedVerifierArena>,
     pub mtp_arena: Option<OwnedMtpArena>,
 }
@@ -82,50 +139,75 @@ impl Q4EngineObjects {
         let cache = self
             .expert_cache
             .as_ref()
-            .map(|c| {
-                c.off
-                    .last()
-                    .copied()
-                    .unwrap_or_else(|| c.slots.max(0) as u64 * c.blob.max(0) as u64)
-            })
+            .map(|c| c.stats().mapped_bytes)
             .unwrap_or(0);
         self.total_session_bytes() + ver + mtp + cache
     }
 
-    /// Allocate the pure-Rust [`ExpertCacheArena`] sized by `plan.plan_expert_cache(...)` (Cut 2C/3C).
-    pub fn allocate_expert_cache(
-        &mut self,
-        plan: &Q4EnginePlan,
-        n_slots: i64,
-    ) -> Result<(), String> {
-        if n_slots <= 0 {
-            self.expert_cache = None;
-            return Ok(());
+    /// Allocates the unified [`talus_mem::SparseVmmExpertCache`] and [`Q4ExpertSource`] for all
+    /// MoE layers in `plan` (backed by 2 MiB VMM chunks and host-mapped GPU residency guard).
+    pub fn allocate_expert_cache(&mut self, plan: &Q4EnginePlan) -> Result<(), String> {
+        let n_layers = plan.model_cfg.n_layers.max(0) as usize;
+        let n_expert = plan.model_cfg.n_expert.max(0) as usize;
+        let Some(lay) = plan.native_experts.as_ref() else {
+            return Err("allocate_expert_cache: missing native_experts layout in plan".to_string());
+        };
+        if n_layers == 0 || n_expert == 0 || lay.rows.len() < n_layers {
+            return Err("allocate_expert_cache: invalid layer/expert geometry".to_string());
         }
-        let max_blob = plan
-            .native_experts
-            .as_ref()
-            .map(|l| l.max_blob_bytes())
-            .unwrap_or(0) as i64;
-        if max_blob <= 0 {
-            return Err("allocate_expert_cache: missing expert blob size in plan".to_string());
+        let layer_specs: Vec<(usize, usize)> = (0..n_layers)
+            .map(|l| (n_expert, lay.rows[l].blob_bytes as usize))
+            .collect();
+        let mut cfg = plan.opts.expert_cache_config.clone();
+        // Honor legacy `plan.opts.expert_cache` if caller set it directly without CLI parser.
+        if cfg.mode == talus_mem::ExpertCacheMode::Off && plan.opts.expert_cache != 0 {
+            cfg.mode = if plan.opts.expert_cache < 0 {
+                talus_mem::ExpertCacheMode::Auto
+            } else {
+                talus_mem::ExpertCacheMode::Slots(plan.opts.expert_cache as usize)
+            };
         }
-        let cache = if plan.opts.expert_evict {
-            ExpertCacheArena::open_vmm(
-                n_slots,
-                plan.model_cfg.n_layers,
-                plan.model_cfg.n_expert,
-                max_blob,
-            )?
+        let mut cache = talus_mem::SparseVmmExpertCache::open(cfg.clone(), &layer_specs)?;
+        let _ = cache.init_gpu_guard_single(talus_core_api::DeviceId(0));
+
+        let experts_bin = std::path::Path::new(&plan.opts.pack).join("experts.bin");
+        let source = if experts_bin.is_file() {
+            let layout: Vec<(u64, usize, usize)> = (0..n_layers)
+                .map(|l| {
+                    (
+                        lay.rows[l].offset,
+                        n_expert,
+                        lay.rows[l].blob_bytes as usize,
+                    )
+                })
+                .collect();
+            Q4ExpertSource::ExpertsBin(talus_mem::FileExpertSource::open(
+                &experts_bin,
+                layout,
+                cfg.io,
+            )?)
+        } else if let Some(src) = self.file_source.take() {
+            if !src.mapped() {
+                src.open(
+                    &plan.opts.pack,
+                    &plan.opts.native_preset,
+                    n_layers as i64,
+                    n_expert as i64,
+                )?;
+            }
+            Q4ExpertSource::Strata {
+                src: Box::new(src),
+                n_layers,
+                n_experts: n_expert,
+                blob_bytes: lay.max_blob_bytes() as usize,
+            }
         } else {
-            ExpertCacheArena::open(
-                n_slots,
-                plan.model_cfg.n_layers,
-                plan.model_cfg.n_expert,
-                max_blob,
-            )?
+            return Err(
+                "allocate_expert_cache: neither experts.bin nor .strata FileSource found".into(),
+            );
         };
         self.expert_cache = Some(cache);
+        self.expert_source = Some(source);
         Ok(())
     }
 
@@ -637,6 +719,7 @@ impl Q4EnginePlan {
             ple_table,
             file_source,
             expert_cache: None,
+            expert_source: None,
             verifier_arena: None,
             mtp_arena: None,
         };
@@ -671,59 +754,6 @@ impl Q4EnginePlan {
             top_scratch,
         )?;
         Ok(objects)
-    }
-
-    /// Step 3r: build `CachePlanInput` from CLI options, model config, and `NativeExpertsLayout`.
-    pub fn cache_plan_input(
-        &self,
-        profile: Vec<(i32, i32)>,
-        prefill_mib: i64,
-        mtp_bind: i64,
-        session_mib: i64,
-    ) -> CachePlanInput {
-        let blob_bytes = self
-            .native_experts
-            .as_ref()
-            .map(|l| l.rows.iter().map(|r| r.blob_bytes).collect())
-            .unwrap_or_default();
-        let max_blob = self
-            .native_experts
-            .as_ref()
-            .map(|l| l.max_blob_bytes())
-            .unwrap_or(0);
-        CachePlanInput {
-            n_layers: self.model_cfg.n_layers,
-            n_expert: self.model_cfg.n_expert,
-            expert_cache: i64::from(self.opts.expert_cache),
-            native_pack: self.is_native_pack(),
-            per_layer: self.opts.expert_cache_per_layer,
-            multi_gpu: !self.opts.layer_split.is_empty() && self.opts.split_device != "0",
-            vram_reserve_mib: i64::from(self.opts.vram_reserve_mib),
-            vram_reserve_given: self.opts.vram_reserve_given,
-            prefill_mib,
-            mtp_bind,
-            min_slots: 128,
-            session_mib,
-            max_context: self.opts.max_context,
-            pipe_first: 0,
-            max_blob,
-            blob_bytes,
-            profile,
-            profile_path: self.opts.expert_profile.clone(),
-        }
-    }
-
-    /// Step 3r: run the pure-Rust expert cache sizing planner (`weights::cache::plan_cache`).
-    pub fn plan_expert_cache(
-        &self,
-        profile: Vec<(i32, i32)>,
-        prefill_mib: i64,
-        mtp_bind: i64,
-        session_mib: i64,
-        free_bytes: impl FnMut() -> u64,
-    ) -> CachePlan {
-        let inp = self.cache_plan_input(profile, prefill_mib, mtp_bind, session_mib);
-        plan_cache(&inp, free_bytes)
     }
 
     /// Step 3s: estimated MTP drafter VRAM footprint (`verify_mtp::setup::mtp_footprint_bytes`).
@@ -982,17 +1012,6 @@ mod tests {
         let ss = plan.session_state_layout();
         assert_eq!(ss.gdn_states.len(), 30);
         assert_eq!(ss.qsa_states.len(), 10);
-
-        let inp = plan.cache_plan_input(Vec::new(), 512, 0, 2048);
-        assert_eq!(inp.n_layers, 40);
-        assert_eq!(inp.n_expert, 256);
-        assert_eq!(inp.expert_cache, 256);
-        assert!(inp.native_pack);
-        assert_eq!(inp.max_blob, 1900544);
-        assert_eq!(inp.blob_bytes.len(), 2);
-
-        let cp = plan.plan_expert_cache(Vec::new(), 512, 0, 2048, || 32u64 << 30);
-        assert_eq!(cp.expert_cache, 256);
     }
 
     #[test]

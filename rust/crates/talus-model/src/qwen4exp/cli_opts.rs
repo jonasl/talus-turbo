@@ -134,8 +134,6 @@ pub struct Q4CliOptions {
     pub no_publish_kernel: bool,
     pub no_fused_gdn: bool,
     pub no_fast_select: bool,
-    pub vram_reserve_mib: i32,
-    pub vram_reserve_given: bool,
     pub vram_elastic: bool,
     pub vram_segment_mib: i64,
     pub vram_reserve_later_mib: i32,
@@ -330,8 +328,6 @@ impl Default for Q4CliOptions {
             no_publish_kernel: false,
             no_fused_gdn: false,
             no_fast_select: false,
-            vram_reserve_mib: 700,
-            vram_reserve_given: false,
             vram_elastic: false,
             vram_segment_mib: 512,
             vram_reserve_later_mib: -1,
@@ -933,10 +929,6 @@ impl Q4CliOptions {
                 "--adapt-swaps" => o.adapt_swaps = c_atoll(&next(&mut i, "--adapt-swaps")?) as i32,
                 "--expert-cache-cpu-order" => o.expert_cache_cpu_order = true,
                 "--expert-cache-per-layer" => o.expert_cache_per_layer = true,
-                "--vram-reserve-mib" => {
-                    o.vram_reserve_mib = c_atoll(&next(&mut i, "--vram-reserve-mib")?) as i32;
-                    o.vram_reserve_given = true;
-                }
                 "--peer-device" => o.peer_device = c_atoll(&next(&mut i, "--peer-device")?) as i32,
                 "--peer-reserve-mib" => {
                     o.peer_reserve_mib = c_atoll(&next(&mut i, "--peer-reserve-mib")?) as i32

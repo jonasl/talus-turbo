@@ -500,6 +500,13 @@ impl SparseVmmExpertCache {
         })
     }
 
+    /// Initializes host-mapped GPU residency guard buffers for single-blob-per-layer MoE engines
+    /// (e.g. `qwen4exp`, where gate/up/down are packed into one blob per `(layer, expert)`).
+    pub fn init_gpu_guard_single(&mut self, device: DeviceId) -> bool {
+        let pairs: Vec<(usize, usize)> = (0..self.layers.len()).map(|l| (l, l)).collect();
+        self.init_gpu_guard(device, pairs)
+    }
+
     /// Initializes host-mapped GPU residency guard buffers for speculative zero-sync MoE dispatch
     /// and HIP graph capture under partial expert residency.
     ///
@@ -588,6 +595,28 @@ impl SparseVmmExpertCache {
         }
     }
 
+    /// Returns GPU device pointers for launching `tk_expert_residency_guard` on a single layer
+    /// (`resident_b = null`, for engines packing gate/up/down into one blob per `(layer, expert)`).
+    pub fn guard_layer_ptrs(&self, layer: usize) -> Option<GuardLayerPtrs> {
+        let g = self.guard.as_ref()?;
+        let la = self.layers.get(layer)?;
+        if layer >= g.fallback.len() {
+            return None;
+        }
+        let res_base = g.resident.device_ptr() as *const u8;
+        let fb_base = g.fallback.device_ptr() as *const i32;
+        Some(GuardLayerPtrs {
+            resident_a: unsafe { res_base.add(layer * g.max_n_experts) },
+            resident_b: std::ptr::null(),
+            n_experts: la.n_experts as i32,
+            fallback_ptr: unsafe { fb_base.add(layer) },
+            layer_id: layer as i32,
+            miss_count: g.miss_count.device_ptr() as *mut u32,
+            miss_pairs: g.miss_pairs.device_ptr() as *mut i32,
+            max_misses: GUARD_MAX_MISSES as i32,
+        })
+    }
+
     /// Returns GPU device pointers for launching `tk_expert_residency_guard` /
     /// `tkn_expert_residency_guard` on the registered pair `(layer_a, layer_b)`.
     pub fn guard_pair_ptrs(&self, layer_a: usize, layer_b: usize) -> Option<GuardLayerPtrs> {
@@ -659,7 +688,9 @@ impl SparseVmmExpertCache {
         for (la, mut ids) in by_layer {
             ids.sort_unstable();
             ids.dedup();
-            let lb = pairs_map.iter().find_map(|&(a, b)| (a == la).then_some(b));
+            let lb = pairs_map
+                .iter()
+                .find_map(|&(a, b)| (a == la && b != la).then_some(b));
             self.pin_layer(la);
             if let Some(b) = lb {
                 self.pin_layer(b);
@@ -719,6 +750,89 @@ impl SparseVmmExpertCache {
     #[inline]
     pub fn layer_stride(&self, layer: usize) -> usize {
         self.layers.get(layer).map_or(0, |l| l.stride)
+    }
+
+    #[inline]
+    pub fn n_layers(&self) -> usize {
+        self.layers.len()
+    }
+
+    #[inline]
+    pub fn is_resident(&self, layer: usize, expert: usize) -> bool {
+        self.layers
+            .get(layer)
+            .and_then(|l| l.resident.get(expert))
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// Lowest non-null virtual base address across all layers (used by kernels that address all
+    /// layers as `base + slot_off_d[slot]` with `u64` byte offsets).
+    pub fn min_base_ptr(&self) -> *mut u8 {
+        self.layers
+            .iter()
+            .map(|l| l.vmm.base() as usize)
+            .filter(|&a| a != 0)
+            .min()
+            .unwrap_or(0) as *mut u8
+    }
+
+    /// Builds static identity `(d_res, slot_off_d)` tables relative to [`Self::min_base_ptr`] so
+    /// indirection-table MoE kernels (`qwen4exp`) can address sparse VMM directly with zero
+    /// kernel ABI changes and zero runtime `d_res` re-uploads.
+    pub fn build_identity_slot_offsets(&self) -> (Vec<i32>, Vec<u64>) {
+        let base = self.min_base_ptr() as u64;
+        let total: usize = self.layers.iter().map(|l| l.n_experts).sum();
+        let mut d_res = Vec::with_capacity(total);
+        let mut slot_off = Vec::with_capacity(total);
+        let mut slot = 0i32;
+        for l in &self.layers {
+            let l_base = l.vmm.base() as u64;
+            let rel_layer = l_base.saturating_sub(base);
+            for &(off, _) in &l.spans {
+                d_res.push(slot);
+                slot_off.push(rel_layer.saturating_add(off));
+                slot += 1;
+            }
+        }
+        (d_res, slot_off)
+    }
+
+    /// Faults every expert across all layers into VMM (used for eager/full-slot warmup).
+    pub fn warm_all<S: ExpertSource + ?Sized>(&mut self, source: &mut S) -> Result<usize, String> {
+        let mut total = 0usize;
+        for l in 0..self.layers.len() {
+            let ids: Vec<i32> = (0..self.layers[l].n_experts as i32).collect();
+            self.pin_layer(l);
+            let r = self.ensure_experts(l, &ids, source);
+            self.unpin_layer(l);
+            total += r?;
+        }
+        Ok(total)
+    }
+
+    /// Seeds hot experts from a `STRP` v1 profile file (hottest first) up to `Slots(cap)` or
+    /// `min_free_mib` headroom.
+    pub fn warm_from_profile<S: ExpertSource + ?Sized>(
+        &mut self,
+        path: &str,
+        source: &mut S,
+    ) -> Result<usize, String> {
+        let n_layers = self.layers.len() as i64;
+        let n_expert = self.layers.first().map_or(0, |l| l.n_experts) as i64;
+        let (ranked, _) = crate::expert_cache::read_expert_profile(path, n_layers, n_expert)?;
+        let cap = match self.config.mode {
+            ExpertCacheMode::Slots(n) => n,
+            ExpertCacheMode::Auto | ExpertCacheMode::Off => ranked.len(),
+        };
+        let mut loaded = 0usize;
+        for (l, e) in ranked.into_iter().take(cap) {
+            if l < 0 || e < 0 {
+                continue;
+            }
+            loaded += self.ensure_experts(l as usize, &[e], source)?;
+        }
+        Ok(loaded)
     }
 
     /// True when every expert in `layer` is currently mapped in VMM (zero host sync needed).

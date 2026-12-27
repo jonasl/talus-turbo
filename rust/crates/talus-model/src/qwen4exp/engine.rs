@@ -175,16 +175,7 @@ pub fn run_qwen4exp_cli<S: AsRef<str>>(argv: &[S]) -> i32 {
     let avail = crate::qwen4exp::weights::sys::available_memory_bytes()
         .map(|(a, _)| a)
         .unwrap_or(u64::MAX);
-    let mut sizes = crate::qwen4exp::runtime::StandaloneSpecSizes::default();
-    if prepared_plan.opts.expert_cache > 0 {
-        sizes.expert_cache_slots = i64::from(prepared_plan.opts.expert_cache);
-    } else if prepared_plan.opts.expert_cache < 0 {
-        // `--expert-cache auto` (-1): size the cache from the shared planner instead of skipping.
-        let planned = prepared_plan.plan_expert_cache(Vec::new(), 0, 0, 0, || avail);
-        if planned.expert_cache > 0 {
-            sizes.expert_cache_slots = planned.expert_cache;
-        }
-    }
+    let sizes = crate::qwen4exp::runtime::StandaloneSpecSizes::default();
     match crate::qwen4exp::runtime::StandaloneRuntime::boot_checked(
         talus_core_api::DeviceId(0),
         prepared_plan,
@@ -201,16 +192,22 @@ pub fn run_qwen4exp_cli<S: AsRef<str>>(argv: &[S]) -> i32 {
                 return 1;
             }
             let total_experts = rt.plan.model_cfg.n_layers * rt.plan.model_cfg.n_expert;
+            let mode = rt.plan.opts.expert_cache_config.mode;
             let want_all_res = std::env::var("TALUS_FN_STANDALONE_ALL_RES").ok().as_deref()
                 == Some("1")
                 || (std::env::var("TALUS_FN_STANDALONE_ALL_RES").ok().as_deref() != Some("0")
-                    && i64::from(rt.plan.opts.expert_cache) >= total_experts
-                    && total_experts > 0);
+                    && total_experts > 0
+                    && matches!(
+                        mode,
+                        talus_mem::ExpertCacheMode::Off | talus_mem::ExpertCacheMode::Slots(_)
+                    )
+                    && (mode == talus_mem::ExpertCacheMode::Off
+                        || i64::from(rt.plan.opts.expert_cache) >= total_experts));
             if want_all_res {
                 match rt.populate_expert_cache_all() {
                     Ok(filled) => {
                         eprintln!(
-                            "talus-qwen4exp: standalone populated {filled} expert cache slots"
+                            "talus-qwen4exp: standalone populated {filled} sparse VMM expert slots"
                         );
                     }
                     Err(e) => {
@@ -218,6 +215,26 @@ pub fn run_qwen4exp_cli<S: AsRef<str>>(argv: &[S]) -> i32 {
                             "talus-qwen4exp: standalone populate_expert_cache_all failed: {e}"
                         );
                         return 1;
+                    }
+                }
+            } else if let Some(profile) = rt
+                .plan
+                .opts
+                .expert_cache_config
+                .profile
+                .clone()
+                .filter(|p| !p.is_empty())
+            {
+                match rt.populate_expert_cache_from_profile(&profile) {
+                    Ok(filled) => {
+                        eprintln!(
+                            "talus-qwen4exp: seeded {filled} hot expert slots from {profile}"
+                        );
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "talus-qwen4exp: WARN: expert profile seed failed ({e}); faulting on demand"
+                        );
                     }
                 }
             }

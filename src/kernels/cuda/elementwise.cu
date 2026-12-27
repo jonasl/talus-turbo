@@ -558,3 +558,15 @@ void expert_residency_guard(int32_t* route_ids, int32_t n_ids, const uint8_t* re
 }
 
 }  // namespace strata::kernels
+
+extern "C" int tk_qwen4exp_expert_residency_guard(
+    int32_t* route_ids, int32_t n_ids, const uint8_t* resident_a, const uint8_t* resident_b,
+    int32_t n_experts, const int32_t* fallback_ptr, int32_t layer_id, uint32_t* miss_count,
+    int32_t* miss_pairs, int32_t max_misses, void* stream) {
+    if (n_ids <= 0 || n_experts <= 0) return 0;
+    if (!route_ids || !resident_a || !fallback_ptr || !miss_count || !miss_pairs) return -1;
+    strata::kernels::expert_residency_guard(route_ids, n_ids, resident_a, resident_b, n_experts,
+                                            fallback_ptr, layer_id, miss_count, miss_pairs,
+                                            max_misses, stream);
+    return 0;
+}

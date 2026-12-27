@@ -890,6 +890,37 @@ pub struct StandaloneBatchSlots {
 unsafe impl Send for StandaloneBatchSlots {}
 unsafe impl Sync for StandaloneBatchSlots {}
 
+/// Function pointer type for `tk_qwen4exp_expert_residency_guard` (HIP-graph capturable).
+pub type Q4ExpertGuardFn = unsafe extern "C" fn(
+    *mut i32,
+    i32,
+    *const u8,
+    *const u8,
+    i32,
+    *const i32,
+    i32,
+    *mut u32,
+    *mut i32,
+    i32,
+    *mut c_void,
+) -> i32;
+
+/// Resolves `tk_qwen4exp_expert_residency_guard` via `dlsym(RTLD_DEFAULT, ...)` (optional).
+pub fn load_expert_guard_fn() -> Option<Q4ExpertGuardFn> {
+    let sym = unsafe {
+        dlsym(
+            std::ptr::null_mut(),
+            c"tk_qwen4exp_expert_residency_guard".as_ptr(),
+        )
+    };
+    if sym.is_null() {
+        None
+    } else {
+        // SAFETY: `tk_qwen4exp_expert_residency_guard` has matching `extern "C"` ABI in elementwise.cu.
+        Some(unsafe { std::mem::transmute::<*mut c_void, Q4ExpertGuardFn>(sym) })
+    }
+}
+
 /// Records one `Verifier`'s decode window (T rows) from Rust: the per-layer API Piece 4 builds on.
 pub struct WindowRecorder<'a> {
     f: &'a Fnp3Fns,
@@ -917,6 +948,9 @@ pub struct WindowRecorder<'a> {
     sg_gated: [bool; 2],
     cs: *mut c_void,
     npu: Option<&'static NpuPrefill>,
+    /// Optional GPU residency guard for HIP-graphed partial expert residency.
+    pub expert_guard_fn: Option<Q4ExpertGuardFn>,
+    pub expert_guard_layers: Vec<talus_mem::GuardLayerPtrs>,
 }
 
 macro_rules! ck {
@@ -987,6 +1021,8 @@ impl<'a> WindowRecorder<'a> {
             sg_gated: [false; 2],
             cs: std::ptr::null_mut(),
             npu: None,
+            expert_guard_fn: None,
+            expert_guard_layers: Vec::new(),
         })
     }
 
@@ -1149,6 +1185,8 @@ impl<'a> WindowRecorder<'a> {
             sg_gated: [false; 2],
             cs: std::ptr::null_mut(),
             npu: None,
+            expert_guard_fn: None,
+            expert_guard_layers: Vec::new(),
         }
     }
 
@@ -3241,8 +3279,12 @@ impl<'a> WindowRecorder<'a> {
         let ring = ((l - v.lb) * gsz + grp as i64 + 1) as u32;
         let mut sg_ready = false;
         let mut plan_done = false;
+        let guard_l = self
+            .expert_guard_fn
+            .zip(self.expert_guard_layers.get(l as usize).copied());
         let fast_router = (ne == 512 && k == 10) || (ne == 256 && k == 8);
-        let can_fuse_rp = e.fuse_route_plan
+        let can_fuse_rp = guard_l.is_none()
+            && e.fuse_route_plan
             && e.dec_batch
             && ne == 256
             && k == 8
@@ -3333,6 +3375,26 @@ impl<'a> WindowRecorder<'a> {
         if plan_done {
             // Fused route_topk + resident_plan already wrote ids, weights, and plan_g.
         } else if v.ar_on != 0 {
+            if let Some((gfn, gp)) = guard_l {
+                let rc = unsafe {
+                    gfn(
+                        pf(v.ids, tb * k),
+                        (n as i64 * k) as i32,
+                        gp.resident_a,
+                        gp.resident_b,
+                        gp.n_experts,
+                        gp.fallback_ptr,
+                        gp.layer_id,
+                        gp.miss_count,
+                        gp.miss_pairs,
+                        gp.max_misses,
+                        cs,
+                    )
+                };
+                if rc != 0 {
+                    return Err(format!("tk_qwen4exp_expert_residency_guard failed: {rc}"));
+                }
+            }
             ck!(
                 self,
                 (f.resident_plan)(

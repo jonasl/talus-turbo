@@ -36,7 +36,14 @@ use std::sync::atomic::{
 use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::Instant;
 
-use super::cache::{fnv1a64, STRATA_FNV_SEED};
+const STRATA_FNV_SEED: u64 = 14695981039346656037;
+fn fnv1a64(bytes: &[u8], mut h: u64) -> u64 {
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(1099511628211);
+    }
+    h
+}
 use super::sys::*;
 
 const RELAXED: Ordering = Ordering::Relaxed;

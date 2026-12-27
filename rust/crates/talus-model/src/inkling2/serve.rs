@@ -227,11 +227,7 @@ fn parse_args(argv: &[String]) -> Result<Inkling2Cli, String> {
             }
             // Ignore shared server/launcher flags gracefully
             "--adaptive-decode-share" | "--no-graph" | "--no-mtp" => {}
-            "--vram-reserve-mib"
-            | "--spec"
-            | "--mtp"
-            | "--mtp-gguf"
-            | "--conversation-cache-min-tokens" => {
+            "--spec" | "--mtp" | "--mtp-gguf" | "--conversation-cache-min-tokens" => {
                 let _ = next(&mut i, a);
             }
             _ => {}

@@ -56,7 +56,7 @@ pub enum ShedClass {
     TransientArenas,
     /// Vision row cache (`LruRowCache`): oldest cached image embeddings trimmed first.
     VisionCache,
-    /// MoE expert cache (`ExpertCacheArena`): coldest unpinned VMM chunks unmapped back to file tier.
+    /// MoE expert cache (`SparseVmmExpertCache`): coldest unpinned VMM chunks unmapped back to file tier.
     ExpertCache,
     /// KV pool idle chunks: unmap retained / idle VMM chunks or free idle session KV allocations.
     KvPoolIdle,
