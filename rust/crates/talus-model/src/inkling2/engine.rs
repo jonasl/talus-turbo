@@ -25,7 +25,6 @@ use talus_hip::DevBuf;
 use talus_kernels::{quant_type_to_tk, FfiKernelBackend};
 use talus_kernels_sys::*;
 use talus_mem::kv::{KvConfig, KvPoolLedger, KvStorageBackend};
-use talus_mem::kv_pool::PoolFigures;
 use talus_mem::probe::conversation_mem_available;
 use talus_spec::sampling::{Mt19937_64, SampCfg};
 use talus_spec::tree::SpecTree;
@@ -1558,24 +1557,6 @@ impl Inkling2Engine {
             self.drop_graphs();
         }
         Ok(out.resized)
-    }
-
-    /// Canonical `POOL` gauge figures in allocated capacity rows.
-    pub fn kv_pool_figures(&self) -> PoolFigures {
-        let backend_caps: Vec<usize> = self
-            .sessions
-            .iter()
-            .map(|s| if s.allocated { s.kv.global_cap } else { 0 })
-            .collect();
-        let cells = self.kv_ledger.pool_tokens() as u64;
-        let slots: Vec<u64> = backend_caps.into_iter().map(|c| c as u64).collect();
-        let used: u64 = slots.iter().copied().sum();
-        PoolFigures {
-            cells,
-            free: cells.saturating_sub(used),
-            main: slots.first().copied().unwrap_or(0),
-            slots,
-        }
     }
 
     /// Reclaim idle unpinned sessions' KV + ShortConv GPU memory (`SHRINK` / co-residency).

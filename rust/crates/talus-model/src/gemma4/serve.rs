@@ -859,8 +859,11 @@ impl EngineCore for Gemma4Core<'_> {
 
     fn pool_report(&self) -> (u64, u64, u64, Vec<u64>, u64) {
         let kv_mib = self.engine.kv_primary_bytes() as u64 / 1048576;
-        let (cells, free, main, slots) = self.engine.kv_pool_figures();
-        (cells, free, main, slots, kv_mib)
+        let p = self
+            .engine
+            .kv_ledger
+            .pool_figures_from_ledger(Some(self.solo_session));
+        (p.cells, p.free, p.main, p.slots, kv_mib)
     }
 
     fn total_tokens(&self) -> usize {

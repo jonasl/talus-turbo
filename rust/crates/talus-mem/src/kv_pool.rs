@@ -534,6 +534,9 @@ pub fn kv_pool_cap_warning(
 }
 
 /// Standardized `POOL` gauge figures returned by any engine session pool.
+///
+/// Invariant: `main` and `slots` are disjoint, so `main + slots.iter().sum()` equals the total
+/// allocated rows across the pool without double-counting any session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PoolFigures {
     pub cells: u64,

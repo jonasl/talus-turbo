@@ -1652,55 +1652,6 @@ impl Gemma4Engine {
         self.sessions.iter().map(|s| s.n_seen).sum()
     }
 
-    /// P38: the POOL line's gauge ledger, in token-row units — qwen4's
-    /// cells/free/main/slots shape translated to isolated pools: each allocated
-    /// session contributes its global-layer rows as capacity and `min(n_seen,
-    /// cap)` as held (lazy stubs contribute nothing — residency-faithful);
-    /// slot 0's share is `main`, every other lane rides `slots` (the TUI's
-    /// Fixed-slot KV pool ledger matching NemoChonk's wire convention (GEMMA_MERGE_CHONK P1 #7):
-    /// - Solo serve (`sessions.len() == 1`): `main = session[0]`, `slots = []`.
-    /// - Batched serve (`sessions = [0..n_slots, solo]`): `main = session[solo]`,
-    ///   `slots[0..n_slots]` indexed by actual slot ID with `0` for lazy slots (no compaction).
-    ///
-    /// Returns `(cells, free, main, slots)`.
-    pub fn kv_pool_figures(&self) -> (u64, u64, u64, Vec<u64>) {
-        let mut cells = 0u64;
-        let mut used_total = 0u64;
-        let mut per_sess: Vec<Option<(u64, u64)>> = Vec::with_capacity(self.sessions.len());
-        for sess in &self.sessions {
-            if sess.lazy {
-                per_sess.push(None);
-                continue;
-            }
-            let cap = sess
-                .pools
-                .iter()
-                .enumerate()
-                .find(|(il, _)| self.model.meta.is_full[*il])
-                .map(|(_, p)| p.rows as u64)
-                .unwrap_or(0);
-            let used = (sess.n_seen as u64).min(cap);
-            cells += cap;
-            used_total += used;
-            per_sess.push(Some((cap, used)));
-        }
-        let (main, slots) = if per_sess.len() <= 1 {
-            (
-                per_sess.first().and_then(|x| *x).map_or(0, |x| x.1),
-                Vec::new(),
-            )
-        } else {
-            let solo_idx = per_sess.len() - 1;
-            let main = per_sess[solo_idx].map_or(0, |x| x.1);
-            let slots = per_sess[..solo_idx]
-                .iter()
-                .map(|x| x.map_or(0, |(_, u)| u))
-                .collect();
-            (main, slots)
-        };
-        (cells, cells.saturating_sub(used_total), main, slots)
-    }
-
     /// P25: allocates another conversation session and returns its index.
     /// `ctx`/`ring` of 0 take the engine defaults (`opts.max_ctx` / the
     /// runtime ring cap); the batched serve scheduler passes smaller slot

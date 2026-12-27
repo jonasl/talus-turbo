@@ -497,8 +497,9 @@ fn emit_pool_only(
     out: &mut (impl Write + ?Sized),
 ) {
     let kv_mib = eng.kv_bytes() as u64 / 1_048_576;
-    let (cells, free, main, slots) = eng.kv_pool_figures(n_slots, solo_session);
-    let _ = write_pool_line(out, cells, free, main, &slots, kv_mib);
+    let p = eng.kv_ledger.pool_figures_from_ledger(Some(solo_session));
+    let slots = if n_slots > 1 { p.slots } else { Vec::new() };
+    let _ = write_pool_line(out, p.cells, p.free, p.main, &slots, kv_mib);
 }
 
 fn emit_mem_report(

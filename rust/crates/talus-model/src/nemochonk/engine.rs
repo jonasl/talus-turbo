@@ -3157,42 +3157,6 @@ impl NemochonkEngine {
         Ok(())
     }
 
-    /// Returns `(cells, free, main, slots)` in allocated KV-row units.
-    ///
-    /// The per-session values are capacities, not `pos`: a cached session still owns its buffers
-    /// after its request finishes.  If a legacy/oversubscribed engine has more ledger rows than
-    /// `cells`, `free` saturates at zero while the ledger still exposes the real overage.
-    fn kv_pool_figures_from_ledger(&self) -> talus_mem::PoolFigures {
-        let cells = self.kv_ledger.pool_tokens() as u64;
-        let slots: Vec<u64> = self
-            .sessions
-            .iter()
-            .map(|s| if s.lazy { 0 } else { s.cap_rows as u64 })
-            .collect();
-        let used: u64 = slots.iter().copied().sum();
-        talus_mem::PoolFigures {
-            cells,
-            free: cells.saturating_sub(used),
-            main: slots.first().copied().unwrap_or(0),
-            slots,
-        }
-    }
-
-    pub fn kv_pool_figures(
-        &self,
-        n_slots: usize,
-        solo_session: usize,
-    ) -> (u64, u64, u64, Vec<u64>) {
-        let pf = self.kv_pool_figures_from_ledger();
-        let main = pf.slots.get(solo_session).copied().unwrap_or(0);
-        let slots = if n_slots > 1 {
-            pf.slots.into_iter().take(n_slots).collect()
-        } else {
-            Vec::new()
-        };
-        (pf.cells, pf.free, main, slots)
-    }
-
     pub fn n_sessions(&self) -> usize {
         self.sessions.len()
     }

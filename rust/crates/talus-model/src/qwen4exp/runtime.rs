@@ -8311,14 +8311,12 @@ impl talus_sched::EngineCore for Qwen4Core<'_> {
 
     fn pool_report(&self) -> (u64, u64, u64, Vec<u64>, u64) {
         if self.rt.objects.kv_pool.active() {
-            let pf = self.rt.kv_ledger.pool_figures(&self.rt.objects.kv_pool);
-            let slots = if self.n_slots > 0 {
-                pf.slots.into_iter().skip(1).take(self.n_slots).collect()
-            } else {
-                Vec::new()
-            };
+            let pf = self
+                .rt
+                .kv_ledger
+                .pool_figures_with_main(&self.rt.objects.kv_pool, Some(0));
             let kv_mib = self.rt.objects.kv_pool.vram_bytes() >> 20;
-            (pf.cells, pf.free, pf.main, slots, kv_mib)
+            (pf.cells, pf.free, pf.main, pf.slots, kv_mib)
         } else {
             self.rt.objects.kv_pool.pool_stats(self.n_slots)
         }

@@ -924,21 +924,64 @@ impl KvPoolLedger {
         }
     }
 
-    /// Returns canonical `POOL` gauge figures in **allocated capacity rows**.
-    pub fn pool_figures<B: KvStorageBackend>(&self, backend: &B) -> PoolFigures {
+    fn build_pool_figures(
+        &self,
+        caps: impl Iterator<Item = u64>,
+        main_slot: Option<usize>,
+    ) -> PoolFigures {
         let cells = self.pool_tokens() as u64;
-        let slots: Vec<u64> = (0..self.slots.len())
-            .map(|i| backend.slot_cap_rows(i) as u64)
-            .collect();
-        let used_total: u64 = slots.iter().copied().sum();
+        let mut main = 0u64;
+        let mut slots = Vec::with_capacity(self.slots.len());
+        let mut used_total = 0u64;
+        for (i, cap) in caps.enumerate() {
+            used_total = used_total.saturating_add(cap);
+            if main_slot == Some(i) {
+                main = cap;
+            } else {
+                slots.push(cap);
+            }
+        }
         let free = cells.saturating_sub(used_total);
-        let main = slots.first().copied().unwrap_or(0);
         PoolFigures {
             cells,
             free,
             main,
             slots,
         }
+    }
+
+    /// Returns canonical `POOL` gauge figures in **allocated capacity rows** read live from `backend`.
+    ///
+    /// Pass `main_slot: Some(idx)` when the engine keeps a dedicated main/solo session separate
+    /// from its batch slots; that session is reported in `main` and excluded from `slots` so
+    /// `main + sum(slots)` never double-counts. Pass `None` when every session is a batch slot
+    /// (`main = 0`).
+    pub fn pool_figures_with_main<B: KvStorageBackend>(
+        &self,
+        backend: &B,
+        main_slot: Option<usize>,
+    ) -> PoolFigures {
+        self.build_pool_figures(
+            (0..self.slots.len()).map(|i| backend.slot_cap_rows(i) as u64),
+            main_slot,
+        )
+    }
+
+    /// Returns canonical `POOL` gauge figures in **allocated capacity rows** read live from `backend`,
+    /// with all sessions placed in `slots` (`main = 0`).
+    pub fn pool_figures<B: KvStorageBackend>(&self, backend: &B) -> PoolFigures {
+        self.pool_figures_with_main(backend, None)
+    }
+
+    /// Returns canonical `POOL` gauge figures from the ledger's tracked `allocated_rows`.
+    ///
+    /// Use this in `&self` telemetry paths where constructing a mutable backend wrapper is not
+    /// possible. `main_slot` has the same disjointness semantics as [`Self::pool_figures_with_main`].
+    pub fn pool_figures_from_ledger(&self, main_slot: Option<usize>) -> PoolFigures {
+        self.build_pool_figures(
+            self.slots.iter().map(|s| s.allocated_rows as u64),
+            main_slot,
+        )
     }
 
     /// Returns `true` once after any allocation/eviction/shrink/swap mutated pool state.
@@ -1112,7 +1155,30 @@ mod tests {
         let f = mgr.pool_figures();
         assert_eq!(f.cells, 24576);
         assert_eq!(f.free, 0);
+        assert_eq!(f.main, 0);
         assert_eq!(f.slots, vec![8192, 8192, 8192]);
+        assert_eq!(
+            f.main + f.slots.iter().sum::<u64>(),
+            f.cells - f.free,
+            "main and slots must be disjoint"
+        );
+
+        let f_main0 = mgr.ledger.pool_figures_with_main(&mgr.backend, Some(0));
+        assert_eq!(f_main0.cells, 24576);
+        assert_eq!(f_main0.free, 0);
+        assert_eq!(f_main0.main, 8192);
+        assert_eq!(f_main0.slots, vec![8192, 8192]);
+        assert_eq!(f_main0.main + f_main0.slots.iter().sum::<u64>(), 24576);
+
+        let f_ledger_none = mgr.ledger.pool_figures_from_ledger(None);
+        assert_eq!(f_ledger_none, f);
+        let f_ledger_main2 = mgr.ledger.pool_figures_from_ledger(Some(2));
+        assert_eq!(f_ledger_main2.main, 8192);
+        assert_eq!(f_ledger_main2.slots, vec![8192, 8192]);
+        assert_eq!(
+            f_ledger_main2.main + f_ledger_main2.slots.iter().sum::<u64>(),
+            24576
+        );
     }
 
     #[test]

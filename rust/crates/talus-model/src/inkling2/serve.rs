@@ -1623,7 +1623,7 @@ impl EngineCore for Inkling2Core {
     }
 
     fn pool_report(&self) -> (u64, u64, u64, Vec<u64>, u64) {
-        let p = self.eng.kv_pool_figures();
+        let p = self.eng.kv_ledger.pool_figures_from_ledger(None);
         let kv_mib = (self.eng.mem_figures().kv / (1024 * 1024)) as u64;
         (p.cells, p.free, p.main, p.slots, kv_mib)
     }
