@@ -1195,6 +1195,7 @@ $("chat-composer").addEventListener("submit", async (ev) => {
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
     let buf = "";
+    let streamErr = "";
     for (;;) {
       const { done, value } = await reader.read();
       if (done) break;
@@ -1210,6 +1211,12 @@ $("chat-composer").addEventListener("submit", async (ev) => {
         try {
           chunk = JSON.parse(payload);
         } catch (_) {
+          continue;
+        }
+        if (chunk && chunk.error) {
+          streamErr =
+            (chunk.error && typeof chunk.error.message === "string" && chunk.error.message) ||
+            (typeof chunk.error === "string" ? chunk.error : "stream error");
           continue;
         }
         const delta = chunk.choices && chunk.choices[0] && chunk.choices[0].delta;
@@ -1228,6 +1235,15 @@ $("chat-composer").addEventListener("submit", async (ev) => {
         }
         scrollChat(false);
       }
+    }
+
+    if (streamErr) {
+      if (!reply && !thinkEl) {
+        rollback();
+        chatError("The request failed: " + streamErr);
+        return;
+      }
+      chatError("The stream ended with an error: " + streamErr);
     }
 
     if (!reply) {
