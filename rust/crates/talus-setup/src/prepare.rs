@@ -2,9 +2,7 @@
 //!
 //! 1. a Strata pack from the GGUF: `tools/iq_pack.py --gguf <shard 1> --out <pack> --compat-bf16` (it also writes
 //!    the tokenizer);
-//! 2. with the drafters, the MTP draft layer: `tools/mtp_fetch.py fetch` reads only the MTP tensors of the original
-//!    checkpoint (pinned revision, each tensor checked against SHA-256), `tools/mtp_pack.py --experts q2_0` and
-//!    `tools/mtp_rt.py` turn them into the runtime files, and `data/draft_vocab.bin` goes next to them.
+//! 2. with the drafters, `data/draft_vocab.bin` goes next to the runtime files.
 //!
 //! The tools run in a private Python environment (numpy, regex, plus gguf-py's own dependencies pyyaml, tqdm and
 //! requests) with llama.cpp's gguf-py at the commit Strata pins.
@@ -173,40 +171,6 @@ pub fn prepare_flash_next(
     if c.drafters {
         let mtp = flash_next_mtp(&dir);
         let rt = mtp.join("rt");
-        if !rt.join("experts.bin").exists() {
-            ui::say("The MTP draft layer comes from the original Qwen checkpoint: only its MTP tensors (a few GB) are read.");
-            run_tool(
-                vec![
-                    s(&tools.join("mtp_fetch.py")),
-                    "fetch".into(),
-                    "--out".into(),
-                    s(&mtp),
-                ],
-                "the MTP tensors",
-            )?;
-            run_tool(
-                vec![
-                    s(&tools.join("mtp_pack.py")),
-                    "--src".into(),
-                    s(&mtp),
-                    "--experts".into(),
-                    "q2_0".into(),
-                    "--out".into(),
-                    s(&mtp.join("mtp-q2_0.gguf")),
-                ],
-                "the MTP draft GGUF",
-            )?;
-            run_tool(
-                vec![
-                    s(&tools.join("mtp_rt.py")),
-                    "--gguf".into(),
-                    s(&mtp.join("mtp-q2_0.gguf")),
-                    "--out".into(),
-                    s(&rt),
-                ],
-                "the MTP runtime files",
-            )?;
-        }
         let dv = crate::config::side_file(&paths.data, &st.src, "data/draft_vocab.bin");
         x.run(
             &["cp".into(), s(&dv), s(&rt.join("draft_vocab.bin"))],
@@ -232,9 +196,6 @@ mod tests {
         for needle in [
             "iq_pack.py",
             "--compat-bf16",
-            "mtp_fetch.py fetch",
-            "--experts q2_0",
-            "mtp_rt.py",
             "draft_vocab.bin",
             LLAMA_CPP_COMMIT,
         ] {
@@ -263,12 +224,7 @@ mod tests {
         prepare_flash_next(&x, &paths, &st, m, &Choices::default()).unwrap();
         let a = x.actions().join("\n");
         let pre = paths.data.display().to_string();
-        for needle in [
-            "tools/iq_pack.py",
-            "tools/mtp_fetch.py",
-            "tools/mtp_rt.py",
-            "data/draft_vocab.bin",
-        ] {
+        for needle in ["tools/iq_pack.py", "data/draft_vocab.bin"] {
             assert!(
                 a.contains(&format!("{pre}/{needle}")),
                 "{needle} not from the prefix:\n{a}"

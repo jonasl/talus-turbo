@@ -251,8 +251,7 @@ the kernel library (a pure-Rust port is in progress). All of Strata's flags and 
 |---|---|
 | Weights | Unsloth `Qwen3.8-Flash-Next-UD-IQ4_XS` GGUF, three shards (about 88 GB), from `unsloth/Qwen3.8-Flash-Next-GGUF` at the [pinned commit](#pinned-model-files) (`main` now holds different files) |
 | Pack | A Strata pack built from the GGUF with `tools/iq_pack.py --gguf <shard 1> --out <pack> --compat-bf16`; it also holds the tokenizer: the server's run config points `tokenizer` at `<pack>/tokenizer` (`talus setup` writes it) |
-| MTP | The MTP runtime directory built with `tools/mtp_fetch.py`, `tools/mtp_pack.py` and `tools/mtp_rt.py` (each script's header shows its usage) |
-| Expert profile | `data/expert-profile.bin` (shipped: `<prefix>/data/` of the release tarball / the installer, also in this repository) |
+| MTP | Optional in-file `blk.N.*` MTP block or standalone MTP sidecar GGUF (loaded in memory) |
 | Context / KV | 256K shipped (`--max-context 262144`), int8 KV |
 | License | Qwen Community License 1.0. Note its condition 2: a business that offers model inference as a service or an AI coding / office assistant needs a separate license from Qwen for commercial use. |
 
@@ -261,7 +260,7 @@ the installer; `bin/`, `data/` and `tools/` are under it, and a source checkout 
 
 ```
 --pack <pack> --native Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00003.gguf
---expert-profile <prefix>/data/expert-profile.bin --expert-cache 24576 --resident-budget-gib 55
+--expert-cache 24576 --resident-budget-gib 55
 --prefill auto:16384 --spec 5 --spec-min-p 0.5 --mtp <mtp runtime dir> --mtp-window 8192
 --mtp-draft-vocab <prefix>/data/draft_vocab_en.bin --max-context 262144 --kv int8
 ```

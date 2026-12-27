@@ -62,8 +62,6 @@ def main():
             if f[0] not in smallest or f[2] < smallest[f[0]][2]:
                 smallest[f[0]] = f
         targets = [(r, pins[r], f[1], min(f[2], 1 << 20)) for r, f in sorted(smallest.items())]
-        mt = re.search(r'PINNED_REVISION = "([0-9a-f]{40})"', (SRC.parents[4] / "tools/mtp_fetch.py").read_text())
-        targets.append(("Qwen/Qwen3.8-Flash-Next", mt.group(1), "config.json", None))
         for repo, rev, path, want in targets:
             n = len(opener(f"{EP}/{repo}/resolve/{rev}/{path}", {"Range": "bytes=0-1048575"}).read())
             ok = n > 0 if want is None else n == want
