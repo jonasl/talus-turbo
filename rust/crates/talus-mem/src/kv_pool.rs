@@ -1,14 +1,8 @@
-//! Pure-Rust KV pool chunk bookkeeping (`KvChunkMap`) and unified session-pool lifecycle controller.
+//! Pure-Rust KV pool chunk bookkeeping (`KvChunkMap`) and shared session-cap helpers.
 //!
 //! `KvChunkMap` is an exact Rust port of the former C++ chunk map (lowest-chunk-first free stack,
 //! trash-chunk sentinel, atomic `reserve`, `shrink`, `swap`, `steal`, `give_back`, and monotonic
 //! `version`) with zero GPU calls.
-//!
-//! `SessionPoolController` unifies the duplicated per-session KV sizing, lazy allocation state,
-//! idle-eviction sweep, and `POOL` gauge reporting previously scattered across
-//! `nemochonk/engine.rs`, `gemma4/engine.rs`, and `talus-cli/src/lib.rs`.
-
-use std::time::Instant;
 
 use talus_core_api::CoreError;
 
@@ -548,168 +542,11 @@ pub struct PoolFigures {
     pub slots: Vec<u64>,
 }
 
-/// Per-session lifecycle record tracked by [`SessionPoolController`].
-#[derive(Debug, Clone)]
-pub struct SessionPoolSlot {
-    pub lazy: bool,
-    pub cap_limit: usize,
-    pub allocated_rows: usize,
-    pub used_rows: usize,
-    pub last_active: Instant,
-}
-
-/// Unified controller for lazy session allocation, idle eviction timing, and `POOL` reporting.
-///
-/// Engines keep their own GPU buffer storage (`MqaLayerState`, `KvPools`, or paged VRAM) and
-/// delegate lifecycle policy and wire-gauge math to this controller.
-#[derive(Debug, Clone)]
-pub struct SessionPoolController {
-    kv_pool_tokens: usize,
-    idle_evict_s: u64,
-    slots: Vec<SessionPoolSlot>,
-    mem_dirty: bool,
-}
-
-impl SessionPoolController {
-    /// Creates a controller for `n_sessions` sharing a logical budget of `kv_pool_tokens`
-    /// (`0` = sum of per-session `cap_limit`s) with idle eviction after `idle_evict_s` seconds.
-    pub fn new(kv_pool_tokens: usize, idle_evict_s: u64, cap_limits: &[usize]) -> Self {
-        let now = Instant::now();
-        let slots = cap_limits
-            .iter()
-            .map(|&cap_limit| SessionPoolSlot {
-                lazy: false,
-                cap_limit,
-                allocated_rows: 0,
-                used_rows: 0,
-                last_active: now,
-            })
-            .collect();
-        Self {
-            kv_pool_tokens,
-            idle_evict_s,
-            slots,
-            mem_dirty: true,
-        }
-    }
-
-    /// Marks slot `idx` active and resident right now (prevents idle eviction and clears `lazy`
-    /// after re-admission).
-    pub fn touch(&mut self, idx: usize) {
-        if let Some(s) = self.slots.get_mut(idx) {
-            s.lazy = false;
-            s.last_active = Instant::now();
-        }
-    }
-
-    /// Marks slot `idx` as allocated with `allocated_rows`.
-    pub fn mark_allocated(&mut self, idx: usize, allocated_rows: usize) {
-        if let Some(s) = self.slots.get_mut(idx) {
-            if s.lazy || s.allocated_rows != allocated_rows {
-                self.mem_dirty = true;
-            }
-            s.lazy = false;
-            s.allocated_rows = allocated_rows;
-            s.last_active = Instant::now();
-        }
-    }
-
-    /// Updates slot `idx`'s live used row count (`used_rows`).
-    pub fn set_used(&mut self, idx: usize, used_rows: usize) {
-        if let Some(s) = self.slots.get_mut(idx) {
-            s.used_rows = used_rows;
-        }
-    }
-
-    /// Marks slot `idx` as lazy/freed (0 allocated and 0 used rows).
-    pub fn mark_freed(&mut self, idx: usize) {
-        if let Some(s) = self.slots.get_mut(idx) {
-            if !s.lazy {
-                self.mem_dirty = true;
-            }
-            s.lazy = true;
-            s.allocated_rows = 0;
-            s.used_rows = 0;
-        }
-    }
-
-    /// Returns whether slot `idx` is currently due for idle eviction (`!lazy && elapsed >= idle_evict_s`).
-    pub fn is_due_for_evict(&self, idx: usize, now: Instant) -> bool {
-        if self.idle_evict_s == 0 {
-            return false;
-        }
-        self.slots.get(idx).is_some_and(|s| {
-            !s.lazy && now.saturating_duration_since(s.last_active).as_secs() >= self.idle_evict_s
-        })
-    }
-
-    /// Returns all slot indices in `range` that are currently due for idle eviction.
-    pub fn evictable_in(
-        &self,
-        indices: impl IntoIterator<Item = usize>,
-        now: Instant,
-    ) -> Vec<usize> {
-        indices
-            .into_iter()
-            .filter(|&idx| self.is_due_for_evict(idx, now))
-            .collect()
-    }
-
-    /// Returns `true` and clears the dirty flag if pool residency changed since last report.
-    pub fn take_mem_dirty(&mut self) -> bool {
-        std::mem::take(&mut self.mem_dirty)
-    }
-
-    /// Computes standardized `(cells, free, main, slots)` figures for the `POOL` wire line.
-    pub fn pool_figures(&self, n_batch_slots: usize, solo_session: usize) -> PoolFigures {
-        let cells: u64 = if self.kv_pool_tokens > 0 {
-            self.kv_pool_tokens as u64
-        } else {
-            self.slots.iter().map(|s| s.cap_limit as u64).sum()
-        };
-        // POOL's per-session ledger describes resident capacity, not merely the number of
-        // tokens written so far.  Keeping allocated rows here is what lets clients distinguish
-        // a full pool from an oversubscribed one; `free` remains a saturating compatibility
-        // figure for older clients.
-        let main = self
-            .slots
-            .get(solo_session)
-            .filter(|s| !s.lazy)
-            .map(|s| s.allocated_rows as u64)
-            .unwrap_or(0);
-        let slots: Vec<u64> = if n_batch_slots > 1 {
-            (0..n_batch_slots)
-                .map(|idx| {
-                    self.slots
-                        .get(idx)
-                        .filter(|s| !s.lazy)
-                        .map(|s| s.allocated_rows as u64)
-                        .unwrap_or(0)
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-        // `free` describes the whole engine pool, not just the subset exposed in `main` and
-        // `slots`.  The latter are a fixed-slot view for clients; all resident sessions still
-        // consume the shared budget.
-        let allocated_total = self.slots.iter().fold(0u64, |sum, s| {
-            sum.saturating_add(if s.lazy { 0 } else { s.allocated_rows as u64 })
-        });
-        PoolFigures {
-            cells,
-            free: cells.saturating_sub(allocated_total),
-            main,
-            slots,
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
-    use std::time::Duration;
+    use std::time::Instant;
 
     #[test]
     fn kv_chunk_map_contract_matches_cpp() {
@@ -1069,32 +906,12 @@ mod tests {
     }
 
     #[test]
-    fn session_pool_controller_caps_and_eviction() {
+    fn kv_pool_cap_helpers() {
         assert_eq!(per_session_kv_cap(32768, 0, 4), 32768);
         assert_eq!(per_session_kv_cap(32768, 16384, 4), 4096);
         assert_eq!(per_session_kv_cap(32768, 1000, 4), 1024);
         assert!(kv_pool_cap_warning("test", 32768, 1000, 4).is_some());
         assert!(kv_pool_cap_warning("test", 32768, 0, 4).is_none());
-
-        let mut ctl = SessionPoolController::new(16384, 5, &[4096, 4096, 8192]);
-        assert!(ctl.take_mem_dirty());
-        assert!(!ctl.take_mem_dirty());
-
-        ctl.mark_allocated(0, 2048);
-        ctl.set_used(0, 1500);
-        ctl.mark_freed(1);
-        ctl.mark_allocated(2, 4096);
-        ctl.set_used(2, 500);
-        assert!(ctl.take_mem_dirty());
-
-        let pf = ctl.pool_figures(2, 2);
-        assert_eq!(pf.cells, 16384);
-        assert_eq!(pf.main, 4096);
-        assert_eq!(pf.slots, vec![2048, 0]);
-        assert_eq!(pf.free, 16384 - 6144);
-
-        let future = Instant::now() + Duration::from_secs(6);
-        assert_eq!(ctl.evictable_in(0..3, future), vec![0, 2]);
     }
 
     #[test]
@@ -1147,27 +964,6 @@ mod tests {
             kv_pool_pressure_victims(1000, 200, &candidates, &[0]),
             vec![1, 2]
         );
-    }
-
-    #[test]
-    fn pool_figures_expose_oversubscription_in_the_session_ledger() {
-        let mut ctl = SessionPoolController::new(100, 0, &[80, 60, 60]);
-        ctl.mark_allocated(0, 80);
-        ctl.mark_allocated(1, 60);
-        ctl.mark_allocated(2, 60);
-        let pf = ctl.pool_figures(2, 2);
-        assert_eq!(pf.cells, 100);
-        assert_eq!(pf.free, 0);
-        assert_eq!(pf.main, 60);
-        assert_eq!(pf.slots, vec![80, 60]);
-        assert!(pf.main + pf.slots.iter().sum::<u64>() > pf.cells);
-
-        // The fixed-slot view can omit resident sessions.  `free` must still account for all
-        // of them rather than only the `main` + `slots` figures exposed to older clients.
-        let hidden = ctl.pool_figures(1, 0);
-        assert_eq!(hidden.main, 80);
-        assert!(hidden.slots.is_empty());
-        assert_eq!(hidden.free, 0);
     }
 
     #[test]

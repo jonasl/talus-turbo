@@ -33,7 +33,7 @@ pub use kv::{
 pub use kv_pool::{
     check_shared_kv_pool_fit, kv_pool_cap_warning, kv_pool_eviction_plan, kv_pool_pressure_victims,
     per_session_kv_cap, shared_session_kv_caps, KvChunkMap, KvHostPools, KvPoolLane, LaneId,
-    PoolFigures, SessionPoolController, SessionPoolSlot, MIN_SESSION_KV_FLOOR,
+    PoolFigures, MIN_SESSION_KV_FLOOR,
 };
 pub use kv_vmm::KvFormat;
 pub use placement::{
