@@ -32,7 +32,8 @@
     "TALUS_INKLING2_KERNELS_LIB": "<talus-repo>/build/libtalus_kernels_inkling2.so",
     "TALUS_NPU_DIR": "<talus-repo>/tools/npu",
     "STRATA_HIPBLASLT_TUNING": "<talus-repo>/tools/hip",
-    "TALUS_WARMUP_BATCH": "0"
+    "TALUS_WARMUP_BATCH": "0",
+    "TALUS_FV51_MOE_DP4A": "2"
   },
   "lib_dirs": [
     "<rocm-sdk>/lib"
