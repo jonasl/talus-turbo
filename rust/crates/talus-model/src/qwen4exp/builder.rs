@@ -615,16 +615,21 @@ impl Q4EnginePlan {
             fmt_n_ff: vec![self.model_cfg.n_ff; n],
             offset: Vec::with_capacity(n),
             bytes: Vec::with_capacity(n),
-            gguf_off: Vec::with_capacity(n),
-            gguf_file: Vec::with_capacity(n),
+            gguf_off: Vec::with_capacity(3 * n),
+            gguf_file: Vec::with_capacity(3 * n),
             max_blob: lay.max_blob_bytes(),
             total: 0,
             canonical_blob: 0,
         };
         let n_exp = self.model_cfg.n_expert.max(0) as u64;
+        let n_embd = self.model_cfg.n_embd.max(0) as u64;
+        let n_ff = self.model_cfg.n_ff.max(0) as u64;
         for r in &lay.rows {
-            out.fmt_up_off.push(r.up_off.saturating_sub(r.gate_off));
-            out.fmt_down_off.push(r.down_off.saturating_sub(r.gate_off));
+            let (gu_be, gu_bb) =
+                super::weights::native::block_geometry(r.gu_type as u32).unwrap_or((1, 1));
+            let per_gu = (n_embd / gu_be) * gu_bb * n_ff;
+            out.fmt_up_off.push(per_gu);
+            out.fmt_down_off.push(per_gu * 2);
             out.fmt_bytes.push(r.blob_bytes);
             out.fmt_gu_type.push(r.gu_type);
             out.fmt_d_type.push(r.d_type);
@@ -633,7 +638,26 @@ impl Q4EnginePlan {
             out.bytes.push(r.blob_bytes);
             out.total = out.total.saturating_add(layer_bytes);
             out.gguf_off.push(r.gate_off);
-            out.gguf_file.push(r.shard.clone().unwrap_or_default());
+            out.gguf_off.push(r.up_off);
+            out.gguf_off.push(r.down_off);
+            match r.shard.as_deref() {
+                Some(s) if s.contains(',') => {
+                    let mut it = s.splitn(3, ',');
+                    out.gguf_file.push(it.next().unwrap_or("").to_string());
+                    out.gguf_file.push(it.next().unwrap_or("").to_string());
+                    out.gguf_file.push(it.next().unwrap_or("").to_string());
+                }
+                Some(s) => {
+                    out.gguf_file.push(s.to_string());
+                    out.gguf_file.push(s.to_string());
+                    out.gguf_file.push(s.to_string());
+                }
+                None => {
+                    out.gguf_file.push(String::new());
+                    out.gguf_file.push(String::new());
+                    out.gguf_file.push(String::new());
+                }
+            }
         }
         Some(out)
     }
@@ -1048,9 +1072,14 @@ mod tests {
         assert!(el.native);
         assert_eq!(el.fmt_gu_type, vec![12, 12]);
         assert_eq!(el.fmt_d_type, vec![13, 13]);
-        assert_eq!(el.fmt_up_off, vec![200, 200]);
-        assert_eq!(el.fmt_down_off, vec![400, 400]);
-        assert_eq!(el.gguf_file[1], "shard-02.gguf");
+        // Q4_K (type 12): (2048 / 256) * 144 * 512 = 589824 bytes per gate/up expert
+        assert_eq!(el.fmt_up_off, vec![589_824, 589_824]);
+        assert_eq!(el.fmt_down_off, vec![1_179_648, 1_179_648]);
+        assert_eq!(el.gguf_off, vec![100, 300, 500, 700, 900, 1100]);
+        assert_eq!(
+            el.gguf_file,
+            vec!["", "", "", "shard-02.gguf", "shard-02.gguf", "shard-02.gguf"]
+        );
         assert!(plan.new_file_source().is_some());
     }
 
