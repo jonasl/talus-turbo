@@ -133,10 +133,6 @@ pub fn run_config(m: &ModelInstall, ch: &Choices, c: &Ctx) -> Value {
             let pack = p(flash_next_pack(&c.model_dir));
             a(&["--pack", &pack, "--native", &main]);
             a(&[
-                "--expert-profile",
-                &p(c.side_file("data/expert-profile.bin")),
-            ]);
-            a(&[
                 "--expert-cache",
                 "24576",
                 "--resident-budget-gib",
@@ -313,7 +309,6 @@ pub fn referenced_files(v: &Value) -> Vec<(String, PathBuf)> {
                 "--pack" => "pack",
                 "--mtp-gguf" | "--dflash-gguf" | "--mtp" => "drafter",
                 "--spec-draft-vocab" | "--draft-vocab" | "--mtp-draft-vocab" => "draft vocabulary",
-                "--expert-profile" => "expert profile",
                 _ => continue,
             };
             // `--mtp 5` is a count for the 27B, a directory for Flash-Next
@@ -552,27 +547,20 @@ mod tests {
         c.prefix = d.join("share");
         c.src = d.join("src");
         assert_eq!(
-            c.side_file("data/expert-profile.bin"),
-            d.join("src/data/expert-profile.bin")
+            c.side_file("data/draft_vocab_en.bin"),
+            d.join("src/data/draft_vocab_en.bin")
         );
         std::fs::create_dir_all(d.join("share/data")).unwrap();
-        std::fs::write(d.join("share/data/expert-profile.bin"), b"x").unwrap();
+        std::fs::write(d.join("share/data/draft_vocab_en.bin"), b"x").unwrap();
         assert_eq!(
-            c.side_file("data/expert-profile.bin"),
-            d.join("share/data/expert-profile.bin")
+            c.side_file("data/draft_vocab_en.bin"),
+            d.join("share/data/draft_vocab_en.bin")
         );
         let fx = run_config(manifest::get("qwen3.8-flash-next").unwrap(), &ON, &c);
         let fa = args(&fx).join(" ");
-        assert!(
-            fa.contains(&format!(
-                "--expert-profile {}",
-                d.join("share/data/expert-profile.bin").display()
-            )),
-            "{fa}"
-        );
         assert!(fa.contains(&format!(
             "--mtp-draft-vocab {}",
-            d.join("src/data/draft_vocab_en.bin").display()
+            d.join("share/data/draft_vocab_en.bin").display()
         )));
         std::fs::remove_dir_all(d).ok();
     }

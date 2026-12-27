@@ -312,6 +312,8 @@ pub struct Q4EnginePlan {
     pub memory_limit_bytes: u64,
     pub pack_index: Option<PackIndex>,
     pub native_experts: Option<NativeExpertsLayout>,
+    /// In-memory `dense.bin` synthesized directly from `--native` GGUF shards (GGUF-only mode).
+    pub synth_dense_bytes: Option<Vec<u8>>,
 }
 
 impl Q4EnginePlan {
@@ -332,7 +334,7 @@ impl Q4EnginePlan {
         let model_cfg = resolve_model_description(&opts)?;
         validate_isa_and_pack(&opts, &model_cfg)?;
 
-        let (pack_index, native_experts) = if !opts.pack.is_empty() {
+        let (pack_index, native_experts, synth_dense_bytes) = if !opts.pack.is_empty() {
             let dir = Path::new(&opts.pack);
             let idx = if dir.join("index.txt").exists() {
                 Some(PackIndex::open(&opts.pack).map_err(|e| (1, format!("pack index: {e}")))?)
@@ -344,9 +346,39 @@ impl Q4EnginePlan {
             } else {
                 None
             };
-            (idx, lay)
+            (idx, lay, None)
+        } else if !opts.native_preset.is_empty() {
+            let paths = talus_gguf::gguf_split_paths(&opts.native_preset)
+                .map_err(|e| (1, format!("{}: {e}", opts.native_preset)))?;
+            let shard_strs: Vec<String> = paths
+                .into_iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect();
+            let synth = super::weights::gguf_synth::synthesize_from_gguf(
+                &shard_strs,
+                &model_cfg,
+                opts.native_ple_key,
+            )
+            .map_err(|e| (1, e))?;
+            if !opts.no_ple && opts.ple_gguf.is_empty() {
+                if let Some(ref ple) = synth.ple_shard {
+                    opts.ple_gguf = ple.clone();
+                }
+            }
+            eprintln!(
+                "talus-qwen4exp: synthesized in-memory pack from {} GGUF shard(s) ({} tensors, {} expert layers, {:.1} MiB dense)",
+                shard_strs.len(),
+                synth.index.rows.len(),
+                synth.native_experts.rows.len(),
+                synth.dense_bytes.len() as f64 / (1024.0 * 1024.0),
+            );
+            (
+                Some(synth.index),
+                Some(synth.native_experts),
+                Some(synth.dense_bytes),
+            )
         } else {
-            (None, None)
+            (None, None, None)
         };
 
         let rope_cfg = RopeScalingConfig::resolve(&opts, "", 0.0, 0.0, 0.0)?;
@@ -357,6 +389,7 @@ impl Q4EnginePlan {
             memory_limit_bytes,
             pack_index,
             native_experts,
+            synth_dense_bytes,
         })))
     }
 
@@ -377,8 +410,13 @@ impl Q4EnginePlan {
 
     /// Compute canonical-arena pool bytes from the pre-parsed `index.txt`, if present.
     pub fn arena_pool_bytes(&self, skip: Option<&HashSet<String>>) -> Result<Option<u64>, String> {
-        if self.opts.pack.is_empty() || self.pack_index.is_none() {
+        let Some(ref idx) = self.pack_index else {
             return Ok(None);
+        };
+        if self.synth_dense_bytes.is_some() || self.opts.pack.is_empty() {
+            let mut tmp = idx.clone();
+            let (pool, _) = tmp.place(skip);
+            return Ok(Some(pool));
         }
         PackIndex::pool_bytes(&self.opts.pack, skip).map(Some)
     }
@@ -428,21 +466,40 @@ impl Q4EnginePlan {
             Vec::new()
         };
         let native_served = if !self.opts.keep_canonical && !dense_shards.is_empty() {
-            native_served_names(&dense_shards, self.opts.native_ple_key)?
+            native_served_names(&dense_shards, self.opts.native_ple_key, &self.model_cfg)?
         } else {
             HashSet::new()
         };
         let skip = self.arena_skip_set(native_served);
         let skip_ref = if skip.is_empty() { None } else { Some(&skip) };
-        let pool_bytes = PackIndex::pool_bytes(&self.opts.pack, skip_ref)?;
-        let arena = DeviceBuf::<u8>::alloc(device, pool_bytes as usize)
-            .map_err(|e| format!("weight arena hipMalloc({pool_bytes}): {e}"))?;
-        let table = WeightTable::load_device(
-            &self.opts.pack,
-            arena.as_mut_ptr().cast(),
-            pool_bytes,
-            skip_ref,
-        )?;
+        let (pool_bytes, arena, table) = if let (Some(ref idx), Some(ref dense_bytes)) =
+            (&self.pack_index, &self.synth_dense_bytes)
+        {
+            let mut tmp = idx.clone();
+            let (pool_bytes, _) = tmp.place(skip_ref);
+            let arena = DeviceBuf::<u8>::alloc(device, pool_bytes as usize)
+                .map_err(|e| format!("weight arena hipMalloc({pool_bytes}): {e}"))?;
+            let table = WeightTable::load_device_from_memory(
+                idx,
+                dense_bytes,
+                arena.as_mut_ptr().cast(),
+                pool_bytes,
+                skip_ref,
+            )?;
+            (pool_bytes, arena, table)
+        } else {
+            let pool_bytes = PackIndex::pool_bytes(&self.opts.pack, skip_ref)?;
+            let arena = DeviceBuf::<u8>::alloc(device, pool_bytes as usize)
+                .map_err(|e| format!("weight arena hipMalloc({pool_bytes}): {e}"))?;
+            let table = WeightTable::load_device(
+                &self.opts.pack,
+                arena.as_mut_ptr().cast(),
+                pool_bytes,
+                skip_ref,
+            )?;
+            (pool_bytes, arena, table)
+        };
+        let _ = pool_bytes;
         let native_embed = if self.is_native_pack() {
             let embd_shards = if self.opts.embd_gguf.is_empty() {
                 model_shards.clone()
@@ -462,6 +519,7 @@ impl Q4EnginePlan {
                 &dense_shards,
                 &table,
                 self.opts.native_ple_key,
+                &self.model_cfg,
             )?)
         } else {
             None
@@ -921,6 +979,7 @@ mod tests {
             memory_limit_bytes: 0,
             pack_index: None,
             native_experts: None,
+            synth_dense_bytes: None,
         };
         let skip = plan.arena_skip_set(served);
         assert!(skip.contains("blk.0.attn_qkv.weight"));
@@ -936,6 +995,7 @@ mod tests {
             memory_limit_bytes: 0,
             pack_index: None,
             native_experts: None,
+            synth_dense_bytes: None,
         };
         let d = plan.ple_io_options();
         assert!(!d.mmap && !d.lock && d.io_thread);
@@ -970,6 +1030,7 @@ mod tests {
             memory_limit_bytes: 0,
             pack_index: None,
             native_experts: Some(lay),
+            synth_dense_bytes: None,
         };
         assert_eq!(plan.kv_format(), KvFormat::F16);
         plan.opts.kv = "k8v4".to_string();
@@ -1007,6 +1068,7 @@ mod tests {
             memory_limit_bytes: 0,
             pack_index: None,
             native_experts: Some(lay),
+            synth_dense_bytes: None,
         };
         plan.opts.expert_cache = 256;
         let ss = plan.session_state_layout();
@@ -1023,6 +1085,7 @@ mod tests {
             memory_limit_bytes: 0,
             pack_index: None,
             native_experts: None,
+            synth_dense_bytes: None,
         };
         plan.opts.batch = 8;
         plan.opts.batch_mtp = true;
@@ -1071,6 +1134,7 @@ mod tests {
             memory_limit_bytes: 0,
             pack_index: None,
             native_experts: None,
+            synth_dense_bytes: None,
         };
         plan.opts.kv = "k8v4".to_string();
         plan.opts.kv_pool_tokens = 262_144;

@@ -217,23 +217,14 @@ pub fn run_qwen4exp_cli<S: AsRef<str>>(argv: &[S]) -> i32 {
                         return 1;
                     }
                 }
-            } else if let Some(profile) = rt
-                .plan
-                .opts
-                .expert_cache_config
-                .profile
-                .clone()
-                .filter(|p| !p.is_empty())
-            {
-                match rt.populate_expert_cache_from_profile(&profile) {
+            } else {
+                match rt.populate_expert_cache_serial() {
                     Ok(filled) => {
-                        eprintln!(
-                            "talus-qwen4exp: seeded {filled} hot expert slots from {profile}"
-                        );
+                        eprintln!("talus-qwen4exp: seeded {filled} expert slots in serial order");
                     }
                     Err(e) => {
                         eprintln!(
-                            "talus-qwen4exp: WARN: expert profile seed failed ({e}); faulting on demand"
+                            "talus-qwen4exp: WARN: serial expert cache seed failed ({e}); faulting on demand"
                         );
                     }
                 }

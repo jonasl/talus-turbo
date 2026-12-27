@@ -43,6 +43,7 @@ use std::os::unix::io::AsRawFd;
 use std::path::Path;
 use std::sync::Mutex;
 
+pub mod gguf_synth;
 pub mod lend;
 pub mod native;
 pub mod pack;
@@ -245,29 +246,6 @@ t2 0 0 {q_off} 10 128 14 8 0 2 0 4 0 1 4 8 2 1 0\n"
         assert_eq!(wt.report.re_rounded, 2);
         assert_eq!(wt.report.bytes_saved, 8 + 4);
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn profile_reader_round_trip() {
-        let path = std::env::temp_dir().join(format!("fnp1_prof_{}.bin", std::process::id()));
-        let mut b = Vec::new();
-        b.extend_from_slice(b"STRP");
-        for v in [1u32, 4, 8, 3, 3] {
-            b.extend_from_slice(&v.to_le_bytes());
-        }
-        for (l, e) in [(0u16, 1u16), (3, 7), (2, 0)] {
-            b.extend_from_slice(&l.to_le_bytes());
-            b.extend_from_slice(&e.to_le_bytes());
-        }
-        std::fs::write(&path, &b).unwrap();
-        let (r, slots) =
-            talus_mem::expert_cache::read_expert_profile(path.to_str().unwrap(), 4, 8).unwrap();
-        assert_eq!(r, vec![(0, 1), (3, 7), (2, 0)]);
-        assert_eq!(slots, 3);
-        assert!(
-            talus_mem::expert_cache::read_expert_profile(path.to_str().unwrap(), 4, 9).is_err()
-        );
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

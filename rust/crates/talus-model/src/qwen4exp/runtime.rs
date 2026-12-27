@@ -517,12 +517,28 @@ impl StandaloneRuntime {
             (Ok(s), Ok(f), Ok(j)) => (Some(s), Some(f), Some(j)),
             _ => (None, None, None),
         };
-        let mtp_weights = if use_mtp && !plan.opts.mtp.is_empty() && plan.opts.batch > 0 {
-            match super::mtp_standalone::StandaloneMtpWeights::load(
-                device,
-                std::path::Path::new(&plan.opts.mtp),
-            ) {
-                Ok(w) => {
+        let mtp_weights = if plan.opts.batch > 0 {
+            let block_idx = plan.model_cfg.n_layers.max(0) as usize;
+            let loaded = if !plan.opts.mtp.is_empty() {
+                let p = std::path::Path::new(&plan.opts.mtp);
+                if p.is_file() {
+                    Some(super::mtp_standalone::StandaloneMtpWeights::load_from_gguf(
+                        device, p, block_idx,
+                    ))
+                } else {
+                    Some(super::mtp_standalone::StandaloneMtpWeights::load(device, p))
+                }
+            } else if use_mtp && !plan.opts.native_preset.is_empty() {
+                Some(super::mtp_standalone::StandaloneMtpWeights::load_from_gguf(
+                    device,
+                    std::path::Path::new(&plan.opts.native_preset),
+                    block_idx,
+                ))
+            } else {
+                None
+            };
+            match loaded {
+                Some(Ok(w)) => {
                     eprintln!(
                         "talus-qwen4exp: standalone MTP weights loaded ({} dense tensors, {} experts, {:.1} MiB)",
                         w.dense_entries.len(),
@@ -531,10 +547,11 @@ impl StandaloneRuntime {
                     );
                     Some(w)
                 }
-                Err(e) => {
+                Some(Err(e)) => {
                     eprintln!("talus-qwen4exp: standalone MTP weights unavailable ({e})");
                     None
                 }
+                None => None,
             }
         } else {
             None
@@ -702,15 +719,15 @@ impl StandaloneRuntime {
         cache.warm_all(src)
     }
 
-    /// Seed hot experts from a `STRP` v1 profile file into [`talus_mem::SparseVmmExpertCache`].
-    pub fn populate_expert_cache_from_profile(&mut self, path: &str) -> Result<usize, String> {
+    /// Seed experts in expert-major serial order into [`talus_mem::SparseVmmExpertCache`].
+    pub fn populate_expert_cache_serial(&mut self) -> Result<usize, String> {
         let (Some(cache), Some(src)) = (
             self.objects.expert_cache.as_mut(),
             self.objects.expert_source.as_mut(),
         ) else {
             return Err("standalone: expert_cache and expert_source are both required".into());
         };
-        cache.warm_from_profile(path, src)
+        cache.warm_serial(src)
     }
 
     /// True if every `(layer, expert)` in `self.plan.model_cfg` is mapped in `expert_cache`.
@@ -9305,6 +9322,7 @@ mod tests {
             memory_limit_bytes: 0,
             pack_index: None,
             native_experts: None,
+            synth_dense_bytes: None,
         };
         let sizes = StandaloneSpecSizes::default();
         let total = estimate_boot_bytes(&plan, &sizes);

@@ -407,6 +407,108 @@ pub fn dequantize_row_q4_k(src: &[u8], dst: &mut [f32]) -> Result<()> {
     Ok(())
 }
 
+/// Dequantize a `Q5_K` row (`(dst.len() / 256) * 176` bytes) into `dst`.
+pub fn dequantize_row_q5_k(src: &[u8], dst: &mut [f32]) -> Result<()> {
+    if dst.is_empty() || !dst.len().is_multiple_of(256) {
+        return Err(invalid_arg(format!(
+            "dequantize_row_q5_k: dst.len() ({}) must be a positive multiple of 256",
+            dst.len()
+        )));
+    }
+    let n_blocks = dst.len() / 256;
+    let expected_bytes = n_blocks * 176;
+    if src.len() < expected_bytes {
+        return Err(invalid_arg(format!(
+            "dequantize_row_q5_k: src.len() ({}) < required {} bytes",
+            src.len(),
+            expected_bytes
+        )));
+    }
+
+    for blk_idx in 0..n_blocks {
+        let blk = &src[blk_idx * 176..(blk_idx + 1) * 176];
+        let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        let dmin = f16_to_f32(u16::from_le_bytes([blk[2], blk[3]]));
+        let mut scales = [0u8; 12];
+        scales.copy_from_slice(&blk[4..16]);
+        let qh = &blk[16..48];
+        let qs = &blk[48..176];
+        let out_blk = &mut dst[blk_idx * 256..(blk_idx + 1) * 256];
+
+        let mut is = 0usize;
+        let mut u1 = 1u8;
+        let mut u2 = 2u8;
+        for chunk_idx in 0..4 {
+            let (sc1, m1) = get_scale_min_k4(is, &scales);
+            let (sc2, m2) = get_scale_min_k4(is + 1, &scales);
+            let d1 = d * (sc1 as f32);
+            let min1 = dmin * (m1 as f32);
+            let d2 = d * (sc2 as f32);
+            let min2 = dmin * (m2 as f32);
+
+            let q_slice = &qs[chunk_idx * 32..(chunk_idx + 1) * 32];
+            let out_sub = &mut out_blk[chunk_idx * 64..(chunk_idx + 1) * 64];
+            for l in 0..32 {
+                let h1 = if (qh[l] & u1) != 0 { 16u8 } else { 0u8 };
+                let h2 = if (qh[l] & u2) != 0 { 16u8 } else { 0u8 };
+                out_sub[l] = d1 * (((q_slice[l] & 0x0F) + h1) as f32) - min1;
+                out_sub[32 + l] = d2 * (((q_slice[l] >> 4) + h2) as f32) - min2;
+            }
+            is += 2;
+            u1 <<= 2;
+            u2 <<= 2;
+        }
+    }
+    Ok(())
+}
+
+/// Dequantize a `Q6_K` row (`(dst.len() / 256) * 210` bytes) into `dst`.
+pub fn dequantize_row_q6_k(src: &[u8], dst: &mut [f32]) -> Result<()> {
+    if dst.is_empty() || !dst.len().is_multiple_of(256) {
+        return Err(invalid_arg(format!(
+            "dequantize_row_q6_k: dst.len() ({}) must be a positive multiple of 256",
+            dst.len()
+        )));
+    }
+    let n_blocks = dst.len() / 256;
+    let expected_bytes = n_blocks * 210;
+    if src.len() < expected_bytes {
+        return Err(invalid_arg(format!(
+            "dequantize_row_q6_k: src.len() ({}) < required {} bytes",
+            src.len(),
+            expected_bytes
+        )));
+    }
+
+    for blk_idx in 0..n_blocks {
+        let blk = &src[blk_idx * 210..(blk_idx + 1) * 210];
+        let ql = &blk[0..128];
+        let qh = &blk[128..192];
+        let sc = &blk[192..208];
+        let d = f16_to_f32(u16::from_le_bytes([blk[208], blk[209]]));
+        let out_blk = &mut dst[blk_idx * 256..(blk_idx + 1) * 256];
+
+        for n in 0..2 {
+            let ql_n = &ql[n * 64..(n + 1) * 64];
+            let qh_n = &qh[n * 32..(n + 1) * 32];
+            let sc_n = &sc[n * 8..(n + 1) * 8];
+            let y_n = &mut out_blk[n * 128..(n + 1) * 128];
+            for l in 0..32 {
+                let is = l / 16;
+                let q1 = (((ql_n[l] & 0x0F) | ((qh_n[l] & 0x03) << 4)) as i32) - 32;
+                let q2 = (((ql_n[l + 32] & 0x0F) | (((qh_n[l] >> 2) & 0x03) << 4)) as i32) - 32;
+                let q3 = (((ql_n[l] >> 4) | (((qh_n[l] >> 4) & 0x03) << 4)) as i32) - 32;
+                let q4 = (((ql_n[l + 32] >> 4) | (((qh_n[l] >> 6) & 0x03) << 4)) as i32) - 32;
+                y_n[l] = d * ((sc_n[is] as i8) as f32) * (q1 as f32);
+                y_n[l + 32] = d * ((sc_n[is + 2] as i8) as f32) * (q2 as f32);
+                y_n[l + 64] = d * ((sc_n[is + 4] as i8) as f32) * (q3 as f32);
+                y_n[l + 96] = d * ((sc_n[is + 6] as i8) as f32) * (q4 as f32);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Dequantize one row of `dst.len()` elements from `src` according to `qtype`.
 pub fn dequantize_row(qtype: QuantType, src: &[u8], dst: &mut [f32]) -> Result<()> {
     let n = dst.len();
@@ -446,6 +548,8 @@ pub fn dequantize_row(qtype: QuantType, src: &[u8], dst: &mut [f32]) -> Result<(
         QuantType::Q8_1 => dequantize_row_q8_1(&src[..expected], dst),
         QuantType::Q4_0 => dequantize_row_q4_0(&src[..expected], dst),
         QuantType::Q4_K => dequantize_row_q4_k(&src[..expected], dst),
+        QuantType::Q5_K => dequantize_row_q5_k(&src[..expected], dst),
+        QuantType::Q6_K => dequantize_row_q6_k(&src[..expected], dst),
         other => Err(unsupported_quant(
             "cpu_mock",
             "dequantize_row",

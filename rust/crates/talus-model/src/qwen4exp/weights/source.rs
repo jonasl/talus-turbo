@@ -622,8 +622,10 @@ impl FileSource {
                 "FileExpertSource: the native expert layout has an inconsistent size".into(),
             );
         }
-        let path = format!("{pack_dir}/experts.bin");
-        if gguf.is_empty() || std::path::Path::new(&path).exists() {
+        if gguf.is_empty()
+            || (!pack_dir.is_empty()
+                && std::path::Path::new(&format!("{pack_dir}/experts.bin")).exists())
+        {
             return Err("qwen4exp-r1: the pack has experts.bin (or no --native GGUF); the C++ source reads it".into());
         }
         {

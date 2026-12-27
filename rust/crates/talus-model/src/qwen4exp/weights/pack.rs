@@ -946,6 +946,71 @@ impl WeightTable {
         )
     }
 
+    /// Loads directly from an in-memory synthesized [`PackIndex`] and `dense_bytes` buffer
+    /// (GGUF-only path; no `<pack>/index.txt` or `<pack>/dense.bin` on disk).
+    pub fn load_device_from_memory(
+        index: &PackIndex,
+        dense_bytes: &[u8],
+        arena_base: *mut c_void,
+        arena_bytes: u64,
+        skip: Option<&HashSet<String>>,
+    ) -> Result<Self, String> {
+        let mut idx = index.clone();
+        if idx.rows.is_empty() {
+            return Err("in-memory pack index has no rows".into());
+        }
+        let (pool, skipped) = idx.place(skip);
+        if arena_bytes < pool {
+            return Err(format!(
+                "arena is {arena_bytes} B but the index needs {pool}"
+            ));
+        }
+        let mut sink = DeviceArena {
+            base: arena_base.cast(),
+            bytes: arena_bytes,
+            upload_ms: 0.0,
+        };
+        let mut out = WeightTable {
+            pack_dir: String::new(),
+            arena: arena_base as usize,
+            arena_bytes,
+            ..Default::default()
+        };
+        let t0 = std::time::Instant::now();
+        for (row_i, r) in idx.rows.iter().enumerate() {
+            if skipped[row_i] || r.src_bytes == 0 || r.dst_bytes == 0 {
+                out.table.insert(
+                    r.name.clone(),
+                    WeightRef::from_row(r, std::ptr::null(), false),
+                );
+                out.report.tensors += 1;
+                continue;
+            }
+            let s0 = r.src_off as usize;
+            let s1 = s0
+                .checked_add(r.src_bytes as usize)
+                .ok_or_else(|| format!("{}: src offset overflow", r.name))?;
+            if s1 > dense_bytes.len() {
+                return Err(format!(
+                    "{}: in-memory dense buffer truncated ({s1} > {})",
+                    r.name,
+                    dense_bytes.len()
+                ));
+            }
+            let host_src = &dense_bytes[s0..s1];
+            sink.write(r.dst_off, host_src)
+                .map_err(|e| format!("cudaMemcpy failed for {} ({e})", r.name))?;
+            let data = unsafe { arena_base.cast::<u8>().add(r.dst_off as usize) } as *const c_void;
+            out.table
+                .insert(r.name.clone(), WeightRef::from_row(r, data, true));
+            out.report.tensors += 1;
+        }
+        out.report.arena_bytes = pool;
+        out.report.upload_ms = t0.elapsed().as_secs_f64() * 1e3;
+        sink.finish()?;
+        Ok(out)
+    }
+
     pub fn find(&self, name: &str) -> Option<&WeightRef> {
         self.table.get(name)
     }

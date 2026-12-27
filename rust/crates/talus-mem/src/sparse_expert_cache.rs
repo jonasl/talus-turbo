@@ -142,8 +142,6 @@ pub struct ExpertCacheConfig {
     pub min_free_mib: u64,
     /// Minimum resident experts preserved during peer `SHRINK` requests.
     pub min_slots: usize,
-    /// Optional hotness profile path for boot-time seeding.
-    pub profile: Option<String>,
 }
 
 impl Default for ExpertCacheConfig {
@@ -154,7 +152,6 @@ impl Default for ExpertCacheConfig {
             io: ExpertIoMode::Auto,
             min_free_mib: DEFAULT_EXPERT_MIN_FREE_MIB,
             min_slots: 0,
-            profile: None,
         }
     }
 }
@@ -217,10 +214,6 @@ impl ExpertCacheConfig {
             out.push("--expert-min-slots".to_string());
             out.push(self.min_slots.to_string());
         }
-        if let Some(ref p) = self.profile {
-            out.push("--expert-profile".to_string());
-            out.push(p.clone());
-        }
         out
     }
 }
@@ -274,11 +267,6 @@ pub fn parse_expert_cache_arg(
                 .trim()
                 .parse::<usize>()
                 .map_err(|_| format!("{engine_tag}: invalid {flag} value '{v}'"))?;
-            Ok(true)
-        }
-        "--expert-profile" => {
-            let v = take_val(idx)?;
-            cfg.profile = Some(v);
             Ok(true)
         }
         _ => Ok(false),
@@ -811,26 +799,29 @@ impl SparseVmmExpertCache {
         Ok(total)
     }
 
-    /// Seeds hot experts from a `STRP` v1 profile file (hottest first) up to `Slots(cap)` or
-    /// `min_free_mib` headroom.
-    pub fn warm_from_profile<S: ExpertSource + ?Sized>(
+    /// Seeds experts in expert-major serial order `[(l, e) for e in 0..n_expert for l in 0..n_layers]`
+    /// up to `Slots(cap)` or `min_free_mib` headroom.
+    pub fn warm_serial<S: ExpertSource + ?Sized>(
         &mut self,
-        path: &str,
         source: &mut S,
     ) -> Result<usize, String> {
-        let n_layers = self.layers.len() as i64;
-        let n_expert = self.layers.first().map_or(0, |l| l.n_experts) as i64;
-        let (ranked, _) = crate::expert_cache::read_expert_profile(path, n_layers, n_expert)?;
+        let n_layers = self.layers.len();
+        let n_expert = self.layers.first().map_or(0, |l| l.n_experts);
+        let total = n_layers.saturating_mul(n_expert);
         let cap = match self.config.mode {
-            ExpertCacheMode::Slots(n) => n,
-            ExpertCacheMode::Auto | ExpertCacheMode::Off => ranked.len(),
+            ExpertCacheMode::Slots(n) => n.min(total),
+            ExpertCacheMode::Auto | ExpertCacheMode::Off => total,
         };
         let mut loaded = 0usize;
-        for (l, e) in ranked.into_iter().take(cap) {
-            if l < 0 || e < 0 {
-                continue;
+        let mut seen = 0usize;
+        'outer: for e in 0..n_expert {
+            for l in 0..n_layers {
+                if seen >= cap {
+                    break 'outer;
+                }
+                seen += 1;
+                loaded += self.ensure_experts(l, &[e as i32], source)?;
             }
-            loaded += self.ensure_experts(l as usize, &[e], source)?;
         }
         Ok(loaded)
     }
@@ -1554,8 +1545,6 @@ mod tests {
             "8192",
             "--expert-min-slots",
             "64",
-            "--expert-profile",
-            "/tmp/p.bin",
         ]
         .iter()
         .map(|s| s.to_string())
@@ -1577,7 +1566,6 @@ mod tests {
         assert_eq!(cfg.io, ExpertIoMode::Direct);
         assert_eq!(cfg.min_free_mib, 8192);
         assert_eq!(cfg.min_slots, 64);
-        assert_eq!(cfg.profile.as_deref(), Some("/tmp/p.bin"));
 
         let mut cfg2 = ExpertCacheConfig::default();
         let ser = cfg.to_cli_args();

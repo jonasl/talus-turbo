@@ -292,7 +292,7 @@ fn qwen4exp_sections_emit_canonical_args() {
     let cfg = cfg_of(
         r#"{"engine":"qwen4exp","args":[],
             "kv":{"pool_tokens":262144,"grow":true,"idle_evict_s":30,"format":"k8v4"},
-            "experts":{"cache_slots":"auto","evict":true,"mmap_cold":true,"profile":"stratp-a"},
+            "experts":{"cache_slots":"auto","evict":true,"mmap_cold":true},
             "speculation":{"drafter":"dflash","dflash_gguf":"/w/df.gguf","mtp":3,"mtp_gguf":"/w/mtp.gguf","draft_vocab":"/w/dv.bin"},
             "vision":{"mmproj":"/w/mm.gguf","row_cache_mib":512}}"#,
     );
@@ -303,7 +303,6 @@ fn qwen4exp_sections_emit_canonical_args() {
     assert!(has_pair(a, "--kv", "k8v4"));
     assert!(has_pair(a, "--expert-cache", "auto"));
     assert!(has_flag(a, "--mmap-experts"));
-    assert!(has_pair(a, "--expert-profile", "stratp-a"));
     assert!(has_pair(a, "--drafter", "dflash"));
     assert!(has_pair(a, "--dflash-gguf", "/w/df.gguf"));
     // qwen4exp takes the MTP GGUF as `--mtp PATH` and has no draft-depth flag

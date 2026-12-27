@@ -334,22 +334,99 @@ pub(super) fn gguf_u64(g: &talus_gguf::GgufFile, key: &str) -> Option<u64> {
     g.get_u64(key)
 }
 
+/// One tensor view (either a full GGUF tensor or one byte-exact row slice of a fused llama.cpp
+/// tensor such as `attn_qkv_gate` / `ssm_beta_alpha` / `hc_*_down_inject`).
+struct TensorView<'a> {
+    name: String,
+    ty: u32,
+    ne0: u64,
+    ne1: u64,
+    n_dims: usize,
+    data: &'a [u8],
+}
+
+fn expand_tensor_views<'a>(
+    g: &'a talus_gguf::GgufFile,
+    t: &'a talus_gguf::TensorEntry,
+    splits: &HashMap<String, Vec<super::gguf_synth::MergedSlice>>,
+    trunk_layers: usize,
+) -> Result<Vec<TensorView<'a>>, String> {
+    if t.name == "per_layer_token_embd.weight" {
+        return Ok(Vec::new());
+    }
+    if let Some(l) = super::gguf_synth::parse_blk_layer(&t.name) {
+        if l >= trunk_layers {
+            return Ok(Vec::new());
+        }
+    }
+    let ty = t.qtype.ggml_type_id();
+    let ne0 = t.dims[0];
+    let ne1 = if t.n_dims >= 2 { t.dims[1] } else { 1 };
+    if let Some(slices) = splits.get(&t.name) {
+        let Some((be, bb)) = block_geometry(ty) else {
+            return Err(format!("native dense: invalid block geometry {}", t.name));
+        };
+        if ne0 == 0 || !ne0.is_multiple_of(be) {
+            return Err(format!("native dense: invalid block geometry {}", t.name));
+        }
+        let row_bytes = ((ne0 / be) * bb) as usize;
+        let raw = g
+            .tensor_data(t)
+            .map_err(|e| format!("native dense read {}: {e}", t.name))?;
+        let mut out = Vec::with_capacity(slices.len());
+        for s in slices {
+            let s0 = s.row_start as usize * row_bytes;
+            let s1 = s.row_end as usize * row_bytes;
+            if s1 > raw.len() {
+                return Err(format!(
+                    "native dense slice {} out of bounds ({s1} > {})",
+                    s.target_name,
+                    raw.len()
+                ));
+            }
+            out.push(TensorView {
+                name: s.target_name.clone(),
+                ty,
+                ne0,
+                ne1: s.row_end.saturating_sub(s.row_start),
+                n_dims: t.n_dims as usize,
+                data: &raw[s0..s1],
+            });
+        }
+        Ok(out)
+    } else {
+        let data = g.tensor_data(t).unwrap_or(&[]);
+        Ok(vec![TensorView {
+            name: t.name.clone(),
+            ty,
+            ne0,
+            ne1,
+            n_dims: t.n_dims as usize,
+            data,
+        }])
+    }
+}
+
 /// `NativeDense::served_names`: the canonical rows a native projection serves (they are skipped from the arena).
 pub fn native_served_names(
     shards: &[String],
     include_ple_key: bool,
+    model_cfg: &crate::qwen4exp::skeleton::Qwen4ExpModelConfig,
 ) -> Result<HashSet<String>, String> {
     let svc = services().ok_or("native dense: the kernel services are not loaded")?;
+    let splits = super::gguf_synth::merged_splits(model_cfg);
+    let trunk_layers = model_cfg.n_layers.max(0) as usize;
     let mut out = HashSet::new();
     for path in shards {
         let g = gguf_open(path).map_err(|e| format!("native dense: {e}"))?;
         for t in g.tensors() {
-            let ty = t.qtype.ggml_type_id();
-            if native_eligible(&t.name, ty, include_ple_key)
-                && unsafe { (svc.native_mmvq_supported)(ty as c_int) } != 0
-                && t.n_dims == 2
-            {
-                out.insert(t.name.clone());
+            for v in expand_tensor_views(&g, t, &splits, trunk_layers)? {
+                if native_eligible(&v.name, v.ty, include_ple_key)
+                    && unsafe { (svc.native_mmvq_supported)(v.ty as c_int) } != 0
+                    && v.n_dims == 2
+                {
+                    out.insert(v.name);
+                }
             }
         }
     }
@@ -362,11 +439,14 @@ pub fn native_dense_load(
     shards: &[String],
     table: &WeightTable,
     include_ple_key: bool,
+    model_cfg: &crate::qwen4exp::skeleton::Qwen4ExpModelConfig,
 ) -> Result<NativeDense, String> {
     let svc = services().ok_or("native dense: the kernel services are not loaded")?;
     if shards.is_empty() {
         return Err("native dense: at least one GGUF shard is required".into());
     }
+    let splits = super::gguf_synth::merged_splits(model_cfg);
+    let trunk_layers = model_cfg.n_layers.max(0) as usize;
     let mut nd = NativeDense::default();
     // on any error the buffers made so far are freed
     struct Guard<'a>(&'a mut Vec<usize>, bool);
@@ -470,124 +550,124 @@ pub fn native_dense_load(
             }
         }
         for t in g.tensors() {
-            let ty = t.qtype.ggml_type_id();
-            if !native_eligible(&t.name, ty, include_ple_key) {
-                continue;
-            }
-            if !seen.insert(t.name.clone()) {
-                return Err(format!("native dense: duplicate tensor {}", t.name));
-            }
-            let Some(r) = table.find(&t.name) else {
-                return Err(format!(
-                    "native dense: tensor absent from canonical table: {}",
-                    t.name
-                ));
-            };
-            if unsafe { (svc.native_mmvq_supported)(ty as c_int) } == 0 {
-                continue;
-            }
-            if t.name == "blk.1.ple_key.weight" && !r.quantized() {
-                continue;
-            }
-            if !r.quantized()
-                || t.n_dims != 2
-                || r.ne0 <= 0
-                || r.ne0 > i32::MAX as i64
-                || r.ne1 <= 0
-                || r.ne1 > i32::MAX as i64
-                || t.dims[0] != r.ne0 as u64
-                || t.dims[1] != r.ne1 as u64
-            {
-                return Err(format!("native dense: incompatible matrix {}", t.name));
-            }
-            let bytes = unsafe {
-                (svc.native_mmvq_weight_bytes)(ty as c_int, r.ne0 as c_int, r.ne1 as c_int)
-            };
-            let src = g
-                .tensor_data(t)
-                .map_err(|e| format!("native dense upload {}: {e}", t.name))?;
-            if (src.len() as u64) < bytes {
-                return Err(format!("native dense upload {}: truncated payload", t.name));
-            }
-            let data = unsafe { dev_alloc_copy(src.as_ptr(), bytes as usize) }
-                .map_err(|e| format!("native dense upload {}: {e}", t.name))?;
-            guard.0.push(data as usize);
-            max_in = max_in.max(r.ne0);
-            total += bytes;
-            allocated += native_alloc_bytes(bytes);
-            let mut packed = 0usize;
-            if ty == 8
-                && t.name != "blk.1.ple_key.weight"
-                && unsafe { (svc.q8_0_packed_enabled)() } != 0
-                && unsafe { (svc.q8_0_packed_eligible)(r.ne0 as c_int, r.ne1 as c_int) } != 0
-            {
-                let mut host = vec![0u8; bytes as usize];
-                unsafe {
-                    (svc.q8_0_pack_host)(
-                        src.as_ptr().cast(),
-                        host.as_mut_ptr().cast(),
-                        r.ne0 as c_int,
-                        r.ne1 as c_int,
-                    )
+            for v in expand_tensor_views(&g, t, &splits, trunk_layers)? {
+                let ty = v.ty;
+                if !native_eligible(&v.name, ty, include_ple_key) {
+                    continue;
+                }
+                if !seen.insert(v.name.clone()) {
+                    return Err(format!("native dense: duplicate tensor {}", v.name));
+                }
+                let Some(r) = table.find(&v.name) else {
+                    return Err(format!(
+                        "native dense: tensor absent from canonical table: {}",
+                        v.name
+                    ));
                 };
-                let pk = unsafe { dev_alloc_copy(host.as_ptr(), bytes as usize) }
-                    .map_err(|e| format!("native dense packed upload {}: {e}", t.name))?;
-                guard.0.push(pk as usize);
-                packed = pk as usize;
+                if unsafe { (svc.native_mmvq_supported)(ty as c_int) } == 0 {
+                    continue;
+                }
+                if v.name == "blk.1.ple_key.weight" && !r.quantized() {
+                    continue;
+                }
+                if !r.quantized()
+                    || v.n_dims != 2
+                    || r.ne0 <= 0
+                    || r.ne0 > i32::MAX as i64
+                    || r.ne1 <= 0
+                    || r.ne1 > i32::MAX as i64
+                    || v.ne0 != r.ne0 as u64
+                    || v.ne1 != r.ne1 as u64
+                {
+                    return Err(format!("native dense: incompatible matrix {}", v.name));
+                }
+                let bytes = unsafe {
+                    (svc.native_mmvq_weight_bytes)(ty as c_int, r.ne0 as c_int, r.ne1 as c_int)
+                };
+                let src = v.data;
+                if (src.len() as u64) < bytes {
+                    return Err(format!("native dense upload {}: truncated payload", v.name));
+                }
+                let data = unsafe { dev_alloc_copy(src.as_ptr(), bytes as usize) }
+                    .map_err(|e| format!("native dense upload {}: {e}", v.name))?;
+                guard.0.push(data as usize);
+                max_in = max_in.max(r.ne0);
+                total += bytes;
+                allocated += native_alloc_bytes(bytes);
+                let mut packed = 0usize;
+                if ty == 8
+                    && v.name != "blk.1.ple_key.weight"
+                    && unsafe { (svc.q8_0_packed_enabled)() } != 0
+                    && unsafe { (svc.q8_0_packed_eligible)(r.ne0 as c_int, r.ne1 as c_int) } != 0
+                {
+                    let mut host = vec![0u8; bytes as usize];
+                    unsafe {
+                        (svc.q8_0_pack_host)(
+                            src.as_ptr().cast(),
+                            host.as_mut_ptr().cast(),
+                            r.ne0 as c_int,
+                            r.ne1 as c_int,
+                        )
+                    };
+                    let pk = unsafe { dev_alloc_copy(host.as_ptr(), bytes as usize) }
+                        .map_err(|e| format!("native dense packed upload {}: {e}", v.name))?;
+                    guard.0.push(pk as usize);
+                    packed = pk as usize;
+                }
+                pending.push(Pending {
+                    name: v.name,
+                    ty: ty as i32,
+                    bytes,
+                    data: data as usize,
+                    packed,
+                    ne0: r.ne0,
+                    ne1: r.ne1,
+                    own_data: true,
+                });
             }
-            pending.push(Pending {
-                name: t.name.clone(),
-                ty: ty as i32,
-                bytes,
-                data: data as usize,
-                packed,
-                ne0: r.ne0,
-                ne1: r.ne1,
-                own_data: true,
-            });
         }
         if hc_q8 {
             for t in g.tensors() {
-                let ty = t.qtype.ggml_type_id();
-                let f32_inject = q8_inject && ty == 0 && t.name.ends_with("_inject.weight");
-                if (ty != 8 && !f32_inject) || !hc_q8_name(&t.name) || t.n_dims != 2 {
-                    continue;
+                for v in expand_tensor_views(&g, t, &splits, trunk_layers)? {
+                    let ty = v.ty;
+                    let f32_inject = q8_inject && ty == 0 && v.name.ends_with("_inject.weight");
+                    if (ty != 8 && !f32_inject) || !hc_q8_name(&v.name) || v.n_dims != 2 {
+                        continue;
+                    }
+                    let Some(r) = table.find(&v.name) else {
+                        continue;
+                    };
+                    if hc_set.contains(&v.name) {
+                        continue;
+                    }
+                    if v.ne0 != r.ne0 as u64 || v.ne1 != r.ne1 as u64 || r.ne0 % 32 != 0 {
+                        return Err(format!(
+                            "native dense (STRATA_HC_Q8): incompatible matrix {}",
+                            v.name
+                        ));
+                    }
+                    let bytes = (r.ne0 as u64 / 32 * 34 * r.ne1 as u64) as usize;
+                    let src = v.data;
+                    let q8;
+                    let from: *const u8 = if f32_inject {
+                        let vals: Vec<f32> = src
+                            .chunks_exact(4)
+                            .take((r.ne0 * r.ne1) as usize)
+                            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                            .collect();
+                        q8 = q8_0_of(&vals);
+                        q8.as_ptr()
+                    } else {
+                        src.as_ptr()
+                    };
+                    let p = unsafe { dev_alloc_copy(from, bytes) }
+                        .map_err(|_| format!("native dense (STRATA_HC_Q8) upload {}", v.name))?;
+                    guard.0.push(p as usize);
+                    nd.weights.push(p as usize);
+                    nd.attach.entry(v.name.clone()).or_default().hc_q8 = p as usize;
+                    hc_set.insert(v.name);
+                    hc_q8_bytes += bytes as u64;
                 }
-                let Some(r) = table.find(&t.name) else {
-                    continue;
-                };
-                if hc_set.contains(&t.name) {
-                    continue;
-                }
-                if t.dims[0] != r.ne0 as u64 || t.dims[1] != r.ne1 as u64 || r.ne0 % 32 != 0 {
-                    return Err(format!(
-                        "native dense (STRATA_HC_Q8): incompatible matrix {}",
-                        t.name
-                    ));
-                }
-                let bytes = (r.ne0 as u64 / 32 * 34 * r.ne1 as u64) as usize;
-                let src = g
-                    .tensor_data(t)
-                    .map_err(|e| format!("native dense (STRATA_HC_Q8) upload {}: {e}", t.name))?;
-                let q8;
-                let from: *const u8 = if f32_inject {
-                    let vals: Vec<f32> = src
-                        .chunks_exact(4)
-                        .take((r.ne0 * r.ne1) as usize)
-                        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                        .collect();
-                    q8 = q8_0_of(&vals);
-                    q8.as_ptr()
-                } else {
-                    src.as_ptr()
-                };
-                let p = unsafe { dev_alloc_copy(from, bytes) }
-                    .map_err(|_| format!("native dense (STRATA_HC_Q8) upload {}", t.name))?;
-                guard.0.push(p as usize);
-                nd.weights.push(p as usize);
-                nd.attach.entry(t.name.clone()).or_default().hc_q8 = p as usize;
-                hc_set.insert(t.name.clone());
-                hc_q8_bytes += bytes as u64;
             }
         }
     }

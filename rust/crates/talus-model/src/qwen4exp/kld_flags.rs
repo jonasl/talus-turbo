@@ -92,11 +92,6 @@ pub const NICHE_FLAGS: &[NicheFlag] = &[
         reason: "env STRATA_DUMP_FIRST_LOGITS (first-token KLD gate); Rust (kld_flags.rs)",
     },
     NicheFlag {
-        flag: "--expert-profile",
-        disposition: P,
-        reason: "production config: startup placement (Piece 1)",
-    },
-    NicheFlag {
         flag: "--check-logits",
         disposition: D,
         reason: "stream-token finite scan; the Rust writer checks the rows it emits",
@@ -180,21 +175,6 @@ pub const NICHE_FLAGS: &[NicheFlag] = &[
         flag: "--expert-cache-remote-placement",
         disposition: D,
         reason: "TCP remote expert worker",
-    },
-    NicheFlag {
-        flag: "--expert-profile-save",
-        disposition: D,
-        reason: "live heat-map writer; production reads a fixed profile",
-    },
-    NicheFlag {
-        flag: "--expert-profile-save-every",
-        disposition: D,
-        reason: "live heat-map writer",
-    },
-    NicheFlag {
-        flag: "--expert-profile-save-min",
-        disposition: D,
-        reason: "live heat-map writer",
     },
     NicheFlag {
         flag: "--batch",

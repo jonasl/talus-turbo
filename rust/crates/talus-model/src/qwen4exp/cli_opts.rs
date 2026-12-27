@@ -120,9 +120,6 @@ pub struct Q4CliOptions {
     pub peer_adapt_swaps: i32,
     pub peer_prefill_rows: i64,
     pub no_ple_prefetch: bool,
-    pub expert_profile: String,
-    pub expert_profile_save: String,
-    pub expert_profile_save_min: f64,
     pub no_hit_poke: bool,
     pub gpu_stages: bool,
     pub stats: bool,
@@ -314,9 +311,6 @@ impl Default for Q4CliOptions {
             peer_adapt_swaps: -1,
             peer_prefill_rows: -1,
             no_ple_prefetch: false,
-            expert_profile: String::new(),
-            expert_profile_save: String::new(),
-            expert_profile_save_min: 10.0,
             no_hit_poke: false,
             gpu_stages: false,
             stats: false,
@@ -473,9 +467,6 @@ impl Q4CliOptions {
                     talus_mem::ExpertCacheMode::Slots(n) => n.min(i32::MAX as usize) as i32,
                 };
                 o.expert_evict = o.expert_cache_config.evict;
-                if let Some(ref p) = o.expert_cache_config.profile {
-                    o.expert_profile = p.clone();
-                }
                 i += 1;
                 continue;
             }
@@ -941,13 +932,6 @@ impl Q4CliOptions {
                     o.peer_prefill_rows = c_atoll(&next(&mut i, "--peer-prefill-rows")?)
                 }
                 "--no-hit-poke" => o.no_hit_poke = true,
-                "--expert-profile-save" => {
-                    o.expert_profile_save = next(&mut i, "--expert-profile-save")?
-                }
-                "--expert-profile-save-every" => {
-                    o.expert_profile_save_min =
-                        c_atof(&next(&mut i, "--expert-profile-save-every")?)
-                }
                 "--gpu-stages" => o.gpu_stages = true,
                 "--mmap-experts" => o.mmap_experts = true,
                 "--shared-expert-arena" => {
@@ -1384,10 +1368,10 @@ pub fn validate_expert_and_arena_options(o: &Q4CliOptions) -> Result<(), (i32, S
             "talus generate: --shared-expert-arena backs the resident arena and cannot be used with --mmap-experts".to_string(),
         ));
     }
-    if o.resident_cpu_experts && (!o.mmap_experts || o.expert_profile.is_empty()) {
+    if o.resident_cpu_experts && !o.mmap_experts {
         return Err((
             2,
-            "talus generate: --resident-cpu-experts requires --mmap-experts and a static --expert-profile".to_string(),
+            "talus generate: --resident-cpu-experts requires --mmap-experts".to_string(),
         ));
     }
     let remote_caches = o.expert_cache_remote.iter().any(|&c| c > 0);
@@ -1442,7 +1426,7 @@ pub fn finalize_tokens_and_prefill_options(o: &mut Q4CliOptions) -> Result<(), (
     {
         o.no_prefill_borrow = true;
     }
-    if o.prefill_auto && (o.no_prefill_borrow || o.expert_profile.is_empty()) {
+    if o.prefill_auto && o.no_prefill_borrow {
         o.prefill_auto = false;
         o.prefill_chunk = if o.no_prefill_borrow && o.prefill_auto_max > 0 {
             o.prefill_auto_max
@@ -1612,10 +1596,10 @@ pub fn validate_rope_sampling_and_context(o: &Q4CliOptions) -> Result<(), (i32, 
             "talus generate: --native-ple-key requires PLE and --native-dense-gguf".to_string(),
         ));
     }
-    if o.cpu_oracle_q8_0 && (o.expert_cache != 0 || !o.expert_profile.is_empty()) {
+    if o.cpu_oracle_q8_0 && o.expert_cache != 0 {
         return Err((
             2,
-            "talus generate: --cpu-oracle-q8-0 cannot be combined with --expert-cache or --expert-profile until the GPU expert contract matches".to_string(),
+            "talus generate: --cpu-oracle-q8-0 cannot be combined with --expert-cache until the GPU expert contract matches".to_string(),
         ));
     }
     if !o.native_head_gguf.is_empty() && !o.stream_token {
@@ -1916,8 +1900,6 @@ mod tests {
             "talus",
             "--mmap-experts",
             "--resident-cpu-experts",
-            "--expert-profile",
-            "/tmp/prof.bin",
             "--expert-cache-device1",
             "100",
         ])
@@ -1926,14 +1908,9 @@ mod tests {
         };
         assert!(validate_expert_and_arena_options(&o3).is_err());
 
-        let CliOutcome::Parsed(o4) = Q4CliOptions::parse(&[
-            "talus",
-            "--mmap-experts",
-            "--resident-cpu-experts",
-            "--expert-profile",
-            "/tmp/prof.bin",
-        ])
-        .unwrap() else {
+        let CliOutcome::Parsed(o4) =
+            Q4CliOptions::parse(&["talus", "--mmap-experts", "--resident-cpu-experts"]).unwrap()
+        else {
             panic!("expected Parsed");
         };
         assert!(validate_expert_and_arena_options(&o4).is_ok());

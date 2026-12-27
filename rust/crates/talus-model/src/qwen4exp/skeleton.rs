@@ -131,6 +131,9 @@ impl Qwen4ExpModelConfig {
         if let Some(v) = u("qwen4exp.embedding_length") {
             cfg.n_embd = v;
         }
+        if let Some(v) = u("qwen4exp.full_attention_interval") {
+            cfg.qsa_interval = v;
+        }
         if let Some(v) = u("qwen4exp.block_count") {
             cfg.n_layers = v;
         }
@@ -144,9 +147,6 @@ impl Qwen4ExpModelConfig {
                     cfg.n_layers -= nextn;
                 }
             }
-        }
-        if let Some(v) = u("qwen4exp.full_attention_interval") {
-            cfg.qsa_interval = v;
         }
         if let Some(v) = file.get_f64("qwen4exp.attention.layer_norm_rms_epsilon") {
             cfg.rms_eps = v as f32;

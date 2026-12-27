@@ -257,6 +257,370 @@ impl StandaloneMtpWeights {
         let experts_bytes = fs::read(dir.join("experts.bin"))
             .map_err(|e| format!("mtp standalone: read experts.bin: {e}"))?;
 
+        Self::from_buffers(
+            device,
+            dense_list,
+            &dense_bytes,
+            experts_meta,
+            &experts_bytes,
+        )
+    }
+
+    /// Load an in-file MTP block (`blk.<block_idx>.*`) or standalone MTP sidecar GGUF directly in
+    /// memory (replaces `tools/mtp_qwen4_rt.py` on disk).
+    pub fn load_from_gguf(
+        device: DeviceId,
+        gguf_path: &Path,
+        block_idx: usize,
+    ) -> Result<Self, String> {
+        use talus_core_api::QuantType;
+        use talus_gguf::GgufModel;
+        use talus_kernels::quant::{dequantize_row, f32_to_bf16, quantize_row_q8_0};
+
+        let gm = GgufModel::open(gguf_path)
+            .map_err(|e| format!("mtp gguf: open {}: {e}", gguf_path.display()))?;
+        let pfx = format!("blk.{block_idx}.");
+
+        let find =
+            |name: &str| -> Result<(&talus_gguf::GgufFile, &talus_gguf::TensorEntry), String> {
+                let loc = gm
+                    .tensor_location(name)
+                    .ok_or_else(|| format!("mtp gguf: missing tensor `{name}`"))?;
+                let shard = &gm.shards()[loc.shard_idx];
+                let entry = shard
+                    .find_tensor(name)
+                    .ok_or_else(|| format!("mtp gguf: missing tensor entry `{name}`"))?;
+                Ok((shard, entry))
+            };
+
+        let dequant_all = |name: &str| -> Result<(Vec<f32>, usize, usize), String> {
+            let (shard, entry) = find(name)?;
+            let ne0 = entry.dims[0] as usize;
+            let ne1 = if entry.n_dims >= 2 {
+                entry.dims[1] as usize
+            } else {
+                1
+            };
+            let raw = shard
+                .tensor_data(entry)
+                .map_err(|e| format!("mtp gguf: read {name}: {e}"))?;
+            let rb = talus_kernels::quant::row_bytes(entry.qtype, ne0)
+                .map_err(|e| format!("mtp gguf: row_bytes {name}: {e}"))?;
+            let mut out = vec![0.0f32; ne0 * ne1];
+            for r in 0..ne1 {
+                dequantize_row(
+                    entry.qtype,
+                    &raw[r * rb..(r + 1) * rb],
+                    &mut out[r * ne0..(r + 1) * ne0],
+                )
+                .map_err(|e| format!("mtp gguf: dequantize {name}: {e}"))?;
+            }
+            Ok((out, ne1, ne0))
+        };
+
+        let encode_q8_0_rows =
+            |vals: &[f32], rows: usize, cols: usize| -> Result<Vec<u8>, String> {
+                let rb = (cols / 32) * 34;
+                let mut out = vec![0u8; rows * rb];
+                for r in 0..rows {
+                    quantize_row_q8_0(
+                        &vals[r * cols..(r + 1) * cols],
+                        &mut out[r * rb..(r + 1) * rb],
+                    )
+                    .map_err(|e| format!("mtp gguf: quantize_row_q8_0: {e}"))?;
+                }
+                Ok(out)
+            };
+
+        let encode_bf16 = |vals: &[f32]| -> Vec<u8> {
+            let mut out = Vec::with_capacity(vals.len() * 2);
+            for &v in vals {
+                out.extend_from_slice(&f32_to_bf16(v).to_le_bytes());
+            }
+            out
+        };
+
+        let encode_f32 = |vals: &[f32]| -> Vec<u8> {
+            let mut out = Vec::with_capacity(vals.len() * 4);
+            for &v in vals {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            out
+        };
+
+        let q8_or_raw = |name: &str| -> Result<(Vec<u8>, i64, i64), String> {
+            let (shard, entry) = find(name)?;
+            let ne0 = entry.dims[0] as usize;
+            let ne1 = if entry.n_dims >= 2 {
+                entry.dims[1] as usize
+            } else {
+                1
+            };
+            if entry.qtype == QuantType::Q8_0 {
+                let raw = shard
+                    .tensor_data(entry)
+                    .map_err(|e| format!("mtp gguf: read {name}: {e}"))?;
+                return Ok((raw.to_vec(), ne1 as i64, ne0 as i64));
+            }
+            let (vals, rows, cols) = dequant_all(name)?;
+            Ok((
+                encode_q8_0_rows(&vals, rows, cols)?,
+                rows as i64,
+                cols as i64,
+            ))
+        };
+
+        let mut dense_bytes = Vec::<u8>::new();
+        let mut dense_list = Vec::<MtpDenseEntry>::new();
+        let mut push = |name: &str, kind: &str, rows: i64, cols: i64, raw: &[u8]| {
+            let pad = (256 - (dense_bytes.len() % 256)) % 256;
+            if pad > 0 {
+                dense_bytes.resize(dense_bytes.len() + pad, 0);
+            }
+            let off = dense_bytes.len() as u64;
+            dense_bytes.extend_from_slice(raw);
+            dense_list.push(MtpDenseEntry {
+                name: name.to_string(),
+                kind: kind.to_string(),
+                rows,
+                cols,
+                off,
+                bytes: raw.len() as u64,
+            });
+        };
+
+        // ---- input branches: eh_proj [n, 2n] -> fc_embedding | fc_hidden
+        let (eh, eh_rows, eh_cols) = dequant_all(&format!("{pfx}nextn.eh_proj.weight"))?;
+        let n = eh_rows;
+        if eh_cols != 2 * n {
+            return Err(format!(
+                "mtp gguf: expected eh_proj shape ({n}, {}), got ({eh_rows}, {eh_cols})",
+                2 * n
+            ));
+        }
+        let mut fc_emb = Vec::with_capacity(n * n);
+        let mut fc_hid = Vec::with_capacity(n * n);
+        for r in 0..n {
+            fc_emb.extend_from_slice(&eh[r * eh_cols..r * eh_cols + n]);
+            fc_hid.extend_from_slice(&eh[r * eh_cols + n..r * eh_cols + 2 * n]);
+        }
+        push(
+            "fc_embedding.weight",
+            "q8_0",
+            n as i64,
+            n as i64,
+            &encode_q8_0_rows(&fc_emb, n, n)?,
+        );
+        push(
+            "fc_hidden.weight",
+            "q8_0",
+            n as i64,
+            n as i64,
+            &encode_q8_0_rows(&fc_hid, n, n)?,
+        );
+        let (enorm, _, _) = dequant_all(&format!("{pfx}nextn.enorm.weight"))?;
+        push(
+            "pre_fc_norm_embedding.weight",
+            "f32",
+            1,
+            enorm.len() as i64,
+            &encode_f32(&enorm),
+        );
+        let (hnorm, _, _) = dequant_all(&format!("{pfx}nextn.hnorm.weight"))?;
+        push(
+            "pre_fc_norm_hidden.weight",
+            "f32",
+            1,
+            hnorm.len() as i64,
+            &encode_f32(&hnorm),
+        );
+
+        // ---- hc head mixer
+        let (hm, hm_r, hm_c) = dequant_all(&format!("{pfx}nextn.hc_head_down.weight"))?;
+        let (hu, hu_r, hu_c) = dequant_all(&format!("{pfx}nextn.hc_head_up.weight"))?;
+        let (hcn, _, _) = dequant_all(&format!("{pfx}nextn.hc_head_norm.weight"))?;
+        push(
+            "hyper_connection_mixer.input_mix_weight_down.weight",
+            "bf16",
+            hm_r as i64,
+            hm_c as i64,
+            &encode_bf16(&hm),
+        );
+        push(
+            "hyper_connection_mixer.input_mix_weight_up.weight",
+            "bf16",
+            hu_r as i64,
+            hu_c as i64,
+            &encode_bf16(&hu),
+        );
+        push(
+            "hyper_connection_mixer.hc_norm.weight",
+            "f32",
+            1,
+            hcn.len() as i64,
+            &encode_f32(&hcn),
+        );
+
+        // ---- attention / FFN hyper-connections (fused down+inject -> split)
+        let hc_dim_count = 4usize;
+        for (dst_pfx, src_di, src_up, src_norm) in [
+            (
+                "attn_hyper_connection",
+                format!("{pfx}hc_attn_down_inject.weight"),
+                format!("{pfx}hc_attn_up.weight"),
+                format!("{pfx}hc_attn_norm.weight"),
+            ),
+            (
+                "mlp_hyper_connection",
+                format!("{pfx}hc_ffn_down_inject.weight"),
+                format!("{pfx}hc_ffn_up.weight"),
+                format!("{pfx}hc_ffn_norm.weight"),
+            ),
+        ] {
+            let (di, di_r, di_c) = dequant_all(&src_di)?;
+            let lr = di_r
+                .checked_sub(hc_dim_count)
+                .ok_or_else(|| format!("mtp gguf: {src_di} has too few rows ({di_r})"))?;
+            push(
+                &format!("{dst_pfx}.input_mix_weight_down.weight"),
+                "bf16",
+                lr as i64,
+                di_c as i64,
+                &encode_bf16(&di[..lr * di_c]),
+            );
+            push(
+                &format!("{dst_pfx}.block_inject_weight.weight"),
+                "bf16",
+                hc_dim_count as i64,
+                di_c as i64,
+                &encode_bf16(&di[lr * di_c..]),
+            );
+            let (u, u_r, u_c) = dequant_all(&src_up)?;
+            push(
+                &format!("{dst_pfx}.input_mix_weight_up.weight"),
+                "bf16",
+                u_r as i64,
+                u_c as i64,
+                &encode_bf16(&u),
+            );
+            let (g, _, _) = dequant_all(&src_norm)?;
+            push(
+                &format!("{dst_pfx}.hc_norm.weight"),
+                "f32",
+                1,
+                g.len() as i64,
+                &encode_f32(&g),
+            );
+        }
+
+        // ---- attention projections & norms
+        for (src_s, dst_s) in [
+            ("attn_q.weight", "self_attn.q_proj.weight"),
+            ("attn_k.weight", "self_attn.k_proj.weight"),
+            ("attn_v.weight", "self_attn.v_proj.weight"),
+            ("attn_output.weight", "self_attn.o_proj.weight"),
+        ] {
+            let (raw, r, c) = q8_or_raw(&format!("{pfx}{src_s}"))?;
+            push(dst_s, "q8_0", r, c, &raw);
+        }
+        for (src_s, dst_s) in [
+            ("attn_q_norm.weight", "self_attn.q_norm.weight"),
+            ("attn_k_norm.weight", "self_attn.k_norm.weight"),
+        ] {
+            let (g, _, _) = dequant_all(&format!("{pfx}{src_s}"))?;
+            push(dst_s, "f32", 1, g.len() as i64, &encode_f32(&g));
+        }
+
+        // ---- shared expert, its gate, and router
+        for (src_s, dst_s) in [
+            (
+                "ffn_gate_shexp.weight",
+                "mlp.shared_expert.gate_proj.weight",
+            ),
+            ("ffn_up_shexp.weight", "mlp.shared_expert.up_proj.weight"),
+            (
+                "ffn_down_shexp.weight",
+                "mlp.shared_expert.down_proj.weight",
+            ),
+        ] {
+            let (raw, r, c) = q8_or_raw(&format!("{pfx}{src_s}"))?;
+            push(dst_s, "q8_0", r, c, &raw);
+        }
+        let (rg, rg_r, rg_c) = dequant_all(&format!("{pfx}ffn_gate_inp.weight"))?;
+        push(
+            "mlp.gate.weight",
+            "bf16",
+            rg_r as i64,
+            rg_c as i64,
+            &encode_bf16(&rg),
+        );
+        let (sg, _, _) = dequant_all(&format!("{pfx}ffn_gate_inp_shexp.weight"))?;
+        push(
+            "mlp.shared_expert_gate.weight",
+            "bf16",
+            1,
+            sg.len() as i64,
+            &encode_bf16(&sg),
+        );
+
+        // ---- embedding / output head
+        for src in ["token_embd.weight", "output.weight"] {
+            let (raw, r, c) = q8_or_raw(src)?;
+            push(src, "q8_0", r, c, &raw);
+        }
+
+        // ---- routed experts: interleave per expert [gate | up | down] in native GGUF quant format
+        let (gs, ge) = find(&format!("{pfx}ffn_gate_exps.weight"))?;
+        let (us, ue) = find(&format!("{pfx}ffn_up_exps.weight"))?;
+        let (ds, de) = find(&format!("{pfx}ffn_down_exps.weight"))?;
+        let n_expert = ge.dims[2] as usize;
+        let n_embd = ge.dims[0] as usize;
+        let n_ff = ge.dims[1] as usize;
+        let g_raw = gs
+            .tensor_data(ge)
+            .map_err(|e| format!("mtp gguf: read gate_exps: {e}"))?;
+        let u_raw = us
+            .tensor_data(ue)
+            .map_err(|e| format!("mtp gguf: read up_exps: {e}"))?;
+        let d_raw = ds
+            .tensor_data(de)
+            .map_err(|e| format!("mtp gguf: read down_exps: {e}"))?;
+        let g_exp_bytes = g_raw.len() / n_expert;
+        let u_exp_bytes = u_raw.len() / n_expert;
+        let d_exp_bytes = d_raw.len() / n_expert;
+        let blob_bytes = g_exp_bytes + u_exp_bytes + d_exp_bytes;
+        let mut experts_bytes = Vec::with_capacity(n_expert * blob_bytes);
+        for e in 0..n_expert {
+            experts_bytes.extend_from_slice(&g_raw[e * g_exp_bytes..(e + 1) * g_exp_bytes]);
+            experts_bytes.extend_from_slice(&u_raw[e * u_exp_bytes..(e + 1) * u_exp_bytes]);
+            experts_bytes.extend_from_slice(&d_raw[e * d_exp_bytes..(e + 1) * d_exp_bytes]);
+        }
+        let experts_meta = MtpExpertsMeta {
+            format: ge.qtype.name().to_ascii_lowercase(),
+            gu_type: ge.qtype.ggml_type_id() as i32,
+            d_type: de.qtype.ggml_type_id() as i32,
+            n_expert: n_expert as i64,
+            n_embd: n_embd as i64,
+            n_ff: n_ff as i64,
+            blob_bytes: blob_bytes as u64,
+        };
+
+        Self::from_buffers(
+            device,
+            dense_list,
+            &dense_bytes,
+            experts_meta,
+            &experts_bytes,
+        )
+    }
+
+    fn from_buffers(
+        device: DeviceId,
+        dense_list: Vec<MtpDenseEntry>,
+        dense_bytes: &[u8],
+        experts_meta: MtpExpertsMeta,
+        experts_bytes: &[u8],
+    ) -> Result<Self, String> {
         let expected_exp = experts_meta
             .n_expert
             .max(0)
@@ -290,7 +654,7 @@ impl StandaloneMtpWeights {
         let dense_dev = DeviceBuf::<u8>::alloc(device, dense_bytes.len())
             .map_err(|e| format!("mtp standalone: alloc dense ({}B): {e}", dense_bytes.len()))?;
         dense_dev
-            .copy_from_host(&dense_bytes)
+            .copy_from_host(dense_bytes)
             .map_err(|e| format!("mtp standalone: upload dense: {e}"))?;
 
         let experts_dev = DeviceBuf::<u8>::alloc(device, experts_bytes.len()).map_err(|e| {
@@ -300,7 +664,7 @@ impl StandaloneMtpWeights {
             )
         })?;
         experts_dev
-            .copy_from_host(&experts_bytes)
+            .copy_from_host(experts_bytes)
             .map_err(|e| format!("mtp standalone: upload experts: {e}"))?;
 
         let ptr = |name: &str| -> Result<*const u8, String> {

@@ -239,8 +239,6 @@ pub struct UnifiedExperts {
     pub evict: bool,
     /// Memory-map cold experts from disk (`--mmap-experts` on qwen4exp).
     pub mmap_cold: bool,
-    /// STRP profile name (None = default; `--expert-profile` on qwen4exp).
-    pub profile: Option<String>,
 }
 
 impl Default for UnifiedExperts {
@@ -249,7 +247,6 @@ impl Default for UnifiedExperts {
             cache_slots: "auto".to_string(),
             evict: false,
             mmap_cold: true,
-            profile: None,
         }
     }
 }
@@ -281,16 +278,6 @@ impl UnifiedExperts {
             cache_slots: slots,
             evict: json_bool(v, "evict", "experts")?.unwrap_or(false),
             mmap_cold: json_bool(v, "mmap_cold", "experts")?.unwrap_or(true),
-            profile: match v.get("profile").filter(|x| !x.is_null()) {
-                None => None,
-                Some(x) => Some(
-                    x.as_str()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .ok_or_else(|| "experts: \"profile\" must be a string or null".to_string())?
-                        .to_string(),
-                ),
-            },
         })
     }
 
@@ -299,13 +286,6 @@ impl UnifiedExperts {
             ("cache_slots", JsonValue::Str(self.cache_slots.clone())),
             ("evict", JsonValue::Bool(self.evict)),
             ("mmap_cold", JsonValue::Bool(self.mmap_cold)),
-            (
-                "profile",
-                match &self.profile {
-                    Some(p) => JsonValue::Str(p.clone()),
-                    None => JsonValue::Null,
-                },
-            ),
         ])
     }
 }
@@ -677,9 +657,6 @@ impl ServerConfig {
                     push_engine_flag(&mut self.engine_args, "--expert-evict", None);
                 } else {
                     push_engine_flag(&mut self.engine_args, "--no-expert-evict", None);
-                }
-                if let Some(p) = &exp.profile {
-                    push_engine_flag(&mut self.engine_args, "--expert-profile", Some(p.clone()));
                 }
             }
         }
@@ -1879,7 +1856,6 @@ impl ServerConfig {
                 | "--expert-io"
                 | "--expert-min-free-mib"
                 | "--expert-min-slots"
-                | "--expert-profile"
                 | "--expert-slots"
                 | "--resident-budget-gib") => {
                     i += 1;
