@@ -2897,8 +2897,17 @@ impl StandaloneRuntime {
                         !st.k_pool.is_null() && !st.v_pool.is_null()
                     },
             );
-            q.chunk_host = std::ptr::null();
-            q.chunk_shift = 0;
+            let (chunk_host, chunk_shift) = if self.objects.kv_pool.active() && st.kv_mode == 0 {
+                let lane_idx = slot.map_or(0, |idx| idx + 1);
+                match self.objects.kv_pool.lane_chunk_table(lane_idx) {
+                    Some(tbl) => (tbl.as_ptr(), talus_mem::kv_vmm::CHUNK_SHIFT as i32),
+                    None => (std::ptr::null(), 0),
+                }
+            } else {
+                (std::ptr::null(), 0)
+            };
+            q.chunk_host = chunk_host;
+            q.chunk_shift = chunk_shift;
             out.qsa[j] = q;
         }
         Ok(out)
@@ -3176,6 +3185,15 @@ impl StandaloneRuntime {
                 })?;
             let _ = out;
         }
+        let refreshed_lay;
+        let lay = if self.objects.kv_pool.active() {
+            refreshed_lay = self
+                .build_p5_layout(slot)
+                .map_err(|e| (SessionError::Invalid, false, e))?;
+            &refreshed_lay
+        } else {
+            lay
+        };
         let dev = Self::p5_device_standalone();
         let (outcome, err) = snapshot_restore(&img, lay, &dev, None);
         if outcome != RestoreOutcome::Restored {
@@ -3824,6 +3842,12 @@ impl StandaloneRuntime {
         };
         if live_ids.len() < self.conv_cache.config().min_tokens {
             return;
+        }
+        if self.objects.kv_pool.active() {
+            let lane_idx = slot.map_or(0, |idx| idx + 1);
+            if self.objects.kv_pool.lane_held_cells(lane_idx) < live_ids.len() as u64 {
+                return;
+            }
         }
         if self.sync_stream().is_err() {
             return;

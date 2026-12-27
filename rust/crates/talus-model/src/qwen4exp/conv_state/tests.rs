@@ -501,3 +501,27 @@ fn k8v4_snapshot_and_ring_round_trip() {
         );
     }
 }
+
+#[test]
+fn each_piece_follows_paged_chunk_table() {
+    // 2 pages per chunk (`chunk_shift = 1`), 4 logical pages -> logical chunks [0, 1] mapped to
+    // physical chunks [0, 3], skipping unmapped physical chunks [1, 2].
+    let chunk_tbl = [0i32, 3i32];
+    let mut pieces = Vec::new();
+    let ok = each_piece(
+        chunk_tbl.as_ptr(),
+        1,
+        0,
+        400, // 4 pages * 100 bytes/page
+        16,  // 4 pages * 4 cells/page
+        4,
+        0,
+        400,
+        |off, done, len| {
+            pieces.push((off, done, len));
+            true
+        },
+    );
+    assert!(ok);
+    assert_eq!(pieces, vec![(0, 0, 200), (600, 200, 200)]);
+}
