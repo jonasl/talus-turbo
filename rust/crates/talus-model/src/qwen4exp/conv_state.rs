@@ -1730,5 +1730,241 @@ pub struct CheckpointMeta {
     pub host_bytes: u64,
 }
 
+const SAVED_CONV_MAGIC: &[u8; 8] = b"TQ4SCV01";
+
+fn write_u32_le(out: &mut Vec<u8>, v: u32) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+fn write_u64_le(out: &mut Vec<u8>, v: u64) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+fn write_i32_le(out: &mut Vec<u8>, v: i32) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+fn write_i64_le(out: &mut Vec<u8>, v: i64) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+fn write_bytes_len(out: &mut Vec<u8>, b: &[u8]) {
+    write_u64_le(out, b.len() as u64);
+    out.extend_from_slice(b);
+}
+
+fn write_conv_buf(out: &mut Vec<u8>, b: &ConvBuffer) {
+    write_u64_le(out, b.size as u64);
+    let _ = b.visit(0, b.size, |chunk, _| {
+        out.extend_from_slice(chunk);
+        true
+    });
+}
+
+fn write_checkpoint(out: &mut Vec<u8>, c: &Checkpoint) {
+    write_u64_le(out, c.ids.len() as u64);
+    for &id in &c.ids {
+        write_i32_le(out, id);
+    }
+    write_u64_le(out, c.imgs.len() as u64);
+    for img in &c.imgs {
+        write_i64_le(out, img.start);
+        write_u64_le(out, img.hash);
+    }
+    write_bytes_len(out, &c.gdn);
+    write_bytes_len(out, &c.ple);
+    write_bytes_len(out, &c.tails);
+    write_bytes_len(out, &c.dead);
+    write_bytes_len(out, &c.block_pos);
+    write_bytes_len(out, &c.dflash_kv);
+    write_u64_le(out, c.used);
+    out.push(u8::from(c.pinned));
+}
+
+fn read_bytes<'a>(inp: &mut &'a [u8], n: usize) -> Result<&'a [u8], String> {
+    if inp.len() < n {
+        return Err("qwen4exp saved_conversation: truncated payload".into());
+    }
+    let (head, tail) = inp.split_at(n);
+    *inp = tail;
+    Ok(head)
+}
+
+fn read_u64_le(inp: &mut &[u8]) -> Result<u64, String> {
+    let b = read_bytes(inp, 8)?;
+    Ok(u64::from_le_bytes(b.try_into().unwrap()))
+}
+
+fn read_i32_le(inp: &mut &[u8]) -> Result<i32, String> {
+    let b = read_bytes(inp, 4)?;
+    Ok(i32::from_le_bytes(b.try_into().unwrap()))
+}
+
+fn read_i64_le(inp: &mut &[u8]) -> Result<i64, String> {
+    let b = read_bytes(inp, 8)?;
+    Ok(i64::from_le_bytes(b.try_into().unwrap()))
+}
+
+fn read_vec_bytes(inp: &mut &[u8]) -> Result<Vec<u8>, String> {
+    let n = usize::try_from(read_u64_le(inp)?)
+        .map_err(|_| "qwen4exp saved_conversation: length overflow".to_string())?;
+    Ok(read_bytes(inp, n)?.to_vec())
+}
+
+fn read_conv_buf(inp: &mut &[u8]) -> Result<ConvBuffer, String> {
+    let n = usize::try_from(read_u64_le(inp)?)
+        .map_err(|_| "qwen4exp saved_conversation: buffer length overflow".to_string())?;
+    let src = read_bytes(inp, n)?;
+    let mut buf = ConvBuffer::default();
+    buf.resize(n);
+    let mut off = 0usize;
+    let _ = buf.visit_mut(0, n, |chunk, _| {
+        let len = chunk.len();
+        chunk.copy_from_slice(&src[off..off + len]);
+        off += len;
+        true
+    });
+    Ok(buf)
+}
+
+fn read_checkpoint(inp: &mut &[u8]) -> Result<Checkpoint, String> {
+    let n_ids = usize::try_from(read_u64_le(inp)?)
+        .map_err(|_| "qwen4exp saved_conversation: ids length overflow".to_string())?;
+    let mut ids = Vec::with_capacity(n_ids.min(1 << 20));
+    for _ in 0..n_ids {
+        ids.push(read_i32_le(inp)?);
+    }
+    let n_imgs = usize::try_from(read_u64_le(inp)?)
+        .map_err(|_| "qwen4exp saved_conversation: imgs length overflow".to_string())?;
+    let mut imgs = Vec::with_capacity(n_imgs.min(4096));
+    for _ in 0..n_imgs {
+        let start = read_i64_le(inp)?;
+        let hash = read_u64_le(inp)?;
+        imgs.push(ImageKey { start, hash });
+    }
+    let gdn = read_vec_bytes(inp)?;
+    let ple = read_vec_bytes(inp)?;
+    let tails = read_vec_bytes(inp)?;
+    let dead = read_vec_bytes(inp)?;
+    let block_pos = read_vec_bytes(inp)?;
+    let dflash_kv = read_vec_bytes(inp)?;
+    let used = read_u64_le(inp)?;
+    let pinned = read_bytes(inp, 1)?[0] != 0;
+    Ok(Checkpoint {
+        ids,
+        imgs,
+        gdn,
+        ple,
+        tails,
+        dead,
+        block_pos,
+        dflash_kv,
+        used,
+        pinned,
+    })
+}
+
+/// Encodes an in-memory [`SavedConversation`] into a flat byte buffer for `TieredConvCache` disk
+/// spillover (never called on the RAM-only park hot path).
+pub fn encode_saved_conversation(s: &SavedConversation) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(s.bytes().saturating_add(4096));
+    out.extend_from_slice(SAVED_CONV_MAGIC);
+    for &g in &s.geometry {
+        write_i64_le(&mut out, g);
+    }
+    write_i64_le(&mut out, s.layer_lo);
+    write_i64_le(&mut out, s.layer_hi);
+    out.push(u8::from(s.cvec));
+    write_checkpoint(&mut out, &s.live);
+    write_u32_le(
+        &mut out,
+        u32::try_from(s.checkpoints.len())
+            .map_err(|_| "qwen4exp saved_conversation: too many checkpoints".to_string())?,
+    );
+    for ck in &s.checkpoints {
+        write_checkpoint(&mut out, ck);
+    }
+    write_u32_le(
+        &mut out,
+        u32::try_from(s.kv.len())
+            .map_err(|_| "qwen4exp saved_conversation: too many kv layers".to_string())?,
+    );
+    for kv in &s.kv {
+        write_i32_le(&mut out, kv.format);
+        write_i64_le(&mut out, kv.cells);
+        write_i64_le(&mut out, kv.heads);
+        write_i64_le(&mut out, kv.head_dim);
+        write_i64_le(&mut out, kv.page_size);
+        write_i64_le(&mut out, kv.pooled_rows);
+        write_i64_le(&mut out, kv.idx_dim);
+        write_conv_buf(&mut out, &kv.k);
+        write_conv_buf(&mut out, &kv.v);
+        write_conv_buf(&mut out, &kv.k_scale);
+        write_conv_buf(&mut out, &kv.v_scale);
+        write_conv_buf(&mut out, &kv.pooled);
+    }
+    Ok(out)
+}
+
+/// Decodes a [`SavedConversation`] previously produced by [`encode_saved_conversation`].
+pub fn decode_saved_conversation(mut inp: &[u8]) -> Result<SavedConversation, String> {
+    let magic = read_bytes(&mut inp, 8)?;
+    if magic != SAVED_CONV_MAGIC {
+        return Err("qwen4exp saved_conversation: bad magic".into());
+    }
+    let mut geometry = [0i64; 18];
+    for g in &mut geometry {
+        *g = read_i64_le(&mut inp)?;
+    }
+    let layer_lo = read_i64_le(&mut inp)?;
+    let layer_hi = read_i64_le(&mut inp)?;
+    let cvec = read_bytes(&mut inp, 1)?[0] != 0;
+    let live = read_checkpoint(&mut inp)?;
+    let n_ck = u32::from_le_bytes(read_bytes(&mut inp, 4)?.try_into().unwrap()) as usize;
+    let mut checkpoints = Vec::with_capacity(n_ck.min(1024));
+    for _ in 0..n_ck {
+        checkpoints.push(read_checkpoint(&mut inp)?);
+    }
+    let n_kv = u32::from_le_bytes(read_bytes(&mut inp, 4)?.try_into().unwrap()) as usize;
+    let mut kv = Vec::with_capacity(n_kv.min(256));
+    for _ in 0..n_kv {
+        let format = read_i32_le(&mut inp)?;
+        let cells = read_i64_le(&mut inp)?;
+        let heads = read_i64_le(&mut inp)?;
+        let head_dim = read_i64_le(&mut inp)?;
+        let page_size = read_i64_le(&mut inp)?;
+        let pooled_rows = read_i64_le(&mut inp)?;
+        let idx_dim = read_i64_le(&mut inp)?;
+        let k = read_conv_buf(&mut inp)?;
+        let v = read_conv_buf(&mut inp)?;
+        let k_scale = read_conv_buf(&mut inp)?;
+        let v_scale = read_conv_buf(&mut inp)?;
+        let pooled = read_conv_buf(&mut inp)?;
+        kv.push(ConvKv {
+            format,
+            cells,
+            heads,
+            head_dim,
+            page_size,
+            pooled_rows,
+            idx_dim,
+            k,
+            v,
+            k_scale,
+            v_scale,
+            pooled,
+        });
+    }
+    Ok(SavedConversation {
+        geometry,
+        layer_lo,
+        layer_hi,
+        live,
+        checkpoints,
+        kv,
+        cvec,
+    })
+}
+
 #[cfg(test)]
 mod tests;

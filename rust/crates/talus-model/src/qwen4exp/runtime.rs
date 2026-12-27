@@ -336,7 +336,7 @@ pub struct StandaloneRuntime {
     /// Unified KV lifecycle, budget, pressure-eviction, and telemetry ledger driving `objects.kv_pool`.
     pub kv_ledger: talus_mem::KvPoolLedger,
     /// Unified RAM+disk+async conversation cache wired into `ShedClass::PromptCacheRam`.
-    pub conv_cache: talus_state::TieredConvCache<Vec<u8>>,
+    pub conv_cache: talus_state::TieredConvCache<super::conv_state::SavedConversation>,
     pub window_io: MappedWindowIo,
     pub d_res: Option<DeviceBuf<i32>>,
     pub slot_off_d: Option<DeviceBuf<u64>>,
@@ -602,8 +602,8 @@ impl StandaloneRuntime {
         let conv_cache = talus_state::TieredConvCache::from_cli_config(
             &plan.opts.conv_cache_config,
             cc_ident,
-            std::sync::Arc::new(|p: &Vec<u8>| Ok(p.clone())),
-            std::sync::Arc::new(|b: &[u8]| Ok(b.to_vec())),
+            std::sync::Arc::new(super::conv_state::encode_saved_conversation),
+            std::sync::Arc::new(super::conv_state::decode_saved_conversation),
         );
         Ok(Self {
             device,
@@ -3096,7 +3096,7 @@ impl StandaloneRuntime {
         slot: Option<usize>,
     ) -> Result<(usize, f64), (super::conv_state::file::SessionError, bool, String)> {
         use super::conv_state::file::{session_file_read, SessionError, SessionStatus};
-        use super::conv_state::{session_read_limits, snapshot_restore, RestoreOutcome};
+        use super::conv_state::session_read_limits;
         let t0 = std::time::Instant::now();
         if path.is_empty() {
             return Err((SessionError::Invalid, false, "missing path".into()));
@@ -3115,6 +3115,22 @@ impl StandaloneRuntime {
         let mut st = SessionStatus::default();
         let (img, _file_bytes) = session_file_read(path, &id, &mut lim, &mut st)
             .map_err(|e| (st.error, st.published, e))?;
+        let n_tokens = self.restore_saved_conversation_with_layout(img, &lay, slot)?;
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        Ok((n_tokens, ms))
+    }
+
+    /// Restores an in-memory [`super::conv_state::SavedConversation`] into `slot` using an
+    /// already-computed [`super::conv_state::P5Layout`], reserving KV pool capacity and updating
+    /// lane metadata without any filesystem round-trip.
+    fn restore_saved_conversation_with_layout(
+        &mut self,
+        img: super::conv_state::SavedConversation,
+        lay: &super::conv_state::P5Layout,
+        slot: Option<usize>,
+    ) -> Result<usize, (super::conv_state::file::SessionError, bool, String)> {
+        use super::conv_state::file::SessionError;
+        use super::conv_state::{snapshot_restore, RestoreOutcome};
         let n_tokens = img.live.ids.len();
         if self.objects.kv_pool.active() {
             let lane_idx = match slot {
@@ -3144,7 +3160,7 @@ impl StandaloneRuntime {
             let _ = out;
         }
         let dev = Self::p5_device_standalone();
-        let (outcome, err) = snapshot_restore(&img, &lay, &dev, None);
+        let (outcome, err) = snapshot_restore(&img, lay, &dev, None);
         if outcome != RestoreOutcome::Restored {
             let kind = match outcome {
                 RestoreOutcome::Invalid => SessionError::Invalid,
@@ -3180,8 +3196,7 @@ impl StandaloneRuntime {
                 }
             }
         }
-        let ms = t0.elapsed().as_secs_f64() * 1000.0;
-        Ok((n_tokens, ms))
+        Ok(n_tokens)
     }
 
     /// Save an in-RAM [`super::conv_state::Checkpoint`] (GDN + PLE + QSA tails/dead/block_pos)
@@ -3776,9 +3791,10 @@ impl StandaloneRuntime {
         Ok(0)
     }
 
-    /// Parks `slot`'s live session into the unified [`talus_state::TieredConvCache`] via the
-    /// existing `STRSESS\x01` container codec when `conv_cache` is enabled.
+    /// Parks `slot`'s live session directly into the unified [`talus_state::TieredConvCache`] via
+    /// in-memory [`super::conv_state::snapshot_save`] (pure D2H copy, zero `/tmp` file I/O).
     fn try_park_slot_to_conv_cache(&mut self, slot: Option<usize>) {
+        use super::conv_state::{snapshot_save, ConvView, KvReuse};
         if !self.conv_cache.enabled() {
             return;
         }
@@ -3792,26 +3808,32 @@ impl StandaloneRuntime {
         if live_ids.len() < self.conv_cache.config().min_tokens {
             return;
         }
-        let tmp = std::env::temp_dir().join(format!(
-            "talus-q4-park-{}-{}.strsess",
-            std::process::id(),
-            slot.map_or(0, |s| s + 1)
-        ));
-        let tmp_str = tmp.to_string_lossy().into_owned();
-        if self.save_session_file(&tmp_str, slot).is_err() {
-            let _ = std::fs::remove_file(&tmp);
+        if self.sync_stream().is_err() {
             return;
         }
-        let raw = std::fs::read(&tmp);
-        let _ = std::fs::remove_file(&tmp);
-        let Ok(bytes) = raw else {
+        let Ok(lay) = self.build_p5_layout(slot) else {
             return;
         };
-        let payload_bytes = bytes.len();
+        let dev = Self::p5_device_standalone();
+        let view = ConvView {
+            ids: &live_ids,
+            images: &[],
+            checkpoints: &[],
+            cvec: false,
+        };
+        let mut reused = 0usize;
+        let Ok(saved) = snapshot_save(&view, &lay, &dev, None, KvReuse::default(), &mut reused)
+        else {
+            return;
+        };
+        let payload_bytes = saved.bytes();
+        if !self.conv_cache.eligible(live_ids.len(), payload_bytes) {
+            return;
+        }
         let entry = talus_state::ParkedEntry {
             tokens: live_ids,
             img_keys: Vec::new(),
-            payload: bytes,
+            payload: saved,
             payload_bytes,
             pinned,
             last_used: 0,
@@ -3821,38 +3843,27 @@ impl StandaloneRuntime {
     }
 
     /// Searches `self.conv_cache` (RAM then `DiskCache`) for a strict prefix match of `prompt`
-    /// and restores it into `slot` via the existing `STRSESS\x01` reader.
+    /// and restores it directly into `slot` via in-memory [`super::conv_state::snapshot_restore`].
     fn try_restore_slot_from_conv_cache(&mut self, slot: Option<usize>, prompt: &[i64]) -> usize {
         if (!self.conv_cache.enabled() && !self.conv_cache.disk_enabled()) || prompt.len() < 2 {
             return 0;
         }
         let prompt_i32: Vec<i32> = prompt.iter().map(|&t| t as i32).collect();
         let prefix_limit = prompt_i32.len().saturating_sub(1);
-        let Some((tokens, _keys, bytes, _from_disk)) =
+        let Some((_tokens, _keys, img, _from_disk)) =
             self.conv_cache
                 .find_and_restore_tiered(&prompt_i32[..prefix_limit], None, |n| n > 0)
         else {
             return 0;
         };
-        let tmp = std::env::temp_dir().join(format!(
-            "talus-q4-rest-{}-{}.strsess",
-            std::process::id(),
-            slot.map_or(0, |s| s + 1)
-        ));
-        let tmp_str = tmp.to_string_lossy().into_owned();
-        if std::fs::write(&tmp, &bytes).is_err() {
-            let _ = std::fs::remove_file(&tmp);
+        if self.sync_stream().is_err() {
             return 0;
         }
-        let res = self.restore_session_file(&tmp_str, slot);
-        let _ = std::fs::remove_file(&tmp);
-        match res {
-            Ok((n_tokens, _ms)) => {
-                let _ = tokens;
-                n_tokens
-            }
-            Err(_) => 0,
-        }
+        let Ok(lay) = self.build_p5_layout(slot) else {
+            return 0;
+        };
+        self.restore_saved_conversation_with_layout(img, &lay, slot)
+            .unwrap_or(0)
     }
 
     /// Return a compact `CKPT` metadata summary for `slot` (`None` = main session).
@@ -6327,6 +6338,20 @@ impl OwnedBSlot {
         self.active && self.prompt_pos < self.prompt.len()
     }
 
+    /// Completes the first-token state transition for an exact-KV-hit slot (`exact_pred = Some(tok)`),
+    /// clearing `exact_pred` so the slot is eligible for batched multi-slot decode and seeding
+    /// `last_tok` / `recent` / `lookup` / `copy_proposer` / `need_solo_exact_df`.
+    pub fn finish_exact_hit(&mut self, tok: i32, max_new: usize) {
+        self.exact_pred = None;
+        self.last_tok = tok;
+        self.need_solo_exact_df = self.pic_rows.is_none() && max_new > 1;
+        self.produced = 1;
+        self.first_emitted = true;
+        self.recent.push(tok);
+        self.lookup.push(tok);
+        self.copy_proposer.push(tok);
+    }
+
     pub fn is_eos(&self, tok: i32) -> bool {
         !self.ignore_eos
             && (tok == 248_044 || tok == 248_046 || self.samp.stop_tokens.contains(&tok))
@@ -8490,17 +8515,9 @@ impl talus_sched::EngineCore for Qwen4Core<'_> {
 
         // Exact-hit prompt: skip prefill entirely and return the cached first token.
         if let Some(tok) = slot.exact_tok.take() {
-            slot.state.bslot.exact_pred = None;
-            slot.state.bslot.last_tok = tok;
+            slot.state.bslot.finish_exact_hit(tok, slot.max_new);
             slot.state.from_exact_hit = true;
-            slot.state.bslot.need_solo_exact_df =
-                slot.state.bslot.pic_rows.is_none() && slot.max_new > 1;
             let hit_eos = slot.state.bslot.is_eos(tok);
-            slot.state.bslot.produced = 1;
-            slot.state.bslot.first_emitted = true;
-            slot.state.bslot.recent.push(tok);
-            slot.state.bslot.lookup.push(tok);
-            slot.state.bslot.copy_proposer.push(tok);
             return Ok(talus_sched::PrefillChunkOutcome {
                 consumed: 0,
                 compute_ms: slot.admit_t0.elapsed().as_secs_f64() * 1000.0,
@@ -8790,7 +8807,16 @@ impl talus_sched::EngineCore for Qwen4Core<'_> {
                 eprintln!("talus-qwen4exp: save_lane_checkpoint warn: {e}");
             }
         }
-        if !cont {
+        // Exact-hit batch slots fast-flushed by `BatchedEngineDriver`'s coalescing path skip
+        // `prefill_chunk()`, so finish the exact-hit state transition here before decode begins.
+        if let Some(tok) = slot.state.bslot.exact_pred.take() {
+            slot.state.bslot.finish_exact_hit(tok, slot.max_new);
+            slot.state.from_exact_hit = true;
+        }
+        if !cont || slot.state.from_exact_hit {
+            // Exact-hit slots defer `draft_solo_exact` via `need_solo_exact_df` to
+            // `step_single_slot_decode()` so coalesced batch slots can enter
+            // `step_batched_decode_if_eligible()` directly without redundant solo drafting.
             return Ok(());
         }
         let max_t = self.max_t;
@@ -8842,34 +8868,18 @@ impl talus_sched::EngineCore for Qwen4Core<'_> {
                 let min_p = self.rt.plan.opts.spec_min_p as f32;
                 let cs = self.rt.stream.raw().cast();
                 let tok = bslot.last_tok;
-                let res = if slot.state.from_exact_hit {
-                    unsafe {
-                        super::dflash::draft_solo_exact(
-                            df_key,
-                            slot.prompt.len() as i64,
-                            tok,
-                            k_want,
-                            min_p,
-                            &mut df_out,
-                            None,
-                            out_hq_ptr,
-                            cs,
-                        )
-                    }
-                } else {
-                    unsafe {
-                        super::dflash::draft_solo_after_prefill(
-                            df_key,
-                            i64::from(bslot.pos),
-                            tok,
-                            k_want,
-                            min_p,
-                            &mut df_out,
-                            None,
-                            out_hq_ptr,
-                            cs,
-                        )
-                    }
+                let res = unsafe {
+                    super::dflash::draft_solo_after_prefill(
+                        df_key,
+                        i64::from(bslot.pos),
+                        tok,
+                        k_want,
+                        min_p,
+                        &mut df_out,
+                        None,
+                        out_hq_ptr,
+                        cs,
+                    )
                 };
                 if let Ok(Some(nd)) = res {
                     if !planned_copy && nd > 0 {
@@ -9755,6 +9765,111 @@ mod tests {
         batch.slots[1].prompt_pos = 2;
         assert_eq!(batch.pick_next_active_decoder(), Some(Some(1)));
         assert_eq!(batch.pick_next_active_decoder(), Some(None));
+    }
+
+    #[test]
+    fn finish_exact_hit_clears_exact_pred_and_seeds_first_token_for_batched_decode() {
+        let mut batch = OwnedBatchState::new(4);
+        let samp = talus_spec::sampling::SampCfg {
+            temp: 0.0,
+            ..Default::default()
+        };
+        for idx in 0..2 {
+            let prompt = vec![10, 20, 30];
+            batch.slots[idx].admit(
+                prompt.clone(),
+                prompt.len(),
+                64,
+                samp.clone(),
+                vec![],
+                false,
+            );
+            batch.slots[idx].exact_pred = Some(100 + idx as i32);
+            // Simulate BatchedEngineDriver fast-flushing an exact-hit batch slot without
+            // calling `prefill_chunk()`, then invoking `after_first_token()`.
+            if let Some(tok) = batch.slots[idx].exact_pred.take() {
+                batch.slots[idx].finish_exact_hit(tok, 64);
+            }
+            let s = &batch.slots[idx];
+            assert!(s.exact_pred.is_none());
+            assert_eq!(s.last_tok, 100 + idx as i32);
+            assert_eq!(s.produced, 1);
+            assert!(s.first_emitted);
+            assert!(s.need_solo_exact_df);
+            assert_eq!(s.recent.last().copied(), Some(100 + idx as i32));
+            assert!(
+                s.active
+                    && !s.is_prefilling()
+                    && !s.stop_requested
+                    && s.first_emitted
+                    && s.exact_pred.is_none()
+                    && s.samp.is_greedy()
+                    && !s.samp.has_penalties(&s.recent)
+                    && s.bias.is_empty()
+                    && s.grammar_matcher.is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn saved_conversation_codec_round_trips() {
+        use super::super::conv_state::{
+            decode_saved_conversation, encode_saved_conversation, Checkpoint, ConvBuffer, ConvKv,
+            ImageKey, SavedConversation,
+        };
+        let mut k = ConvBuffer::default();
+        k.resize(5);
+        k.visit_mut(0, 5, |chunk, _| {
+            chunk.copy_from_slice(&[1, 2, 3, 4, 5]);
+            true
+        });
+        let mut v = ConvBuffer::default();
+        v.resize(3);
+        v.visit_mut(0, 3, |chunk, _| {
+            chunk.copy_from_slice(&[9, 8, 7]);
+            true
+        });
+        let orig = SavedConversation {
+            geometry: [
+                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18,
+            ],
+            layer_lo: 0,
+            layer_hi: 40,
+            live: Checkpoint {
+                ids: vec![11, 22, 33],
+                imgs: vec![ImageKey {
+                    start: 1,
+                    hash: 0xdeadbeef,
+                }],
+                gdn: vec![0xaa, 0xbb],
+                ple: vec![0xcc],
+                tails: vec![0xdd],
+                dead: vec![0xee],
+                block_pos: vec![0xff],
+                dflash_kv: vec![1, 2],
+                used: 42,
+                pinned: true,
+            },
+            checkpoints: vec![],
+            kv: vec![ConvKv {
+                format: 1,
+                cells: 64,
+                heads: 4,
+                head_dim: 256,
+                page_size: 16,
+                pooled_rows: 2,
+                idx_dim: 128,
+                k,
+                v,
+                k_scale: ConvBuffer::default(),
+                v_scale: ConvBuffer::default(),
+                pooled: ConvBuffer::default(),
+            }],
+            cvec: true,
+        };
+        let enc = encode_saved_conversation(&orig).expect("encode");
+        let dec = decode_saved_conversation(&enc).expect("decode");
+        assert_eq!(dec, orig);
     }
 
     #[test]
