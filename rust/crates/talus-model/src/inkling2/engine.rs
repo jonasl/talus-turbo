@@ -732,6 +732,7 @@ struct Fv51NpuState {
     moe_max_exp_override: Option<usize>,
     moe_dn_max_exp_override: Option<usize>,
     n_experts: usize,
+    chunk_active: std::sync::atomic::AtomicBool,
 }
 
 unsafe impl Send for Fv51NpuState {}
@@ -841,6 +842,7 @@ impl Fv51NpuState {
             moe_max_exp_override,
             moe_dn_max_exp_override,
             n_experts,
+            chunk_active: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -874,14 +876,64 @@ impl Fv51NpuState {
         unsafe { (tki.tki_fv51_npu_healthy)(self.ctx) != 0 }
     }
 
-    fn ready_for_moe(&self, tki: &Tki) -> bool {
-        if !self.healthy(tki) {
-            return false;
+    fn begin_chunk_lease(
+        &self,
+        tki: &Tki,
+        t_len: usize,
+    ) -> Option<talus_kernels::npu::NpuChunkLease> {
+        use std::sync::atomic::Ordering;
+        let min_t = self.attn_min_t.min(self.moe_min_t);
+        if t_len < min_t || !self.healthy(tki) {
+            self.chunk_active.store(false, Ordering::Relaxed);
+            return None;
         }
-        self.inner
+        let lease = self
+            .inner
             .lock()
-            .map(|st| st.contention.allow())
-            .unwrap_or(true)
+            .ok()
+            .and_then(|mut st| st.contention.try_acquire_chunk_lease())?;
+        self.chunk_active.store(true, Ordering::Relaxed);
+        Some(lease)
+    }
+
+    fn end_chunk_lease(
+        &self,
+        tki: &Tki,
+        lease: Option<talus_kernels::npu::NpuChunkLease>,
+        pos0: usize,
+        t_len: usize,
+    ) {
+        use std::sync::atomic::Ordering;
+        self.chunk_active.store(false, Ordering::Relaxed);
+        let Some(lease) = lease else {
+            return;
+        };
+        drop(lease);
+        let still_healthy = self.healthy(tki);
+        let (mut submits, mut waits, mut slices, mut npu_wait_us, mut host_wait_us) =
+            (0u64, 0u64, 0u64, 0u64, 0u64);
+        unsafe {
+            (tki.tki_fv51_npu_get_stats)(
+                self.ctx,
+                &mut submits,
+                &mut waits,
+                &mut slices,
+                &mut npu_wait_us,
+                &mut host_wait_us,
+            );
+        }
+        if let Ok(mut st) = self.inner.lock() {
+            st.contention.mark_chunk_done();
+            if !still_healthy {
+                eprintln!(
+                    "talus-fv51-npu: NPU became unhealthy during prefill chunk (pos0={pos0}, T={t_len}); affected visit(s) fell back to GPU seamlessly"
+                );
+                st.contention
+                    .trip_cooldown("npu unhealthy during prefill chunk");
+            } else {
+                st.contention.observe(slices, npu_wait_us);
+            }
+        }
     }
 
     fn check_contention(&self, tki: &Tki) {
@@ -898,8 +950,19 @@ impl Fv51NpuState {
             );
         }
         if let Ok(mut st) = self.inner.lock() {
-            st.contention.observe(slices, npu_wait_us);
+            if st.contention.observe(slices, npu_wait_us).is_some() {
+                self.chunk_active
+                    .store(false, std::sync::atomic::Ordering::Relaxed);
+            }
         }
+    }
+
+    fn ready(&self, tki: &Tki) -> bool {
+        self.chunk_active.load(std::sync::atomic::Ordering::Relaxed) && self.healthy(tki)
+    }
+
+    fn ready_for_moe(&self, tki: &Tki) -> bool {
+        self.ready(tki)
     }
 
     fn pick_pad_m(&self, tki: &Tki, n_tok: usize, k_dim: i32) -> Option<i32> {
@@ -2115,7 +2178,10 @@ impl Inkling2Engine {
             )?;
         }
 
-        let npu_was_healthy = self.fv51_npu.as_ref().is_some_and(|n| n.healthy(&self.tki));
+        let npu_lease = self
+            .fv51_npu
+            .as_ref()
+            .and_then(|n| n.begin_chunk_lease(&self.tki, t_len));
         let mut yield_ctx = on_yield.and_then(|cb| {
             let sess = yield_planner.begin_chunk(t_len, meta.n_visits, has_decoders, decode_share);
             sess.is_enabled().then(|| VisitYieldCtx {
@@ -2128,7 +2194,7 @@ impl Inkling2Engine {
                 on_yield: cb,
             })
         });
-        self.run_48_visits(
+        let visits_res = self.run_48_visits(
             &[slot],
             Some((slot, pos0)),
             t_len,
@@ -2138,7 +2204,13 @@ impl Inkling2Engine {
             vision_overrides,
             &mut on_visit,
             yield_ctx.as_mut(),
-        )?;
+        );
+        if let Err(e) = visits_res {
+            if let Some(ref npu) = self.fv51_npu {
+                npu.end_chunk_lease(&self.tki, npu_lease, pos0, t_len);
+            }
+            return Err(e);
+        }
         let (decode_ms, unyielded_tail_ms, yields_done) = match yield_ctx {
             Some(ctx) => {
                 let tail_ms = (ctx.sess.yields_done() > 0)
@@ -2151,49 +2223,46 @@ impl Inkling2Engine {
         self.sessions[slot].n_seen = end_pos;
         self.sessions[slot].seen_tokens.extend_from_slice(tokens);
 
-        if let Some(ref ds) = self.dspark {
-            let taps = [
-                self.sc.taps[0].as_ptr() as *const f32,
-                self.sc.taps[1].as_ptr() as *const f32,
-                self.sc.taps[2].as_ptr() as *const f32,
-                self.sc.taps[3].as_ptr() as *const f32,
-            ];
-            ds.ingest_taps(slot, taps, &pos_host, &self.tki, &self.backend, self.stream)?;
-        }
+        let tail_res = (|| -> Result<Option<Vec<f32>>> {
+            if let Some(ref ds) = self.dspark {
+                let taps = [
+                    self.sc.taps[0].as_ptr() as *const f32,
+                    self.sc.taps[1].as_ptr() as *const f32,
+                    self.sc.taps[2].as_ptr() as *const f32,
+                    self.sc.taps[3].as_ptr() as *const f32,
+                ];
+                ds.ingest_taps(slot, taps, &pos_host, &self.tki, &self.backend, self.stream)?;
+            }
 
-        let out = if want_logits {
-            let v_u = meta.vocab_unpadded;
-            let mut out = vec![0.0f32; v_u];
-            unsafe {
-                hip_ok(
-                    hipMemcpyAsync(
-                        out.as_mut_ptr() as *mut c_void,
-                        self.sc.logits.as_ptr(),
-                        v_u * 4,
-                        hipMemcpyDeviceToHost,
-                        self.stream,
-                    ),
-                    "d2h logits",
-                )?;
-                hip_ok(hipStreamSynchronize(self.stream), "sync prefill logits")?;
+            if want_logits {
+                let v_u = meta.vocab_unpadded;
+                let mut out = vec![0.0f32; v_u];
+                unsafe {
+                    hip_ok(
+                        hipMemcpyAsync(
+                            out.as_mut_ptr() as *mut c_void,
+                            self.sc.logits.as_ptr(),
+                            v_u * 4,
+                            hipMemcpyDeviceToHost,
+                            self.stream,
+                        ),
+                        "d2h logits",
+                    )?;
+                    hip_ok(hipStreamSynchronize(self.stream), "sync prefill logits")?;
+                }
+                Ok(Some(out))
+            } else {
+                unsafe {
+                    hip_ok(hipStreamSynchronize(self.stream), "sync prefill chunk")?;
+                }
+                Ok(None)
             }
-            Some(out)
-        } else {
-            unsafe {
-                hip_ok(hipStreamSynchronize(self.stream), "sync prefill chunk")?;
-            }
-            None
-        };
+        })();
 
         if let Some(ref npu) = self.fv51_npu {
-            if npu_was_healthy && !npu.healthy(&self.tki) {
-                eprintln!(
-                    "talus-fv51-npu: NPU became unhealthy during prefill chunk (pos0={pos0}, T={t_len}); affected visit(s) fell back to GPU seamlessly"
-                );
-            } else if npu_was_healthy {
-                npu.check_contention(&self.tki);
-            }
+            npu.end_chunk_lease(&self.tki, npu_lease, pos0, t_len);
         }
+        let out = tail_res?;
 
         Ok(Inkling2PrefillOutcome {
             logits: out,
@@ -4220,7 +4289,7 @@ impl Inkling2Engine {
                                 if let Some(ref npu) = eng.fv51_npu {
                                     if npu.attn_og_on
                                         && n_tok >= npu.attn_min_t
-                                        && npu.healthy(&eng.tki)
+                                        && npu.ready(&eng.tki)
                                     {
                                         if let Some(pad_m) =
                                             npu.pick_pad_m(&eng.tki, n_tok, d as i32)
@@ -4942,7 +5011,7 @@ impl Inkling2Engine {
                                 if let Some(ref npu) = eng.fv51_npu {
                                     if npu.attn_o_on
                                         && n_tok >= npu.attn_min_t
-                                        && npu.healthy(&eng.tki)
+                                        && npu.ready(&eng.tki)
                                     {
                                         if let Some(pad_m) =
                                             npu.pick_pad_m(&eng.tki, n_tok, meta.q_dim() as i32)

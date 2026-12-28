@@ -212,6 +212,17 @@ impl Default for NemochonkOptions {
     }
 }
 
+/// Scalar pre-chunk state saved alongside `pf_npu_gdp_shadow` for exact GPU replay if an
+/// async NPU prefill chunk fails mid-flight (e.g. external NPU contention TDR timeout).
+#[derive(Clone, Copy)]
+struct PrefillChunkRollback {
+    pos: usize,
+    live_len: usize,
+    mtp_kv_start: usize,
+    vision_cursor: usize,
+    mtp_vision_cursor: usize,
+}
+
 /// Optional XDNA2 NPU prefill state holding pre-encoded weight BOs and reusable A/C tile buffers.
 struct NpuPrefillState {
     ctx: *mut c_void,
@@ -232,6 +243,7 @@ struct NpuPrefillState {
     layer_up_shexp_b: Vec<Option<[i32; 4]>>,
     layer_down_shexp_b: Vec<Option<[i32; 3]>>,
     contention: std::sync::Mutex<talus_kernels::npu::NpuContentionGuard>,
+    chunk_active: std::sync::atomic::AtomicBool,
 }
 
 impl NpuPrefillState {
@@ -499,25 +511,61 @@ impl NpuPrefillState {
                 5000,
                 16,
             )),
+            chunk_active: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
-    fn check_contention(&self, tkn: &Tkn) {
+    fn begin_chunk_lease(&self, tkn: &Tkn, t: usize) -> Option<talus_kernels::npu::NpuChunkLease> {
+        use std::sync::atomic::Ordering;
+        if t < 128 || unsafe { (tkn.npu_healthy)(self.ctx) } == 0 {
+            self.chunk_active.store(false, Ordering::Relaxed);
+            return None;
+        }
+        let lease = self
+            .contention
+            .lock()
+            .ok()
+            .and_then(|mut g| g.try_acquire_chunk_lease())?;
+        unsafe {
+            let _ = (tkn.npu_begin_chunk_check)(self.ctx);
+        }
+        self.chunk_active.store(true, Ordering::Relaxed);
+        Some(lease)
+    }
+
+    fn end_chunk_lease(
+        &self,
+        tkn: &Tkn,
+        lease: Option<talus_kernels::npu::NpuChunkLease>,
+    ) -> c_int {
+        use std::sync::atomic::Ordering;
+        self.chunk_active.store(false, Ordering::Relaxed);
+        let Some(lease) = lease else {
+            return 0;
+        };
+        let rc = unsafe { (tkn.npu_end_chunk_check)(self.ctx) };
+        drop(lease);
         let mut st = TknNpuStats::default();
         unsafe {
             (tkn.npu_get_stats)(self.ctx, &mut st);
         }
         if let Ok(mut g) = self.contention.lock() {
-            g.observe(st.slices_run, st.npu_wait_us_total as u64);
+            g.mark_chunk_done();
+            if rc != 0 {
+                g.trip_cooldown(&format!("async chunk failed rc={rc}"));
+            } else {
+                g.observe(st.slices_run, st.npu_wait_us_total as u64);
+            }
         }
+        rc
     }
 
     #[inline]
     fn pad_m_for(&self, tkn: &Tkn, t: usize, k: usize) -> Option<usize> {
-        if t < 128 || unsafe { (tkn.npu_healthy)(self.ctx) } == 0 {
-            return None;
-        }
-        if !self.contention.lock().map(|g| g.allow()).unwrap_or(true) {
+        if t < 128
+            || !self.chunk_active.load(std::sync::atomic::Ordering::Relaxed)
+            || unsafe { (tkn.npu_healthy)(self.ctx) } == 0
+        {
             return None;
         }
         let m = [256usize, 512, 1024, 2048]
@@ -1022,6 +1070,8 @@ pub struct NemochonkEngine {
     guard_active: bool,
     /// Lazily-allocated GPU shadow buffer for GDP state rollback on rare speculative decode misses.
     gdp_shadow: DevBuf,
+    /// Separate lazily-allocated GPU shadow buffer for pre-chunk GDP/MTP rollback on NPU failure.
+    pf_npu_gdp_shadow: DevBuf,
     active_session: usize,
     /// Sessions that must not be released by shared-pool pressure eviction.  The serve loop
     /// refreshes this set from its active decode/prefill/vision state before every quantum.
@@ -2018,6 +2068,7 @@ impl NemochonkEngine {
             expert_cache_cfg,
             guard_active: false,
             gdp_shadow: DevBuf::empty(),
+            pf_npu_gdp_shadow: DevBuf::empty(),
             active_session: 0,
             pressure_protected: Vec::new(),
             pressure_eviction_enabled: false,
@@ -2824,6 +2875,142 @@ impl NemochonkEngine {
                 off += sb;
             }
         }
+        Ok(())
+    }
+
+    /// Saves `session`'s GDP recurrent states, `mtp_pending_h`, and scalar cursors into
+    /// `self.pf_npu_gdp_shadow` (isolated from `self.gdp_shadow` used by interleaved decode yields)
+    /// so a mid-chunk NPU timeout/corruption can roll back and replay the chunk cleanly on GPU.
+    fn save_prefill_chunk_rollback(&mut self, session: usize) -> Result<PrefillChunkRollback> {
+        let sess = &self.sessions[session];
+        let rb = PrefillChunkRollback {
+            pos: sess.pos,
+            live_len: sess.live_tokens.len(),
+            mtp_kv_start: sess.mtp_kv_start,
+            vision_cursor: self.vision_cursor,
+            mtp_vision_cursor: self.mtp_vision_cursor,
+        };
+        let gdp_b: usize = sess
+            .gdp
+            .iter()
+            .map(|g| g.conv_state.bytes() + g.ssm_state.bytes())
+            .sum();
+        let mtp_b = sess.mtp_pending_h.bytes();
+        let total_b = gdp_b + mtp_b;
+        if total_b == 0 {
+            return Ok(rb);
+        }
+        if self.pf_npu_gdp_shadow.bytes() < total_b {
+            self.pf_npu_gdp_shadow = DevBuf::alloc(total_b)?;
+        }
+        let mut off = 0usize;
+        let base = self.pf_npu_gdp_shadow.as_mut_ptr() as *mut u8;
+        for g in &self.sessions[session].gdp {
+            let cb = g.conv_state.bytes();
+            ckh(
+                unsafe {
+                    hip_sys::hipMemcpyAsync(
+                        base.add(off) as *mut c_void,
+                        g.conv_state.as_ptr(),
+                        cb,
+                        hip_sys::hipMemcpyKind::hipMemcpyDeviceToDevice,
+                        self.stream,
+                    )
+                },
+                "pf npu shadow save conv D2D",
+            )?;
+            off += cb;
+            let sb = g.ssm_state.bytes();
+            ckh(
+                unsafe {
+                    hip_sys::hipMemcpyAsync(
+                        base.add(off) as *mut c_void,
+                        g.ssm_state.as_ptr(),
+                        sb,
+                        hip_sys::hipMemcpyKind::hipMemcpyDeviceToDevice,
+                        self.stream,
+                    )
+                },
+                "pf npu shadow save ssm D2D",
+            )?;
+            off += sb;
+        }
+        if mtp_b > 0 {
+            ckh(
+                unsafe {
+                    hip_sys::hipMemcpyAsync(
+                        base.add(off) as *mut c_void,
+                        self.sessions[session].mtp_pending_h.as_ptr(),
+                        mtp_b,
+                        hip_sys::hipMemcpyKind::hipMemcpyDeviceToDevice,
+                        self.stream,
+                    )
+                },
+                "pf npu shadow save mtp_pending_h D2D",
+            )?;
+        }
+        Ok(rb)
+    }
+
+    /// Restores `session`'s pre-chunk state saved by [`Self::save_prefill_chunk_rollback`].
+    fn restore_prefill_chunk_rollback(
+        &mut self,
+        session: usize,
+        rb: &PrefillChunkRollback,
+    ) -> Result<()> {
+        let mut off = 0usize;
+        let base = self.pf_npu_gdp_shadow.as_ptr() as *const u8;
+        for g in &mut self.sessions[session].gdp {
+            let cb = g.conv_state.bytes();
+            ckh(
+                unsafe {
+                    hip_sys::hipMemcpyAsync(
+                        g.conv_state.as_mut_ptr(),
+                        base.add(off) as *const c_void,
+                        cb,
+                        hip_sys::hipMemcpyKind::hipMemcpyDeviceToDevice,
+                        self.stream,
+                    )
+                },
+                "pf npu shadow restore conv D2D",
+            )?;
+            off += cb;
+            let sb = g.ssm_state.bytes();
+            ckh(
+                unsafe {
+                    hip_sys::hipMemcpyAsync(
+                        g.ssm_state.as_mut_ptr(),
+                        base.add(off) as *const c_void,
+                        sb,
+                        hip_sys::hipMemcpyKind::hipMemcpyDeviceToDevice,
+                        self.stream,
+                    )
+                },
+                "pf npu shadow restore ssm D2D",
+            )?;
+            off += sb;
+        }
+        let mtp_b = self.sessions[session].mtp_pending_h.bytes();
+        if mtp_b > 0 {
+            ckh(
+                unsafe {
+                    hip_sys::hipMemcpyAsync(
+                        self.sessions[session].mtp_pending_h.as_mut_ptr(),
+                        base.add(off) as *const c_void,
+                        mtp_b,
+                        hip_sys::hipMemcpyKind::hipMemcpyDeviceToDevice,
+                        self.stream,
+                    )
+                },
+                "pf npu shadow restore mtp_pending_h D2D",
+            )?;
+        }
+        let sess = &mut self.sessions[session];
+        sess.pos = rb.pos;
+        sess.live_tokens.truncate(rb.live_len);
+        sess.mtp_kv_start = rb.mtp_kv_start;
+        self.vision_cursor = rb.vision_cursor;
+        self.mtp_vision_cursor = rb.mtp_vision_cursor;
         Ok(())
     }
 
@@ -7188,13 +7375,6 @@ impl NemochonkEngine {
         self.prof_begin(t);
         if let Some(ref mut df) = self.dflash {
             df.ensure_pf_tap_cap(t)?;
-        }
-        if t >= 128 {
-            if let Some(ref npu) = self.npu {
-                unsafe {
-                    let _ = (self.tkn.npu_begin_chunk_check)(npu.ctx);
-                }
-            }
         }
         ckh(
             unsafe {
@@ -11656,20 +11836,48 @@ impl NemochonkEngine {
             let remaining_after = total - (off + n);
             let is_last = remaining_after == 0;
             let skip_mtp = !is_last && mtp_window > 0 && remaining_after >= mtp_window;
-            self.forward_chunk_ex(&tokens[off..off + n], is_last, skip_mtp)?;
-            ckh(
-                unsafe { hip_sys::hipStreamSynchronize(self.stream) },
-                "hipStreamSynchronize prefill",
-            )?;
-            if let Some(ref npu) = self.npu {
-                let rc = unsafe { (self.tkn.npu_end_chunk_check)(npu.ctx) };
-                if rc != 0 {
+            let npu_lease = self
+                .npu
+                .as_ref()
+                .and_then(|npu| npu.begin_chunk_lease(&self.tkn, n));
+            let rollback = if npu_lease.is_some() && self.dflash.is_none() {
+                Some(self.save_prefill_chunk_rollback(sess)?)
+            } else {
+                None
+            };
+            let run_res = self
+                .forward_chunk_ex(&tokens[off..off + n], is_last, skip_mtp)
+                .and_then(|()| {
+                    ckh(
+                        unsafe { hip_sys::hipStreamSynchronize(self.stream) },
+                        "hipStreamSynchronize prefill",
+                    )
+                });
+            let npu_rc = self
+                .npu
+                .as_ref()
+                .map(|npu| npu.end_chunk_lease(&self.tkn, npu_lease))
+                .unwrap_or(0);
+            run_res?;
+            if npu_rc != 0 {
+                if let Some(rb) = rollback {
+                    eprintln!(
+                        "talus-nemochonk-npu: async prefill chunk failed rc={npu_rc} (off={off}, n={n}); replaying chunk on GPU"
+                    );
+                    self.restore_prefill_chunk_rollback(sess, &rb)?;
+                    self.forward_chunk_ex(&tokens[off..off + n], is_last, skip_mtp)?;
+                    ckh(
+                        unsafe { hip_sys::hipStreamSynchronize(self.stream) },
+                        "hipStreamSynchronize prefill gpu replay",
+                    )?;
+                } else {
                     return Err(CoreError::KernelError {
                         code: -99,
-                        message: format!("npu async prefill chunk failed rc={rc} off={off} n={n}"),
+                        message: format!(
+                            "npu async prefill chunk failed rc={npu_rc} off={off} n={n}"
+                        ),
                     });
                 }
-                npu.check_contention(&self.tkn);
             }
             off += n;
             if pre_think_split == Some(off) {
@@ -11897,7 +12105,25 @@ impl NemochonkEngine {
         self.active_session = session;
         let pos0 = self.sessions[session].pos;
         let prev_bucket = pos0 / SNAP_LADDER_TOKENS;
-        let res = self
+        let npu_lease = self
+            .npu
+            .as_ref()
+            .and_then(|npu| npu.begin_chunk_lease(&self.tkn, tokens.len()));
+        let rollback = if npu_lease.is_some() && self.dflash.is_none() {
+            match self.save_prefill_chunk_rollback(session) {
+                Ok(rb) => Some(rb),
+                Err(e) => {
+                    if let Some(ref npu) = self.npu {
+                        let _ = npu.end_chunk_lease(&self.tkn, npu_lease);
+                    }
+                    self.active_session = prev_active;
+                    return Err(e);
+                }
+            }
+        } else {
+            None
+        };
+        let run_res = self
             .forward_chunk_ex_yield(
                 tokens,
                 compute_logits,
@@ -11905,7 +12131,7 @@ impl NemochonkEngine {
                 yield_planner,
                 has_active_decoders,
                 decode_share,
-                on_yield,
+                &mut *on_yield,
             )
             .and_then(|outcome| {
                 ckh(
@@ -11913,46 +12139,70 @@ impl NemochonkEngine {
                     "hipStreamSynchronize prefill_one_chunk",
                 )?;
                 Ok(outcome)
-            })
-            .and_then(|outcome| {
-                if let Some(ref npu) = self.npu {
-                    let rc = unsafe { (self.tkn.npu_end_chunk_check)(npu.ctx) };
-                    if rc != 0 {
-                        return Err(CoreError::KernelError {
-                            code: -99,
-                            message: format!(
-                                "npu async prefill chunk failed rc={rc} pos0={pos0} t={}",
-                                tokens.len()
-                            ),
-                        });
-                    }
-                    npu.check_contention(&self.tkn);
-                }
-                let mut nan_out = [0i32; 2];
-                ckh(
-                    unsafe {
-                        hip_sys::hipMemcpy(
-                            nan_out.as_mut_ptr() as *mut c_void,
-                            self.nan_flag_d.as_ptr(),
-                            8,
-                            hip_sys::hipMemcpyKind::hipMemcpyDeviceToHost,
-                        )
-                    },
-                    "hipMemcpy nan_flag",
-                )?;
-                if nan_out[0] != 0 {
-                    let stage = self.describe_nan_tag(nan_out[0]);
+            });
+        let npu_rc = self
+            .npu
+            .as_ref()
+            .map(|npu| npu.end_chunk_lease(&self.tkn, npu_lease))
+            .unwrap_or(0);
+        let res = run_res.and_then(|mut outcome| {
+            if npu_rc != 0 {
+                if let Some(rb) = rollback {
+                    eprintln!(
+                        "talus-nemochonk-npu: async prefill chunk failed rc={npu_rc} (pos0={pos0}, t={}); replaying chunk on GPU",
+                        tokens.len()
+                    );
+                    self.restore_prefill_chunk_rollback(session, &rb)?;
+                    let replay = self.forward_chunk_ex_yield(
+                        tokens,
+                        compute_logits,
+                        skip_mtp,
+                        yield_planner,
+                        has_active_decoders,
+                        decode_share,
+                        &mut *on_yield,
+                    )?;
+                    ckh(
+                        unsafe { hip_sys::hipStreamSynchronize(self.stream) },
+                        "hipStreamSynchronize prefill_one_chunk gpu replay",
+                    )?;
+                    outcome.yields += replay.yields;
+                    outcome.unyielded_tail_ms = replay.unyielded_tail_ms;
+                } else {
                     return Err(CoreError::KernelError {
                         code: -99,
                         message: format!(
-                            "nonfinite prefill chunk pos0={pos0} t={} stage={stage} elem={}",
-                            tokens.len(),
-                            nan_out[1]
+                            "npu async prefill chunk failed rc={npu_rc} pos0={pos0} t={}",
+                            tokens.len()
                         ),
                     });
                 }
-                Ok(outcome)
-            });
+            }
+            let mut nan_out = [0i32; 2];
+            ckh(
+                unsafe {
+                    hip_sys::hipMemcpy(
+                        nan_out.as_mut_ptr() as *mut c_void,
+                        self.nan_flag_d.as_ptr(),
+                        8,
+                        hip_sys::hipMemcpyKind::hipMemcpyDeviceToHost,
+                    )
+                },
+                "hipMemcpy nan_flag",
+            )?;
+            if nan_out[0] != 0 {
+                let stage = self.describe_nan_tag(nan_out[0]);
+                return Err(CoreError::KernelError {
+                    code: -99,
+                    message: format!(
+                        "nonfinite prefill chunk pos0={pos0} t={} stage={stage} elem={}",
+                        tokens.len(),
+                        nan_out[1]
+                    ),
+                });
+            }
+            Ok(outcome)
+        });
         if res.is_ok() && !compute_logits {
             let cur_bucket = self.sessions[session].pos / SNAP_LADDER_TOKENS;
             if cur_bucket > prev_bucket {

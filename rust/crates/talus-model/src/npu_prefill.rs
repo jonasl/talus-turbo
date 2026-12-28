@@ -15,7 +15,7 @@ use hip_sys::{
     hipFree, hipMalloc, hipStreamSynchronize, hipStreamWaitEvent, hipStream_t, hipSuccess,
 };
 use talus_kernels::npu::{
-    default_kernel_paths, multi_kernel_insts_path, v8bfp16ebs8_bytes, NpuConfig,
+    default_kernel_paths, multi_kernel_insts_path, v8bfp16ebs8_bytes, NpuChunkLease, NpuConfig,
     NpuContentionGuard, NpuContext, NpuFns,
 };
 use talus_kernels_sys::LibTalusKernels;
@@ -258,6 +258,7 @@ struct NpuRuntimeState {
     w_f16_scratch: *mut u16,
     w_f16_elems: usize,
     contention: NpuContentionGuard,
+    active_lease: Option<NpuChunkLease>,
 }
 
 unsafe impl Send for NpuRuntimeState {}
@@ -447,6 +448,7 @@ impl NpuRuntimeState {
             w_f16_scratch: std::ptr::null_mut(),
             w_f16_elems: 0,
             contention: NpuContentionGuard::from_env("talus-npu", 6000, 16),
+            active_lease: None,
         })
     }
 
@@ -575,6 +577,11 @@ impl NpuRuntimeState {
                 let _ = self.ctx.wait(consumer_stream);
             }
             self.op_inflight = false;
+            self.active_lease = None;
+            self.contention.mark_chunk_done();
+            if !self.ctx.healthy() {
+                self.contention.trip_cooldown("npu unhealthy after wait");
+            }
         }
         self.c_cursor = 0;
     }
@@ -811,6 +818,11 @@ impl NpuPrefill {
             st.cached_act = None;
             reuse_a = false;
         }
+        let pending_lease = if st.active_lease.is_none() {
+            Some(st.contention.try_acquire_chunk_lease()?)
+        } else {
+            None
+        };
         let c_slot_base = st.c_cursor;
 
         let mut slice_cols = Vec::with_capacity(n_slices);
@@ -903,8 +915,13 @@ impl NpuPrefill {
                 .is_err()
             {
                 st.cached_act = None;
+                st.active_lease = None;
+                st.contention.trip_cooldown("submit_kernel failed");
                 return None;
             }
+        }
+        if let Some(lease) = pending_lease {
+            st.active_lease = Some(lease);
         }
         st.c_cursor = c_slot_base + actual_slices;
         st.op_inflight = true;

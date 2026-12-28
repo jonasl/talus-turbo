@@ -2,7 +2,8 @@
 
 use core::ffi::{c_char, c_void};
 use std::ffi::{CStr, CString};
-use std::path::Path;
+use std::fs::{File, OpenOptions};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use talus_core_api::{CoreError, Result};
 use talus_kernels_sys::LibTalusKernels;
@@ -785,18 +786,62 @@ pub fn multi_kernel_insts_path(dir: impl AsRef<Path>, tokens: u32, k: u32, n: u3
         .into_owned()
 }
 
+/// RAII lease returned by [`NpuContentionGuard::try_acquire_chunk_lease`] that holds an
+/// advisory non-blocking cross-process lock on the shared Talus NPU lock file for the duration
+/// of a single prefill chunk. Automatically released on drop (and by the OS on process exit).
+#[derive(Debug)]
+pub struct NpuChunkLease {
+    lock_file: Option<File>,
+}
+
+impl Drop for NpuChunkLease {
+    fn drop(&mut self) {
+        if let Some(ref f) = self.lock_file {
+            let _ = f.unlock();
+        }
+    }
+}
+
+fn default_npu_lock_path() -> PathBuf {
+    if let Ok(p) = std::env::var("TALUS_NPU_LOCK_FILE") {
+        if !p.trim().is_empty() {
+            return PathBuf::from(p);
+        }
+    }
+    // Use a single fixed path rather than $XDG_RUNTIME_DIR so systemd services (which often omit
+    // XDG_RUNTIME_DIR) and interactive tmux/CLI sessions always arbitrate on the same lock file.
+    PathBuf::from("/tmp/talus-npu.lock")
+}
+
+/// Reads `/sys/class/accel/accel0/device/power/runtime_usage` (`amdxdna_cmd_submit` increments
+/// this via `amdxdna_pm_resume_get` while any command is in flight across all users/processes).
+fn accel0_runtime_usage() -> u32 {
+    std::fs::read_to_string("/sys/class/accel/accel0/device/power/runtime_usage")
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .unwrap_or(0)
+}
+
 /// Zero-overhead XDNA2 NPU contention auto-backoff guard shared across all pure-Rust engines
 /// (`inkling2`, `nemochonk`, and `npu_prefill` serving `qwen4exp`/`qwen35`/`glm`).
 ///
-/// Inspects the monotonic `slices_run` and `npu_wait_us_total` counters exported by `NpuGemm`
-/// without issuing any extra GPU/NPU stream syncs. When another XDNA2 tenant (e.g. FastFlowLM)
-/// induces PDI context-switch storms (`us_per_slice > threshold_us_per_slice`), the guard yields
-/// the NPU to GPU execution for `cooldown` and automatically re-probes afterward.
+/// Combines three cooperative sidecar mechanisms:
+/// 1. Non-blocking cross-process `flock` per prefill chunk (`TALUS_NPU_LOCK=0` to disable) so
+///    co-resident Talus instances never fight for the NPU on overlapping chunks.
+/// 2. Proactive external-tenant check via `/sys/class/accel/accel0/device/power/runtime_usage`
+///    (`TALUS_NPU_EXTERNAL_CHECK=0` to disable) so active non-Talus tenants (e.g. FastFlowLM)
+///    are yielded to before submitting a colliding command.
+/// 3. Monotonic `(slices_run, npu_wait_us_total)` latency tracking plus explicit
+///    [`Self::trip_cooldown`] on mid-chunk errors.
 ///
 /// Environment overrides:
 /// - `TALUS_NPU_CONTENTION_GUARD=0`: disable auto-backoff.
 /// - `TALUS_NPU_CONTENTION_US`: override latency threshold in microseconds per slice.
 /// - `TALUS_NPU_CONTENTION_COOLDOWN_S`: override cooldown duration in seconds (default `15`).
+/// - `TALUS_NPU_EXTERNAL_COOLDOWN_S`: override external-busy cooldown in seconds (default `5`).
+/// - `TALUS_NPU_LOCK=0`: disable cross-process Talus chunk flock arbitration.
+/// - `TALUS_NPU_LOCK_FILE`: override shared lock file path.
+/// - `TALUS_NPU_EXTERNAL_CHECK=0`: disable `accel0` `runtime_usage` external-tenant check.
 #[derive(Debug, Clone)]
 pub struct NpuContentionGuard {
     enabled: bool,
@@ -804,9 +849,14 @@ pub struct NpuContentionGuard {
     threshold_us_per_slice: u64,
     min_slices_sample: u64,
     cooldown: Duration,
+    external_cooldown: Duration,
+    lock_enabled: bool,
+    lock_path: PathBuf,
+    external_check: bool,
     last_slices: u64,
     last_npu_wait_us: u64,
     cooldown_until: Option<Instant>,
+    last_own_chunk_end: Option<Instant>,
 }
 
 impl NpuContentionGuard {
@@ -816,12 +866,15 @@ impl NpuContentionGuard {
         default_threshold_us_per_slice: u64,
         min_slices_sample: u64,
     ) -> Self {
-        let enabled = std::env::var("TALUS_NPU_CONTENTION_GUARD")
-            .ok()
-            .map(|v| {
-                !(v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false"))
-            })
-            .unwrap_or(true);
+        let env_bool = |name: &str, default: bool| -> bool {
+            std::env::var(name)
+                .ok()
+                .map(|v| {
+                    !(v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false"))
+                })
+                .unwrap_or(default)
+        };
+        let enabled = env_bool("TALUS_NPU_CONTENTION_GUARD", true);
         let threshold_us_per_slice = std::env::var("TALUS_NPU_CONTENTION_US")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
@@ -832,13 +885,23 @@ impl NpuContentionGuard {
             .and_then(|v| v.trim().parse::<u64>().ok())
             .filter(|&v| v > 0)
             .unwrap_or(15);
-        Self::new(
+        let external_cooldown_s = std::env::var("TALUS_NPU_EXTERNAL_COOLDOWN_S")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(5);
+        let mut g = Self::new(
             tag,
             enabled,
             threshold_us_per_slice,
             min_slices_sample.max(1),
             Duration::from_secs(cooldown_s),
-        )
+        );
+        g.external_cooldown = Duration::from_secs(external_cooldown_s);
+        g.lock_enabled = env_bool("TALUS_NPU_LOCK", true);
+        g.lock_path = default_npu_lock_path();
+        g.external_check = env_bool("TALUS_NPU_EXTERNAL_CHECK", true);
+        g
     }
 
     /// Construct a guard with explicit parameters (useful for tests).
@@ -855,9 +918,14 @@ impl NpuContentionGuard {
             threshold_us_per_slice: threshold_us_per_slice.max(1),
             min_slices_sample: min_slices_sample.max(1),
             cooldown,
+            external_cooldown: Duration::from_secs(5),
+            lock_enabled: false,
+            lock_path: PathBuf::new(),
+            external_check: false,
             last_slices: 0,
             last_npu_wait_us: 0,
             cooldown_until: None,
+            last_own_chunk_end: None,
         }
     }
 
@@ -874,6 +942,96 @@ impl NpuContentionGuard {
             return true;
         }
         self.cooldown_until.is_none_or(|until| now >= until)
+    }
+
+    /// Immediately enter cooldown (e.g. after a mid-chunk NPU timeout/error) so subsequent chunks
+    /// stay cleanly on GPU until the cooldown expires.
+    pub fn trip_cooldown(&mut self, reason: &str) {
+        self.trip_cooldown_for(self.cooldown, reason, Instant::now());
+    }
+
+    fn trip_cooldown_for(&mut self, dur: Duration, reason: &str, now: Instant) {
+        if !self.enabled {
+            return;
+        }
+        let was_allowed = self.allow_at(now);
+        let target = now + dur;
+        self.cooldown_until = Some(match self.cooldown_until {
+            Some(prev) if prev > target => prev,
+            _ => target,
+        });
+        if was_allowed {
+            eprintln!(
+                "{}: {reason}; yielding NPU to GPU for {}s",
+                self.tag,
+                dur.as_secs(),
+            );
+        }
+    }
+
+    /// Record completion of an owned NPU chunk so brief kernel `free_job` PM release latency
+    /// immediately after our own chunk is not mistaken for an external tenant.
+    pub fn mark_chunk_done(&mut self) {
+        self.last_own_chunk_end = Some(Instant::now());
+    }
+
+    /// Attempt to claim exclusive sidecar access to the NPU for one prefill chunk.
+    ///
+    /// Returns `None` (without blocking) if the guard is in cooldown, another Talus instance holds
+    /// the chunk lock, or an external process (e.g. FastFlowLM) currently has in-flight work on
+    /// `/dev/accel/accel0`.
+    pub fn try_acquire_chunk_lease(&mut self) -> Option<NpuChunkLease> {
+        let now = Instant::now();
+        if !self.allow_at(now) {
+            return None;
+        }
+        let lock_file = if self.lock_enabled && !self.lock_path.as_os_str().is_empty() {
+            match OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .truncate(false)
+                .open(&self.lock_path)
+            {
+                Ok(f) => match f.try_lock() {
+                    Ok(()) => Some(f),
+                    Err(std::fs::TryLockError::WouldBlock) => return None,
+                    Err(_) => None,
+                },
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+
+        if self.external_check {
+            let mut usage = accel0_runtime_usage();
+            if usage > 0 {
+                // If our own chunk just ended (< 50 ms ago), allow drm_sched's async free_job
+                // (`amdxdna_sched_job_cleanup`) up to 1 ms to drop runtime_usage before treating
+                // it as an external tenant.
+                if self
+                    .last_own_chunk_end
+                    .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(50))
+                {
+                    std::thread::sleep(Duration::from_millis(1));
+                    usage = accel0_runtime_usage();
+                }
+                if usage > 0 {
+                    if let Some(ref f) = lock_file {
+                        let _ = f.unlock();
+                    }
+                    self.trip_cooldown_for(
+                        self.external_cooldown,
+                        "external NPU tenant active on accel0",
+                        Instant::now(),
+                    );
+                    return None;
+                }
+            }
+        }
+
+        Some(NpuChunkLease { lock_file })
     }
 
     /// Sample monotonic `(slices_run, npu_wait_us_total)` counters. Returns `Some(us_per_slice)`
@@ -952,6 +1110,39 @@ mod tests {
         let mut off = NpuContentionGuard::new("off", false, 100, 1, Duration::from_secs(15));
         assert_eq!(off.observe_at(64, 1_000_000, t0), None);
         assert!(off.allow_at(t0));
+    }
+
+    #[test]
+    fn chunk_lease_arbitrates_nonblocking_and_respects_trip_cooldown() {
+        let path = std::env::temp_dir().join(format!("talus-npu-test-{}.lock", std::process::id()));
+        let mut g1 = NpuContentionGuard::new("g1", true, 5000, 16, Duration::from_secs(15));
+        g1.lock_enabled = true;
+        g1.lock_path = path.clone();
+        let mut g2 = NpuContentionGuard::new("g2", true, 5000, 16, Duration::from_secs(15));
+        g2.lock_enabled = true;
+        g2.lock_path = path.clone();
+
+        let lease1 = g1.try_acquire_chunk_lease();
+        assert!(lease1.is_some(), "first acquirer should obtain lease");
+        assert!(
+            g2.try_acquire_chunk_lease().is_none(),
+            "second acquirer must immediately yield while first holds lease"
+        );
+        drop(lease1);
+
+        let lease2 = g2.try_acquire_chunk_lease();
+        assert!(
+            lease2.is_some(),
+            "second acquirer should succeed after first releases lease"
+        );
+        drop(lease2);
+
+        g1.trip_cooldown("simulated timeout");
+        assert!(
+            g1.try_acquire_chunk_lease().is_none(),
+            "guard in cooldown must not acquire chunk lease"
+        );
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

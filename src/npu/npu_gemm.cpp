@@ -403,6 +403,7 @@ struct NpuGemm::Impl {
     std::atomic<std::uint64_t> inference_errors{0};
     std::atomic<std::int64_t> last_failure_ms{0};
     std::uint32_t max_recoveries{8};
+    std::int64_t recover_base_backoff_ms{15000};
     std::mutex recover_mutex;
     std::atomic<std::int64_t> last_submit_ms{0};
     std::chrono::milliseconds run_timeout{8000};
@@ -438,7 +439,7 @@ struct NpuGemm::Impl {
     ~Impl() {
         StopKeepalive();
         StopWorker();
-        if (failed.load()) {
+        if (failed.load() || !abandoned.empty()) {
             for (auto& r : abandoned) {
                 try {
                     if (r.ptr && xrt.run_abort) xrt.run_abort(&r);
@@ -531,23 +532,24 @@ struct NpuGemm::Impl {
         copy_c_us += Since(t0);
     }
 
-    bool WaitRun(xrt_abi::Pimpl& run, bool from_inference) {
-        const int state = xrt.run_wait(&run, run_timeout);
-        if (state == kErtCmdStateCompleted) {
-            consecutive_failures.store(0, std::memory_order_relaxed);
-            return true;
-        }
+    static bool IsTerminalRunState(int state) noexcept {
+        return state == kErtCmdStateCompleted || state == kErtCmdStateError ||
+               state == kErtCmdStateAbort || state == kErtCmdStateNoResponse;
+    }
+
+    static bool IsExternalNpuBusy() noexcept {
+        const std::string usage = ReadSmallFile("/sys/class/accel/accel0/device/power/runtime_usage");
+        return !usage.empty() && std::atoi(usage.c_str()) > 0;
+    }
+
+    void MarkFailedLocked(const std::string& reason, bool from_inference) {
         failed.store(true, std::memory_order_release);
         last_failure_ms.store(NowMs(), std::memory_order_relaxed);
         const std::uint32_t cf = consecutive_failures.fetch_add(1, std::memory_order_relaxed) + 1;
         if (from_inference) {
             inference_errors.fetch_add(1, std::memory_order_relaxed);
         }
-        last_error = state == kErtCmdStateTimeout
-                         ? "NPU run timed out after " + std::to_string(run_timeout.count()) + " ms (state=" +
-                               std::to_string(state) + ")"
-                         : "NPU run did not complete (state=" + std::to_string(state) + ", " +
-                               ErtStateName(state) + ")";
+        last_error = reason;
         if (max_recoveries > 0 && cf <= max_recoveries) {
             std::fprintf(stderr, "talus npu: %s (failure %u/%u; will attempt recovery)\n",
                          last_error.c_str(), cf, max_recoveries);
@@ -555,26 +557,110 @@ struct NpuGemm::Impl {
             std::fprintf(stderr, "talus npu: %s (recovery limit reached; falling back to GPU)\n",
                          last_error.c_str());
         }
+    }
+
+    bool WaitRun(xrt_abi::Pimpl& run, bool from_inference) {
+        if (!run.ptr) {
+            MarkFailedLocked("null NPU run handle", from_inference);
+            return false;
+        }
+        int state = kErtCmdStateError;
+        try {
+            state = xrt.run_wait(&run, run_timeout);
+        } catch (const std::exception& e) {
+            MarkFailedLocked(std::string("NPU run_wait threw: ") + e.what(), from_inference);
+            return false;
+        } catch (...) {
+            MarkFailedLocked("NPU run_wait threw unknown exception", from_inference);
+            return false;
+        }
+        if (state == kErtCmdStateCompleted) {
+            consecutive_failures.store(0, std::memory_order_relaxed);
+            return true;
+        }
+        const std::string msg =
+            state == kErtCmdStateTimeout
+                ? "NPU run timed out after " + std::to_string(run_timeout.count()) + " ms (state=" +
+                      std::to_string(state) + ")"
+                : "NPU run did not complete (state=" + std::to_string(state) + ", " + ErtStateName(state) + ")";
+        MarkFailedLocked(msg, from_inference);
         return false;
     }
 
-    void AbortAndClearAbandoned() {
-        for (auto& r : abandoned) {
+    void AbandonRunLocked(xrt_abi::Pimpl& r) {
+        if (!r.ptr) return;
+        if (xrt.run_abort) {
             try {
-                if (r.ptr && xrt.run_abort) xrt.run_abort(&r);
-            } catch (...) {
-            }
-            try {
-                if (r.ptr) xrt.run_dtor(&r);
+                xrt.run_abort(&r);
             } catch (...) {
             }
         }
-        abandoned.clear();
+        abandoned.push_back(r);
+        r = {};
+    }
+
+    // Move every still-pending slice out of ks.run_pool into `abandoned` and publish their sequence
+    // numbers so GPU hipStreamWaitValue32 unblocks immediately without extra per-slice timeouts.
+    void AbandonPendingLocked() {
+        std::uint64_t max_seq = 0;
+        while (!pending.empty()) {
+            const PendingRun p = pending.front();
+            pending.pop_front();
+            if (p.kernel_id >= 0 && static_cast<std::size_t>(p.kernel_id) < kernels.size()) {
+                KernelSlot& ks = kernels[static_cast<std::size_t>(p.kernel_id)];
+                if (p.run_idx < ks.run_pool.size()) {
+                    AbandonRunLocked(ks.run_pool[p.run_idx]);
+                }
+            }
+            if (p.call_seq > max_seq) {
+                max_seq = p.call_seq;
+            }
+        }
+        if (max_seq > 0) {
+            PublishCompleted(max_seq);
+        }
+    }
+
+    // Poll abandoned runs with 0ms wait and ONLY destroy runs that have reached a terminal ERT state.
+    // Calling xrt::run::~run() while a command is still in progress causes XRT to call std::abort().
+    // Returns true when all abandoned runs have completed and been cleanly destroyed.
+    bool ReapAbandonedLocked() {
+        std::vector<xrt_abi::Pimpl> still_active;
+        still_active.reserve(abandoned.size());
+        for (auto& r : abandoned) {
+            if (!r.ptr) continue;
+            if (xrt.run_abort) {
+                try {
+                    xrt.run_abort(&r);
+                } catch (...) {
+                }
+            }
+            bool finished = false;
+            try {
+                const int st = xrt.run_wait(&r, std::chrono::milliseconds(0));
+                finished = IsTerminalRunState(st);
+            } catch (...) {
+                // qds_device::wait() can throw on a faulted/timed-out command whose driver state
+                // is already terminal or torn down; keep the handle alive rather than risking
+                // XRT's ~run() std::abort().
+                finished = false;
+            }
+            if (finished) {
+                try {
+                    xrt.run_dtor(&r);
+                } catch (...) {
+                }
+            } else {
+                still_active.push_back(r);
+            }
+        }
+        abandoned = std::move(still_active);
+        return abandoned.empty();
     }
 
     void DestroyKernelsAndContext() {
-        pending.clear();
-        AbortAndClearAbandoned();
+        AbandonPendingLocked();
+        (void)ReapAbandonedLocked();
         for (auto& ks : kernels) {
             for (auto& r : ks.run_pool) {
                 try {
@@ -614,29 +700,35 @@ struct NpuGemm::Impl {
             std::memset(b.host, 0, b.bytes);
             CopyToNpu(id);
         }
+        xrt_abi::Pimpl& r = kernels[0].run_pool[0];
+        bool started = false;
         try {
-            xrt_abi::Pimpl& r = kernels[0].run_pool[0];
+            if (!r.ptr) {
+                if (err) *err = "null heartbeat run handle";
+                return false;
+            }
             xrt.run_set_bo(&r, 3, &Buf(heartbeat_a).bo);
             xrt.run_set_bo(&r, 4, &Buf(heartbeat_b).bo);
             xrt.run_set_bo(&r, 5, &Buf(heartbeat_c).bo);
             xrt.run_start(&r);
+            started = true;
             const auto probe_timeout = std::min(run_timeout, std::chrono::milliseconds(500));
             const int state = xrt.run_wait(&r, probe_timeout);
             if (state == kErtCmdStateCompleted) {
                 return true;
             }
-            if (r.ptr && xrt.run_abort) {
-                try {
-                    xrt.run_abort(&r);
-                } catch (...) {
-                }
-            }
+            AbandonRunLocked(r);
             if (err) {
                 *err = "recovery heartbeat state=" + std::to_string(state) + " (" + ErtStateName(state) + ")";
             }
             return false;
         } catch (const std::exception& e) {
+            if (started) AbandonRunLocked(r);
             if (err) *err = e.what();
+            return false;
+        } catch (...) {
+            if (started) AbandonRunLocked(r);
+            if (err) *err = "recovery heartbeat threw unknown exception";
             return false;
         }
     }
@@ -732,25 +824,31 @@ struct NpuGemm::Impl {
         }
     }
 
+    std::int64_t RecoveryBackoffMs(std::uint32_t cf) const noexcept {
+        if (cf > max_recoveries) return std::max<std::int64_t>(30000, recover_base_backoff_ms);
+        const std::uint32_t shift = std::min<std::uint32_t>(cf > 0 ? cf - 1 : 0, 2);
+        return std::min<std::int64_t>(60000, recover_base_backoff_ms << shift);
+    }
+
     bool TryRecover() {
         if (!failed.load(std::memory_order_acquire)) return true;
         if (max_recoveries == 0) return false;
         const std::uint32_t cf = consecutive_failures.load(std::memory_order_relaxed);
-        const std::int64_t backoff_ms =
-            (cf > max_recoveries)
-                ? 30000
-                : std::min<std::int64_t>(30000, 1000LL << std::min<std::uint32_t>(cf > 0 ? cf - 1 : 0, 4));
+        const std::int64_t backoff_ms = RecoveryBackoffMs(cf);
         if (NowMs() - last_failure_ms.load(std::memory_order_relaxed) < backoff_ms) {
+            return false;
+        }
+        // Defer recovery while another NPU tenant (e.g. FastFlowLM) is actively executing on
+        // /dev/accel/accel0 so our heartbeat probe does not trigger cascading TDR timeouts.
+        if (IsExternalNpuBusy()) {
+            last_failure_ms.store(NowMs(), std::memory_order_relaxed);
             return false;
         }
         std::unique_lock rlk(recover_mutex, std::try_to_lock);
         if (!rlk.owns_lock()) return false;
         if (!failed.load(std::memory_order_acquire)) return true;
         const std::uint32_t cf2 = consecutive_failures.load(std::memory_order_relaxed);
-        const std::int64_t backoff2 =
-            (cf2 > max_recoveries)
-                ? 30000
-                : std::min<std::int64_t>(30000, 1000LL << std::min<std::uint32_t>(cf2 > 0 ? cf2 - 1 : 0, 4));
+        const std::int64_t backoff2 = RecoveryBackoffMs(cf2);
         if (NowMs() - last_failure_ms.load(std::memory_order_relaxed) < backoff2) {
             return false;
         }
@@ -766,6 +864,7 @@ struct NpuGemm::Impl {
         std::string rec_err;
         {
             const std::lock_guard lock(mutex);
+            (void)ReapAbandonedLocked();
             ok = ResetXrtContextLocked(&rec_err);
             if (!ok) {
                 std::string dev_err;
@@ -820,14 +919,7 @@ struct NpuGemm::Impl {
         const bool ok = WaitRun(ks.run_pool[p.run_idx], /*from_inference=*/true);
         run_wait_us += Since(t0);
         if (!ok) {
-            if (ks.run_pool[p.run_idx].ptr && xrt.run_abort) {
-                try {
-                    xrt.run_abort(&ks.run_pool[p.run_idx]);
-                } catch (...) {
-                }
-            }
-            abandoned.push_back(ks.run_pool[p.run_idx]);
-            ks.run_pool[p.run_idx] = {};
+            AbandonRunLocked(ks.run_pool[p.run_idx]);
         }
         Trace("reap_done", p.c_id, ok);
         if (ok) {
@@ -835,6 +927,11 @@ struct NpuGemm::Impl {
         }
         if (p.last_of_call) {
             PublishCompleted(p.call_seq);
+        }
+        if (!ok) {
+            // Immediately abandon any other in-flight slices instead of stalling for another
+            // run_timeout on each of them.
+            AbandonPendingLocked();
         }
     }
 
@@ -847,19 +944,31 @@ struct NpuGemm::Impl {
         if (last_ms > 0 && (now_ms - last_ms < kHeartbeatQuietMs || now_ms - last_ms > kHeartbeatMaxIdleMs)) {
             return true;
         }
+        xrt_abi::Pimpl& r = kernels[0].run_pool[0];
+        bool started = false;
         try {
             Trace("heartbeat_fire");
-            xrt_abi::Pimpl& r = kernels[0].run_pool[0];
+            if (!r.ptr) {
+                MarkFailedLocked("null heartbeat run handle", /*from_inference=*/false);
+                return false;
+            }
             xrt.run_set_bo(&r, 3, &Buf(heartbeat_a).bo);
             xrt.run_set_bo(&r, 4, &Buf(heartbeat_b).bo);
             xrt.run_set_bo(&r, 5, &Buf(heartbeat_c).bo);
             xrt.run_start(&r);
-            return WaitRun(r, /*from_inference=*/false);
+            started = true;
+            if (!WaitRun(r, /*from_inference=*/false)) {
+                AbandonRunLocked(r);
+                return false;
+            }
+            return true;
         } catch (const std::exception& e) {
-            failed.store(true, std::memory_order_release);
-            last_failure_ms.store(NowMs(), std::memory_order_relaxed);
-            consecutive_failures.fetch_add(1, std::memory_order_relaxed);
-            last_error = e.what();
+            if (started) AbandonRunLocked(r);
+            MarkFailedLocked(e.what(), /*from_inference=*/false);
+            return false;
+        } catch (...) {
+            if (started) AbandonRunLocked(r);
+            MarkFailedLocked("heartbeat threw unknown exception", /*from_inference=*/false);
             return false;
         }
     }
@@ -921,7 +1030,15 @@ struct NpuGemm::Impl {
                     {
                         const std::lock_guard mlk(mutex);
                         if (!pending.empty()) {
-                            ReapOldest();
+                            try {
+                                ReapOldest();
+                            } catch (const std::exception& e) {
+                                MarkFailedLocked(std::string("NPU reap threw: ") + e.what(), /*from_inference=*/true);
+                                AbandonPendingLocked();
+                            } catch (...) {
+                                MarkFailedLocked("NPU reap threw unknown exception", /*from_inference=*/true);
+                                AbandonPendingLocked();
+                            }
                         }
                     }
                     lock.lock();
@@ -962,22 +1079,20 @@ struct NpuGemm::Impl {
         Trace("process_begin", call.a_id, static_cast<long>(call.b_ids.size()));
         last_submit_ms = NowMs();
         if (failed.load(std::memory_order_acquire) || call.b_ids.empty()) {
-            while (!pending.empty()) {
-                ReapOldest();
+            if (failed.load(std::memory_order_acquire)) {
+                AbandonPendingLocked();
+            } else {
+                while (!pending.empty()) {
+                    ReapOldest();
+                }
             }
             PublishCompleted(call.seq);
             return;
         }
         try {
             if (call.kernel_id < 0 || static_cast<std::size_t>(call.kernel_id) >= kernels.size()) {
-                while (!pending.empty()) {
-                    ReapOldest();
-                }
-                failed.store(true, std::memory_order_release);
-                last_failure_ms.store(NowMs(), std::memory_order_relaxed);
-                consecutive_failures.fetch_add(1, std::memory_order_relaxed);
-                inference_errors.fetch_add(1, std::memory_order_relaxed);
-                last_error = "invalid NPU kernel_id";
+                AbandonPendingLocked();
+                MarkFailedLocked("invalid NPU kernel_id", /*from_inference=*/true);
                 PublishCompleted(call.seq);
                 return;
             }
@@ -985,9 +1100,7 @@ struct NpuGemm::Impl {
                 ReapOldest();
             }
             if (failed.load(std::memory_order_acquire)) {
-                while (!pending.empty()) {
-                    ReapOldest();
-                }
+                AbandonPendingLocked();
                 PublishCompleted(call.seq);
                 return;
             }
@@ -1022,6 +1135,10 @@ struct NpuGemm::Impl {
                 const auto t_launch = std::chrono::steady_clock::now();
                 const std::size_t ridx = (ks.run_cursor++) % ks.run_pool.size();
                 xrt_abi::Pimpl& r = ks.run_pool[ridx];
+                if (!r.ptr) {
+                    MarkFailedLocked("null NPU run handle in run_pool", /*from_inference=*/true);
+                    break;
+                }
                 xrt.run_set_bo(&r, 3, &a_buf.bo);
                 xrt.run_set_bo(&r, 4, &Buf(call.b_ids[i]).bo);
                 xrt.run_set_bo(&r, 5, &Buf(call.c_ids[i]).bo);
@@ -1032,18 +1149,16 @@ struct NpuGemm::Impl {
                 stat_slices.fetch_add(1, std::memory_order_relaxed);
             }
             if (failed.load(std::memory_order_acquire)) {
-                while (!pending.empty()) {
-                    ReapOldest();
-                }
+                AbandonPendingLocked();
                 PublishCompleted(call.seq);
             }
         } catch (const std::exception& e) {
-            failed.store(true, std::memory_order_release);
-            last_failure_ms.store(NowMs(), std::memory_order_relaxed);
-            consecutive_failures.fetch_add(1, std::memory_order_relaxed);
-            inference_errors.fetch_add(1, std::memory_order_relaxed);
-            last_error = e.what();
-            pending.clear();
+            MarkFailedLocked(std::string("NPU submit threw: ") + e.what(), /*from_inference=*/true);
+            AbandonPendingLocked();
+            PublishCompleted(call.seq);
+        } catch (...) {
+            MarkFailedLocked("NPU submit threw unknown exception", /*from_inference=*/true);
+            AbandonPendingLocked();
             PublishCompleted(call.seq);
         }
         Trace("process_end", call.a_id);
@@ -1168,6 +1283,9 @@ std::unique_ptr<NpuGemm> NpuGemm::Create(const Config& config, std::string* erro
     i.print_stats = std::getenv("TALUS_NPU_STATS") != nullptr || std::getenv("GUFO_NPU_STATS") != nullptr;
     if (const char* mr = std::getenv("TALUS_NPU_MAX_RECOVERIES")) {
         i.max_recoveries = static_cast<std::uint32_t>(std::max(0, std::atoi(mr)));
+    }
+    if (const char* rb = std::getenv("TALUS_NPU_RECOVER_BACKOFF_MS")) {
+        i.recover_base_backoff_ms = std::max<std::int64_t>(1000, std::atoll(rb));
     }
 
     std::string xrt_err;
@@ -1366,6 +1484,10 @@ int NpuGemm::NewBuffer(std::size_t bytes, std::string* error) {
                 throw std::runtime_error("xrt::bo::map returned null for isolated NPU buffer");
             }
             std::memset(buf.private_host, 0, bytes);
+            // Flush the dirty zero cache lines out of CPU L1/L2/L3 now; otherwise a subsequent
+            // bo_sync(FROM_DEVICE) clflush on an output (C) BO writes back dirty zeros over the
+            // NPU's DMA output in DRAM on small buffers that stay resident in CPU cache.
+            i.xrt.bo_sync(&buf.bo, kXclBoSyncToDevice, bytes, 0);
         } else {
             i.xrt.bo_ctor_ptr(&buf.bo, &i.device, host, bytes, kXrtBoShareUserptr, static_cast<std::uint32_t>(i.group_a));
             buf.has_bo = true;
